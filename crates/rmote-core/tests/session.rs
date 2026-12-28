@@ -899,3 +899,20 @@ fn a_broken_connection_says_lost() {
     talk.works();
     Open::at(&talk).until("$ ");
 }
+
+/// `just measure-ssh`: what arrives in a second from a server that is as fast as it can be.
+#[test]
+#[ignore = "measures, and needs a release build"]
+fn measure() {
+    let server = Server::start(Rules::default());
+    let (_client, talk) = with_key(&server);
+    let mut open = Open::at(&talk);
+    open.until("$ ");
+    open.types("flood\r");
+    let start = std::time::Instant::now();
+    while start.elapsed() < ms(5000) {
+        open.next();
+    }
+    let megabytes = server.sent() as f64 / 1024. / 1024.;
+    println!("ssh {:.0} MB/s", megabytes / start.elapsed().as_secs_f64());
+}

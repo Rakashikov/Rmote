@@ -9,7 +9,7 @@ Release build, 28 December 2026, Windows 11, one computer.
 
 | What | Wanted | Measured |
 |---|---|---|
-| Output becomes a screen (`just measure`) | at least 50 MB/s | 131 MB/s |
+| Output becomes a screen (`just measure`) | at least 50 MB/s | 109 MB/s |
 | Picture of a 200 × 60 screen | at most 2 ms | 0.3 ms, 0.6 ms at worst 1% |
 | Drawing the terminal while Linux prints 100 MB, 95% of frames | below 16 ms | 3.5 ms |
 | Ctrl+C stops that output | within 0.5 s | about 0.04 s |

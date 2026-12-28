@@ -49,3 +49,7 @@ fix:
 # How fast output becomes a screen
 measure:
     cargo run -p rmote-terminal --release --example measure
+
+# How fast output comes from a server, without a network between
+measure-ssh:
+    cargo test -p rmote-core --release --test session measure -- --ignored --nocapture

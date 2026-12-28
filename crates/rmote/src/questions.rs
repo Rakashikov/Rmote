@@ -44,7 +44,7 @@ pub fn ask(
                     .confirm()
                     .width(theme::QUESTION_WIDTH)
                     .title(format!("First connection to {name}"))
-                    .child(
+                    .child(body().child(
                         "RMote does not know this server yet. Compare its key with the one you \
                          got from whoever runs it.",
                     )
@@ -52,7 +52,7 @@ pub fn ask(
                     .child(faint(
                         "RMote remembers the key and warns you if it ever changes.",
                         cx,
-                    ))
+                    )))
                     .footer(
                         DialogFooter::new()
                             .child(
@@ -86,7 +86,7 @@ pub fn ask(
                     .confirm()
                     .width(theme::QUESTION_WIDTH)
                     .title(format!("The key of {name} has changed"))
-                    .child(
+                    .child(body().child(
                         "Somebody may be between you and the server, or the server was installed \
                          again. RMote has not sent your password or key.",
                     )
@@ -95,7 +95,7 @@ pub fn ask(
                     .child(faint(
                         "Ask whoever runs the server whether the key is new before you replace it.",
                         cx,
-                    ))
+                    )))
                     .footer(
                         DialogFooter::new()
                             .child(
@@ -242,17 +242,20 @@ impl Form {
                 .title(title.clone())
                 .ok_text("Sign in")
                 .cancel_text("Cancel")
-                .when(!text.is_empty(), |dialog| dialog.child(faint(&text, cx)))
-                .children(rows)
-                .when(is_again, |dialog| {
-                    dialog.child(
-                        div()
-                            .id("not right")
-                            .test_support()
-                            .text_color(cx.theme().danger)
-                            .child("That was not right. Try again."),
-                    )
-                })
+                .child(
+                    body()
+                        .when(!text.is_empty(), |body| body.child(faint(&text, cx)))
+                        .children(rows)
+                        .when(is_again, |body| {
+                            body.child(
+                                div()
+                                    .id("not right")
+                                    .test_support()
+                                    .text_color(cx.theme().danger)
+                                    .child("That was not right. Try again."),
+                            )
+                        }),
+                )
                 .on_ok(move |_, window, cx| {
                     let secrets = inputs.iter().map(|input| {
                         let secret = Secret::from(input.read(cx).value().to_string());
@@ -269,6 +272,11 @@ impl Form {
         }
         id
     }
+}
+
+/// What stands between the title and the buttons.
+fn body() -> gpui_kit::Div {
+    v_flex().gap_3().text_sm()
 }
 
 fn faint(text: &str, cx: &App) -> impl IntoElement + use<> {
