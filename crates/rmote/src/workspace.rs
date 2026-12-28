@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     Window,
@@ -13,9 +13,10 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dialog::DialogId,
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         notification::Notification,
+        resizable::{ResizableState, h_resizable, resizable_panel},
         status_bar::StatusBar,
         tooltip::Tooltip,
         v_flex,
@@ -29,14 +30,16 @@ use rmote_core::{
 
 use crate::{
     actions::{
-        CONTEXT, CloseStart, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab,
-        START,
+        CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
+        ShowPalette,
     },
     connection::{Connection, StatusChanged, seconds_until},
-    controls,
+    controls::{self, Dot, dot},
+    host_dialog,
     library::{Kept, Library, NotWritten},
     logo::logo,
     questions,
+    sidebar::{Sidebar, Wish},
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
@@ -50,6 +53,9 @@ pub struct Workspace {
     /// Where to find servers and keys. `None` on a computer without a home folder.
     settings: Option<Settings>,
     library: Entity<Library>,
+    sidebar: Entity<Sidebar>,
+    /// The width of the sidebar.
+    columns: Entity<ResizableState>,
     address: Entity<InputState>,
     /// What Enter was pressed on last.
     typed: SharedString,
@@ -108,7 +114,8 @@ impl Workspace {
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let library = cx.new(|cx| Library::new(kept, vault.unwrap_or_else(Vault::in_memory), cx));
         let focus = cx.focus_handle();
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("user@host"));
+        let address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("user@host or user@host:port"));
         let subscription =
             cx.subscribe_in(&address, window, |this, _, event, window, cx| match event {
                 // Enter says so, too, without a change.
@@ -119,8 +126,13 @@ impl Workspace {
                 InputEvent::PressEnter { .. } => this.connect_as_typed(window, cx),
                 _ => {}
             });
+        let this = cx.entity();
+        let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
             subscription,
+            cx.subscribe_in(&sidebar, window, |this, _, wish, window, cx| {
+                this.fulfil(wish, window, cx);
+            }),
             cx.observe(&library, |this, library, cx| {
                 this.rename_tabs(&library, cx);
                 cx.notify();
@@ -134,6 +146,8 @@ impl Workspace {
             focus,
             settings,
             library,
+            sidebar,
+            columns: cx.new(|_| ResizableState::default()),
             address,
             typed: SharedString::default(),
             complaint: None,
@@ -151,6 +165,129 @@ impl Workspace {
 
     pub fn library(&self) -> &Entity<Library> {
         &self.library
+    }
+
+    pub(crate) fn address(&self) -> &Entity<InputState> {
+        &self.address
+    }
+
+    pub(crate) fn complaint(&self) -> Option<&SharedString> {
+        self.complaint.as_ref()
+    }
+
+    pub(crate) fn programs(&self) -> &[Program] {
+        &self.programs
+    }
+
+    /// Whether a tab is in sight.
+    pub(crate) fn has_tab(&self) -> bool {
+        !self.is_on_start()
+    }
+
+    pub(crate) fn is_remote(&self, cx: &App) -> bool {
+        self.has_tab() && self.connection(cx).is_some()
+    }
+
+    pub(crate) fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        host_dialog::add(None, &cx.entity(), window, cx);
+    }
+
+    /// What was chosen in the list of servers.
+    fn fulfil(&mut self, wish: &Wish, window: &mut Window, cx: &mut Context<Self>) {
+        let host = |id: &u64, cx: &App| self.library.read(cx).hosts().host(*id).cloned();
+        match wish {
+            Wish::Open(id) => self.open_host(*id, window, cx),
+            Wish::OpenAnother(id) => match self.connection_of(*id, cx).cloned() {
+                // It needs no second sign-in.
+                Some(connection) if !connection.read(cx).is_over() => {
+                    self.open_source(Source::Server(connection), window, cx);
+                }
+                _ => self.connect_host(*id, window, cx),
+            },
+            Wish::Start(program) => self.open(program.clone(), window, cx),
+            Wish::Add => self.add_host(window, cx),
+            Wish::Edit(id) => {
+                if let Some(host) = host(id, cx) {
+                    host_dialog::edit(host, &cx.entity(), window, cx);
+                }
+            }
+            Wish::Delete(id) => {
+                if let Some(host) = host(id, cx) {
+                    host_dialog::delete(&host, &cx.entity(), window, cx);
+                }
+            }
+            Wish::RenameFolder(name) => {
+                host_dialog::rename_folder(name.clone(), &cx.entity(), window, cx);
+            }
+            Wish::Leave => self.focus_active(window, cx),
+        }
+    }
+
+    /// Of a tab of this server, best the one in sight.
+    pub(crate) fn connection_of<'a>(&self, id: u64, cx: &'a App) -> Option<&'a Entity<Connection>> {
+        let ix = self.tab_of(id, cx)?;
+        self.tabs.get(ix)?.connection(cx)
+    }
+
+    fn tab_of(&self, id: u64, cx: &App) -> Option<usize> {
+        let host = |tab: &Tab| tab.connection(cx).and_then(|one| one.read(cx).host());
+        let is_it = |tab: &Tab| host(tab) == Some(id);
+        match self.tabs.get(self.active).filter(|tab| is_it(tab)) {
+            Some(_) => Some(self.active),
+            None => self.tabs.iter().position(is_it),
+        }
+    }
+
+    pub(crate) fn host_in_sight(&self, cx: &App) -> Option<u64> {
+        if self.is_on_start() {
+            return None;
+        }
+        self.connection(cx)?.read(cx).host()
+    }
+
+    /// Whether a shell of this computer with this name is open.
+    pub(crate) fn runs(&self, name: &str, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| {
+            let is_open = *tab.terminal.read(cx).state() == State::Runs;
+            is_open && tab.connection(cx).is_none() && tab.name == name
+        })
+    }
+
+    pub(crate) fn duplicate_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_tab() {
+            self.duplicate(self.active, window, cx);
+        }
+    }
+
+    pub(crate) fn reconnect_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_tab()
+            && let Some(connection) = self.connection(cx).cloned()
+        {
+            connection.update(cx, Connection::restart);
+            self.focus_active(window, cx);
+        }
+    }
+
+    pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // On the start page no tab is in sight.
+        if self.is_start {
+            self.leave_start(window, cx);
+        } else {
+            self.close(self.active, window, cx);
+        }
+    }
+
+    pub(crate) fn leave_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            self.activate(self.active, window, cx);
+        }
+    }
+
+    /// The colour of the folder that the server is in.
+    fn color_of(&self, connection: &Connection, cx: &App) -> Hsla {
+        let hosts = self.library.read(cx).hosts();
+        let host = connection.host().and_then(|id| hosts.host(id));
+        theme::folder(host.and_then(|host| hosts.color(host)))
     }
 
     /// A server was given another name in the list.
@@ -175,7 +312,9 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let programs = reading.await;
             let _ = this.update(cx, |this, cx| {
-                this.programs = programs;
+                this.programs.clone_from(&programs);
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.set_programs(programs, cx));
                 cx.notify();
             });
         })
@@ -196,7 +335,7 @@ impl Workspace {
         self.open_source(Source::Program(program), window, cx);
     }
 
-    fn connect_as_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn connect_as_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.address.read(cx).value();
         if typed.trim().is_empty() {
             return;
@@ -221,37 +360,29 @@ impl Workspace {
 
     /// To its tab, or in a new one when there is none.
     pub fn open_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let is_it = |tab: &Tab| self.host_of(tab, cx) == Some(id);
-        // Rather stay where it is than go to another tab of the same server.
-        let there = self.tabs.get(self.active).filter(|tab| is_it(tab));
-        let there = match there {
-            Some(_) => Some(self.active),
-            None => self.tabs.iter().position(is_it),
+        let Some(ix) = self.tab_of(id, cx) else {
+            self.connect_host(id, window, cx);
+            return;
         };
-        match there {
-            Some(ix) => self.activate(ix, window, cx),
-            None => self.connect_host(id, None, window, cx),
+        self.activate(ix, window, cx);
+        if let Some(connection) = self.connection(cx).cloned() {
+            // Nothing happens to one that works.
+            connection.update(cx, |connection, cx| {
+                if connection.is_over() {
+                    connection.reconnect(cx);
+                }
+            });
+        }
+    }
+
+    fn connect_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.library.read(cx).hosts().host(id).cloned() {
+            self.connect_to(host.address.clone(), Some(host), None, window, cx);
         }
     }
 
     /// `first` is a password that was typed already, and whether it shall be remembered.
-    pub fn connect_host(
-        &mut self,
-        id: u64,
-        first: Option<(Secret, bool)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(host) = self.library.read(cx).hosts().host(id).cloned() {
-            self.connect_to(host.address.clone(), Some(host), first, window, cx);
-        }
-    }
-
-    fn host_of(&self, tab: &Tab, cx: &App) -> Option<u64> {
-        tab.connection(cx)?.read(cx).host()
-    }
-
-    fn connect_to(
+    pub(crate) fn connect_to(
         &mut self,
         address: Address,
         host: Option<Host>,
@@ -388,7 +519,7 @@ impl Workspace {
         self.is_start || self.tabs.is_empty()
     }
 
-    fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_start = true;
         self.focus_active(window, cx);
         cx.defer_in(window, Self::focus_active);
@@ -419,7 +550,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A question keeps the keys.
         if self.asking.is_some() {
             return;
@@ -446,12 +577,17 @@ impl Workspace {
         let terminal = tab.terminal.read(cx);
         let connection = tab.connection(cx).map(|connection| connection.read(cx));
         let is_full = *terminal.state() == State::Runs && connection.is_none_or(Connection::works);
-        let dot_color = if self.waits_for_the_user(ix, cx) {
-            colors.warning
-        } else if is_full {
-            colors.primary
-        } else {
-            colors.muted_foreground
+        let shape = match connection {
+            _ if is_full => Dot::Full,
+            Some(connection) if !connection.works() => connection.dot(),
+            _ => Dot::Hollow,
+        };
+        let dot_color = match connection {
+            // White belongs to no folder.
+            Some(connection) if connection.question().is_some() => colors.foreground,
+            Some(connection) if connection.is_lost() => colors.danger,
+            Some(connection) => self.color_of(connection, cx),
+            None => theme::this_computer(),
         };
         let name = connection.map_or_else(|| tab.name.clone(), Connection::name);
         let title = terminal
@@ -496,16 +632,7 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| this.close(ix, window, cx)),
             )
-            // Full while the program runs, as the dots of commits in RGit.
-            .child(
-                div()
-                    .flex_none()
-                    .size(theme::DOT_SIZE)
-                    .rounded_full()
-                    .border_1()
-                    .border_color(dot_color)
-                    .when(is_full, |dot| dot.bg(dot_color)),
-            )
+            .child(dot(dot_color, shape))
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(
                 controls::icon(SharedString::from(format!("close {ix}")))
@@ -575,7 +702,8 @@ impl Workspace {
                             .tooltip("Other shells")
                             .dropdown_menu(move |menu, _, _| {
                                 let menu = menu
-                                    .menu("New Connection", Box::new(NewConnection))
+                                    .menu("Quick Connect", Box::new(QuickConnect))
+                                    .menu("New Connection…", Box::new(NewConnection))
                                     .separator();
                                 programs.iter().fold(menu, |menu, program| {
                                     let (view, program) = (view.clone(), program.clone());
@@ -589,78 +717,6 @@ impl Workspace {
                                 })
                             }),
                     ),
-            )
-    }
-
-    /// Where something new begins.
-    fn render_start(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme();
-        let programs = self.programs.iter().map(|program| {
-            let started = program.clone();
-            h_flex()
-                .id(SharedString::from(format!("start {}", program.name)))
-                .test_support()
-                .h(theme::START_ROW_HEIGHT)
-                .px_3()
-                .gap_3()
-                .rounded(colors.radius)
-                .hover(|row| row.bg(colors.list_hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open(started.clone(), window, cx);
-                }))
-                .child(
-                    gpui_kit::component::Icon::new(IconName::Terminal)
-                        .text_color(colors.muted_foreground),
-                )
-                .child(program.name.clone())
-        });
-        v_flex()
-            .key_context(START)
-            .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
-                if !this.tabs.is_empty() {
-                    this.activate(this.active, window, cx);
-                }
-            }))
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w(theme::START_WIDTH)
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_3()
-                            .pb_2()
-                            .text_base()
-                            .font_semibold()
-                            .child("Connect to a server"),
-                    )
-                    .child(
-                        div()
-                            .id("address")
-                            .test_support()
-                            .px_3()
-                            .child(Input::new(&self.address)),
-                    )
-                    .children(self.complaint.clone().map(|complaint| {
-                        div()
-                            .id("wrong address")
-                            .test_support()
-                            .px_3()
-                            .text_color(colors.danger)
-                            .child(complaint)
-                    }))
-                    .child(
-                        div()
-                            .px_3()
-                            .pt_6()
-                            .pb_2()
-                            .text_base()
-                            .font_semibold()
-                            .child("Start a shell"),
-                    )
-                    .children(programs),
             )
     }
 
@@ -685,6 +741,12 @@ impl Workspace {
                 let said = format!("{reason}.");
                 ("not connected", "Not connected", said, "Try again")
             }
+            Status::Closed if connection.read(cx).is_asleep() => (
+                "not connected",
+                "Not connected yet",
+                String::new(),
+                "Connect",
+            ),
             Status::Closed => ("not connected", "Not connected", String::new(), "Try again"),
             Status::Connecting | Status::SigningIn | Status::Asks(_) if was_there => {
                 let said = "Trying again…".to_owned();
@@ -778,7 +840,11 @@ impl Workspace {
         };
         v_flex()
             .size_full()
-            .child(wire(connection.read(cx), cx))
+            .child(wire(
+                connection.read(cx),
+                self.color_of(connection.read(cx), cx),
+                cx,
+            ))
             .children(self.render_lost(tab, cx))
             .child(div().flex_1().min_h_0().child(tab.view.clone()))
             .into_any_element()
@@ -799,7 +865,25 @@ impl Workspace {
             }
             _ => vec![concat!("RMote ", env!("CARGO_PKG_VERSION")).into()],
         };
-        StatusBar::new().right(
+        let mut connected: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.connection(cx))
+            .filter(|connection| connection.read(cx).works())
+            .map(Entity::entity_id)
+            .collect();
+        connected.sort_unstable();
+        connected.dedup();
+        let connected = match connected.len() {
+            0 => String::new(),
+            1 => "1 host connected".to_owned(),
+            count => format!("{count} hosts connected"),
+        };
+        let left = div()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(cx.theme().muted_foreground)
+            .child(connected);
+        StatusBar::new().left(left).right(
             h_flex()
                 .gap_4()
                 .text_size(theme::SMALL_TEXT)
@@ -810,7 +894,7 @@ impl Workspace {
 }
 
 /// Seconds since 1970.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs())
 }
@@ -838,21 +922,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open(Program::powershell(), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+            .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
                 this.show_start(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.add_host(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
+                this.show_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
-                if !this.is_start {
-                    this.duplicate(this.active, window, cx);
-                }
+                this.duplicate_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                // On the start page no tab is in sight.
-                if this.is_start {
-                    this.activate(this.active, window, cx);
-                } else {
-                    this.close(this.active, window, cx);
-                }
+                this.close_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
@@ -883,7 +966,21 @@ impl Render for Workspace {
                         .child(self.render_tabs(cx)),
                 ),
             )
-            .child(div().flex_1().min_h_0().child(middle))
+            .child(self.render_toolbar(window, cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("columns")
+                        .with_state(&self.columns)
+                        .child(
+                            resizable_panel()
+                                .size(theme::SIDEBAR_WIDTH)
+                                .size_range(theme::SIDEBAR_LEAST..theme::SIDEBAR_MOST)
+                                .fixed()
+                                .child(self.sidebar.clone()),
+                        )
+                        .child(resizable_panel().child(middle)),
+                ),
+            )
             .child(self.render_status(cx))
     }
 }

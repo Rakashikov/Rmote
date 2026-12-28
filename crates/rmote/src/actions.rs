@@ -13,6 +13,9 @@ pub const FIND: &str = "FindBar";
 /// The key context of the page where something new begins.
 pub const START: &str = "Start";
 
+/// The key context of the list of servers.
+pub const HOSTS: &str = "Hosts";
+
 actions!(
     rmote,
     [
@@ -24,8 +27,15 @@ actions!(
         Find,
         CloseFind,
         NewTab,
+        QuickConnect,
         NewConnection,
         CloseStart,
+        ShowPalette,
+        HostUp,
+        HostDown,
+        HostFold,
+        HostUnfold,
+        HostLeave,
         Duplicate,
         CloseTab,
         NextTab,
@@ -35,9 +45,10 @@ actions!(
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
-    // The window would move the focus with these, or copy.
+    // The window would move the focus with these, copy, or search.
     cx.bind_keys(
-        ["tab", "shift-tab", "ctrl-c"].map(|keys| KeyBinding::new(keys, NoAction, Some(TERMINAL))),
+        ["tab", "shift-tab", "ctrl-c", "ctrl-k"]
+            .map(|keys| KeyBinding::new(keys, NoAction, Some(TERMINAL))),
     );
     let here = Some(TERMINAL);
     // Ctrl with a letter belongs to the program.
@@ -54,13 +65,24 @@ pub fn init(cx: &mut App) {
     ]);
     let window = Some(CONTEXT);
     cx.bind_keys([
+        KeyBinding::new("ctrl-k", ShowPalette, window),
+        KeyBinding::new("ctrl-shift-k", ShowPalette, window),
         KeyBinding::new("ctrl-shift-t", NewTab, window),
-        KeyBinding::new("ctrl-shift-n", NewConnection, window),
+        KeyBinding::new("ctrl-shift-n", QuickConnect, window),
         KeyBinding::new("escape", CloseStart, Some(START)),
         KeyBinding::new("ctrl-shift-d", Duplicate, window),
         KeyBinding::new("ctrl-shift-w", CloseTab, window),
         KeyBinding::new("ctrl-tab", NextTab, window),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
+    ]);
+    // The field above the list has the keys, and would use them for itself.
+    let hosts = Some("Hosts > Input");
+    cx.bind_keys([
+        KeyBinding::new("up", HostUp, hosts),
+        KeyBinding::new("down", HostDown, hosts),
+        KeyBinding::new("left", HostFold, hosts),
+        KeyBinding::new("right", HostUnfold, hosts),
+        KeyBinding::new("escape", HostLeave, hosts),
     ]);
     // The menu bar inside the window reads the first list, a system menu bar the second.
     let owned = menus().into_iter().map(Menu::owned).collect();
@@ -71,7 +93,10 @@ pub fn init(cx: &mut App) {
 fn menus() -> [Menu; 1] {
     [Menu::new("File").items([
         MenuItem::action("New Tab", NewTab),
-        MenuItem::action("New Connection", NewConnection),
+        MenuItem::action("Quick Connect", QuickConnect),
+        MenuItem::action("New Connection…", NewConnection),
+        MenuItem::action("Find Host or Command", ShowPalette),
+        MenuItem::separator(),
         MenuItem::action("Duplicate Tab", Duplicate),
         MenuItem::action("Close Tab", CloseTab),
         MenuItem::separator(),

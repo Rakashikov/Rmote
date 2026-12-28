@@ -22,6 +22,8 @@ async-channel = "2.5"
 # Waits for one of two things. Small, and in the tree already.
 futures-lite = "2.6"
 gpui-kit = "1.1.0"
+# Dates of visits on the clock of the user. In the tree already.
+jiff = "1.1"
 # Hashed names in known_hosts. russh uses all three.
 data-encoding = "2.11"
 hmac = "0.13"

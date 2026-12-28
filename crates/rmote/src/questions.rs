@@ -1,11 +1,14 @@
 //! What has to be asked on the way to a server: is this the right key, and who are you?
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         clipboard::Clipboard,
         dialog::{DialogFooter, DialogId},
         h_flex,
@@ -119,24 +122,25 @@ pub fn ask(
             focus.focus(window, cx);
             id
         }
-        Question::Password { user, is_again, .. } => {
+        Question::Password {
+            user,
+            is_again,
+            was_kept,
+        } => {
             let form = Form {
                 title: format!("Password for {user} on {name}").into(),
                 text: SharedString::default(),
                 fields: vec![("password".into(), SharedString::default(), false)],
-                is_again: *is_again,
+                complaint: complaint(*is_again, *was_kept),
+                can_remember: true,
             };
-            form.open(
-                asked,
-                |mut secrets| Answer::Secret {
-                    secret: first(&mut secrets),
-                    remember: false,
-                },
-                window,
-                cx,
-            )
+            form.open(asked, one_secret, window, cx)
         }
-        Question::Passphrase { file, is_again, .. } => {
+        Question::Passphrase {
+            file,
+            is_again,
+            was_kept,
+        } => {
             let form = Form {
                 title: "Passphrase for your key".into(),
                 text: format!(
@@ -145,17 +149,10 @@ pub fn ask(
                 )
                 .into(),
                 fields: vec![("password".into(), SharedString::default(), false)],
-                is_again: *is_again,
+                complaint: complaint(*is_again, *was_kept),
+                can_remember: true,
             };
-            form.open(
-                asked,
-                |mut secrets| Answer::Secret {
-                    secret: first(&mut secrets),
-                    remember: false,
-                },
-                window,
-                cx,
-            )
+            form.open(asked, one_secret, window, cx)
         }
         Question::Server {
             name: about,
@@ -174,15 +171,27 @@ pub fn ask(
                 title: format!("{name} asks").into(),
                 text: said.join("\n").into(),
                 fields: fields.collect(),
-                is_again: *is_again,
+                complaint: complaint(*is_again, false),
+                can_remember: false,
             };
-            form.open(asked, Answer::Secrets, window, cx)
+            form.open(asked, |secrets, _| Answer::Secrets(secrets), window, cx)
         }
     }
 }
 
-fn first(secrets: &mut Vec<Secret>) -> Secret {
-    secrets.pop().unwrap_or_else(|| String::new().into())
+fn one_secret(mut secrets: Vec<Secret>, remember: bool) -> Answer {
+    Answer::Secret {
+        secret: secrets.pop().unwrap_or_else(|| String::new().into()),
+        remember,
+    }
+}
+
+fn complaint(is_again: bool, was_kept: bool) -> Option<&'static str> {
+    if was_kept {
+        Some("The remembered one was not right.")
+    } else {
+        is_again.then_some("That was not right. Try again.")
+    }
 }
 
 #[derive(Clone)]
@@ -214,14 +223,15 @@ struct Form {
     text: SharedString,
     /// Its id, what stands above it, and whether everybody may see what is typed.
     fields: Vec<(SharedString, SharedString, bool)>,
-    is_again: bool,
+    complaint: Option<&'static str>,
+    can_remember: bool,
 }
 
 impl Form {
     fn open(
         self,
         asked: Asked,
-        make: fn(Vec<Secret>) -> Answer,
+        make: fn(Vec<Secret>, bool) -> Answer,
         window: &mut Window,
         cx: &mut App,
     ) -> DialogId {
@@ -234,9 +244,12 @@ impl Form {
             })
             .collect();
         let top = fields.first().map(|(_, _, _, input)| input.clone());
-        let (title, text, is_again) = (self.title, self.text, self.is_again);
+        let (title, text, complaint) = (self.title, self.text, self.complaint);
+        let can_remember = self.can_remember;
+        let remember = Rc::new(Cell::new(false));
         let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
             let (yes, no) = (asked.clone(), asked.clone());
+            let (ticked, wanted) = (remember.clone(), remember.clone());
             let inputs: Vec<_> = fields.iter().map(|field| field.3.clone()).collect();
             let rows = fields.iter().map(|(id, label, is_shown, input)| {
                 v_flex()
@@ -256,13 +269,24 @@ impl Form {
                     body()
                         .when(!text.is_empty(), |body| body.child(faint(&text, cx)))
                         .children(rows)
-                        .when(is_again, |body| {
+                        .when(can_remember, |body| {
+                            body.child(
+                                Checkbox::new("remember")
+                                    .label("Remember in Windows Credential Manager")
+                                    .checked(remember.get())
+                                    .on_click(move |is_on, window, _| {
+                                        ticked.set(*is_on);
+                                        window.refresh();
+                                    }),
+                            )
+                        })
+                        .when_some(complaint, |body, complaint| {
                             body.child(
                                 div()
                                     .id("not right")
                                     .test_support()
                                     .text_color(cx.theme().danger)
-                                    .child("That was not right. Try again."),
+                                    .child(complaint),
                             )
                         }),
                 )
@@ -273,7 +297,7 @@ impl Form {
                         secret
                     });
                     let secrets = secrets.collect();
-                    yes.answer(make(secrets), window, cx)
+                    yes.answer(make(secrets, wanted.get()), window, cx)
                 })
                 .on_cancel(move |_, window, cx| no.answer(Answer::Cancel, window, cx))
         });

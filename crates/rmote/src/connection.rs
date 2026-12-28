@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{Address, Answer, Error, Question, Said, Session, Settings, Shell, Status};
 
+use crate::controls::Dot;
+
 pub struct Connection {
     address: Address,
     /// Its number in the list of servers.
     host: Option<u64>,
     /// As the list calls it.
     name: SharedString,
-    session: Session,
+    /// `None` while it sleeps.
+    session: Option<Session>,
+    settings: Settings,
     status: Status,
     /// How many times it has begun to work.
     round: usize,
@@ -21,7 +25,7 @@ pub struct Connection {
     is_expected: bool,
     /// Counts the seconds until the next attempt.
     counting: Option<Task<()>>,
-    _hearing: Task<()>,
+    hearing: Option<Task<()>>,
 }
 
 /// It has another status.
@@ -37,26 +41,47 @@ impl Connection {
         settings: Settings,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (session, statuses) = Session::connect(address.clone(), settings);
-        let hearing = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while let Ok(status) = statuses.recv().await {
-                if this.update(cx, |this, cx| this.hear(status, cx)).is_err() {
-                    return;
-                }
-            }
-        });
+        let mut this = Self::asleep(address, host, settings);
+        this.wake(cx);
+        this
+    }
+
+    /// Remembered from last time. It sends nothing until the user wants it.
+    pub fn asleep(address: Address, host: Option<(u64, String)>, settings: Settings) -> Self {
         let name = host.as_ref().map_or(&address.host, |(_, name)| name);
         Self {
             name: name.clone().into(),
             host: host.map(|(id, _)| id),
             address,
-            session,
-            status: Status::Connecting,
+            session: None,
+            settings,
+            status: Status::Closed,
             round: 0,
             is_expected: true,
             counting: None,
-            _hearing: hearing,
+            hearing: None,
         }
+    }
+
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        let (session, statuses) = Session::connect(self.address.clone(), self.settings.clone());
+        // The session has it now.
+        self.settings.first = None;
+        self.session = Some(session);
+        self.status = Status::Connecting;
+        self.hearing = Some(
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(status) = statuses.recv().await {
+                    if this.update(cx, |this, cx| this.hear(status, cx)).is_err() {
+                        return;
+                    }
+                }
+            }),
+        );
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.session.is_none()
     }
 
     pub fn status(&self) -> &Status {
@@ -116,7 +141,9 @@ impl Connection {
 
     pub fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
         if self.question().is_some() {
-            self.session.answer(answer);
+            if let Some(session) = &self.session {
+                session.answer(answer);
+            }
             // The question is gone at once, before the session says so.
             self.hear(Status::SigningIn, cx);
         }
@@ -125,8 +152,23 @@ impl Connection {
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_over() || matches!(self.status, Status::Lost { .. }) {
             self.is_expected = true;
-            self.session.reconnect();
+            match &self.session {
+                Some(session) => session.reconnect(),
+                None => self.wake(cx),
+            }
             self.hear(Status::Connecting, cx);
+        }
+    }
+
+    /// Also when it still works, or seems to.
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {
+            session.close();
+            session.reconnect();
+            self.is_expected = true;
+            self.hear(Status::Connecting, cx);
+        } else {
+            self.reconnect(cx);
         }
     }
 
@@ -136,7 +178,13 @@ impl Connection {
         lines: u16,
     ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
     {
-        self.session.shell(columns, lines)
+        let shell = self.session.as_ref().map(|it| it.shell(columns, lines));
+        async move {
+            match shell {
+                Some(shell) => shell.await,
+                None => Err(Error::Lost),
+            }
+        }
     }
 
     fn hear(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -156,6 +204,29 @@ impl Connection {
         });
         cx.emit(StatusChanged);
         cx.notify();
+    }
+
+    pub fn is_lost(&self) -> bool {
+        matches!(self.status, Status::Lost { .. })
+    }
+
+    pub fn dot(&self) -> Dot {
+        match self.status {
+            Status::Works { .. } => Dot::Full,
+            Status::Refused { .. } | Status::Closed => Dot::Hollow,
+            _ => Dot::Dashed,
+        }
+    }
+
+    /// In the list there is room for a word.
+    pub fn short_note(&self) -> SharedString {
+        match &self.status {
+            Status::Works { .. } => self.note(),
+            Status::Connecting | Status::SigningIn => "connecting".into(),
+            Status::Asks(_) => "waiting".into(),
+            Status::Lost { .. } => "lost".into(),
+            Status::Refused { .. } | Status::Closed => SharedString::default(),
+        }
     }
 
     /// In a few words, for the end of the wire.

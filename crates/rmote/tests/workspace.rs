@@ -484,9 +484,9 @@ async fn the_menu_leaves_the_keys_to_the_tab_in_sight(cx: &mut TestAppContext) {
     window.until(cx, "the answer", |rows| {
         rows.iter().any(|row| row == "here")
     });
-    // And four times is Close Tab.
+    // And six times is Close Tab.
     window.in_window(cx, |window, cx| window.click("menu", cx));
-    cx.simulate_keystrokes(window.window, "down down down down enter");
+    cx.simulate_keystrokes(window.window, "down down down down down down enter");
     assert_eq!(window.view.read_with(cx, |view, _| view.count()), 1);
     window.command("echo again", cx);
     window.until(cx, "the first tab", |rows| {

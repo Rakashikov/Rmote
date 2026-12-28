@@ -2,37 +2,28 @@
 //! does not. The same rule as for the branches in RGit.
 
 use gpui_kit::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     TestSupportExt as _,
     component::{ActiveTheme as _, StyledExt as _, h_flex},
     div,
-    prelude::FluentBuilder as _,
 };
 use rmote_core::Status;
 
-use crate::{connection::Connection, theme};
+use crate::{
+    connection::Connection,
+    controls::{Dot, dot},
+    theme,
+};
 
-pub fn wire(connection: &Connection, cx: &App) -> impl IntoElement + use<> {
+/// `color` is that of the folder the server is in.
+pub fn wire(connection: &Connection, color: Hsla, cx: &App) -> impl IntoElement + use<> {
     let colors = cx.theme();
     let works = connection.works();
     let is_broken = matches!(
         connection.status(),
         Status::Lost { .. } | Status::Refused { .. }
     );
-    let color = if is_broken {
-        colors.danger
-    } else {
-        colors.primary
-    };
-    let dot = |color, is_full: bool| {
-        div()
-            .flex_none()
-            .size(theme::DOT_SIZE)
-            .rounded_full()
-            .border_1()
-            .border_color(color)
-            .when(is_full, |dot| dot.bg(color))
-    };
+    let color = if is_broken { colors.danger } else { color };
     let dashes = if works { 1 } else { theme::WIRE_DASHES };
     let line = h_flex()
         .flex_1()
@@ -58,9 +49,9 @@ pub fn wire(connection: &Connection, cx: &App) -> impl IntoElement + use<> {
             h_flex()
                 .flex_none()
                 .w(theme::WIRE_WIDTH)
-                .child(dot(colors.muted_foreground, false))
+                .child(dot(colors.muted_foreground, Dot::Hollow))
                 .child(line)
-                .child(dot(color, works)),
+                .child(dot(color, connection.dot())),
         )
         .child(
             div()

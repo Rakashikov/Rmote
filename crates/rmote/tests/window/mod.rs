@@ -14,8 +14,9 @@ use std::{
 
 use crate::server::{Rules, Server, new_key};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    PlatformInput, TestAppContext, Window, WindowOptions, test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    PlatformInput, TestAppContext, Window, WindowOptions,
+    test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rmote::{
     actions,
@@ -191,12 +192,13 @@ impl Fixture {
         cx.simulate_input(self.window, text);
     }
 
-    pub fn click(&self, id: &'static str, cx: &mut TestAppContext) {
-        self.until_seen(id, cx);
+    pub fn click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+        let id = id.into();
+        self.until(&format!("{id:?}"), cx, |cx| self.sees(id.clone(), cx));
         self.in_window(cx, |window, cx| window.click(id, cx));
     }
 
-    pub fn sees(&self, id: &'static str, cx: &mut TestAppContext) -> bool {
+    pub fn sees(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) -> bool {
         self.in_window(cx, |window, _| window.try_find(id).is_some())
     }
 
@@ -280,5 +282,36 @@ impl Fixture {
     pub fn note(&self, cx: &mut TestAppContext) -> String {
         self.view
             .read_with(cx, |view, cx| view.note(cx).unwrap_or_default().to_string())
+    }
+
+    pub fn hosts(&self, cx: &mut TestAppContext) -> Hosts {
+        self.view
+            .read_with(cx, |view, cx| view.library().read(cx).hosts().clone())
+    }
+
+    /// Clears a field and types into it.
+    pub fn fill(&self, id: &'static str, text: &str, cx: &mut TestAppContext) {
+        self.click(id, cx);
+        self.keys("ctrl-a", cx);
+        self.keys("backspace", cx);
+        self.types(text, cx);
+    }
+
+    pub fn right_click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+        let id = id.into();
+        self.in_window(cx, |window, cx| window.right_click(id, cx));
+        self.let_time_pass(cx);
+    }
+
+    /// A line of a menu or a button, by what stands on it.
+    pub fn click_label(&self, label: &str, cx: &mut TestAppContext) {
+        self.until(label, cx, |cx| {
+            self.in_window(cx, |window, _| window.try_find_by_label(label).is_some())
+        });
+        self.in_window(cx, |window, cx| {
+            let found = window.try_find_by_label(label).unwrap();
+            let place = found.bounds().center();
+            window.drag(place, place, cx);
+        });
     }
 }

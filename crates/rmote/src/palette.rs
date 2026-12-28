@@ -1,0 +1,169 @@
+//! Every server and every command, one search away.
+
+use std::{cell::RefCell, rc::Rc};
+
+use gpui_kit::{
+    AppContext as _, Context, Entity, ParentElement as _, SharedString, Styled as _, Window,
+    component::{
+        ActiveTheme as _, WindowExt as _,
+        command::{Command, CommandGroup, CommandItem, CommandState},
+        dialog::DialogEntrance,
+        h_flex,
+    },
+    div,
+};
+use rmote_core::Program;
+
+use crate::{actions::Find, host_dialog, theme, workspace::Workspace};
+
+#[derive(Clone)]
+enum Act {
+    Host(u64),
+    Shell(Program),
+    QuickConnect,
+    NewConnection,
+    Duplicate,
+    Reconnect,
+    CloseTab,
+    Find,
+}
+
+struct Entry {
+    label: String,
+    /// At the right edge.
+    note: String,
+    act: Act,
+}
+
+impl Workspace {
+    pub(crate) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let (shown, view) = (state.clone(), cx.entity());
+        let query = Rc::new(RefCell::new(String::new()));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let entries = view.read(cx).entries(&query.borrow(), cx);
+            let acts: Vec<Vec<Act>> = entries
+                .iter()
+                .map(|(_, entries)| entries.iter().map(|one| one.act.clone()).collect())
+                .collect();
+            let command = Command::new(&shown)
+                .placeholder("Host, address or command")
+                .bordered(false)
+                // The same search as in the list of servers.
+                .filterable(false)
+                .max_h(theme::PALETTE_HEIGHT);
+            let command = entries
+                .into_iter()
+                .fold(command, |command, (label, entries)| {
+                    let items = entries.into_iter().map(|entry| {
+                        let (label, note) = (
+                            SharedString::from(entry.label),
+                            SharedString::from(entry.note),
+                        );
+                        CommandItem::new().label(label.clone()).child(move |_, cx| {
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(theme::SMALL_TEXT)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(note.clone()),
+                                )
+                        })
+                    });
+                    command.group(CommandGroup::new().label(label).items(items))
+                });
+            let (typed, chosen) = (query.clone(), view.clone());
+            dialog
+                .close_button(false)
+                .entrance(DialogEntrance::default())
+                .w(theme::PALETTE_WIDTH)
+                .p_0()
+                .child(
+                    command
+                        .on_query(move |text, window, _| {
+                            text.clone_into(&mut typed.borrow_mut());
+                            window.refresh();
+                        })
+                        .on_confirm(move |ix, window, cx| {
+                            window.close_dialog(cx);
+                            let act = acts.get(ix.section).and_then(|acts| acts.get(ix.row));
+                            if let Some(act) = act.cloned() {
+                                perform(act, &chosen, window, cx);
+                            }
+                        }),
+                )
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Only what is possible now.
+    fn entries(&self, query: &str, cx: &gpui_kit::App) -> Vec<(&'static str, Vec<Entry>)> {
+        let hosts = self.library().read(cx).hosts().find(query).into_iter();
+        let hosts = hosts.map(|host| Entry {
+            label: host.name.clone(),
+            note: host.address.to_string(),
+            act: Act::Host(host.id),
+        });
+        let shells = self.programs().iter().map(|program| Entry {
+            label: program.name.clone(),
+            note: "This computer".to_owned(),
+            act: Act::Shell(program.clone()),
+        });
+        let (has_tab, is_remote) = (self.has_tab(), self.is_remote(cx));
+        let commands = [
+            ("Quick connect", Act::QuickConnect, true),
+            ("New connection", Act::NewConnection, true),
+            ("Duplicate tab", Act::Duplicate, has_tab),
+            ("Reconnect", Act::Reconnect, is_remote),
+            ("Find in the terminal", Act::Find, has_tab),
+            ("Close tab", Act::CloseTab, has_tab),
+        ];
+        let commands = commands
+            .into_iter()
+            .filter(|(_, _, is_possible)| *is_possible);
+        let commands = commands.map(|(label, act, _)| Entry {
+            label: label.to_owned(),
+            note: "Command".to_owned(),
+            act,
+        });
+        let query = query.to_lowercase();
+        let fits = |entry: &Entry| {
+            let label = entry.label.to_lowercase();
+            query.split_whitespace().all(|word| label.contains(word))
+        };
+        let groups = [
+            ("Servers", hosts.collect::<Vec<_>>()),
+            ("This computer", shells.filter(&fits).collect()),
+            ("Commands", commands.filter(&fits).collect()),
+        ];
+        let has_any = |group: &(&str, Vec<Entry>)| !group.1.is_empty();
+        groups.into_iter().filter(has_any).collect()
+    }
+}
+
+fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpui_kit::App) {
+    if let Act::NewConnection = act {
+        host_dialog::add(None, view, window, cx);
+        return;
+    }
+    view.update(cx, |this, cx| {
+        this.focus_active(window, cx);
+        match act {
+            Act::Host(id) => this.open_host(id, window, cx),
+            Act::Shell(program) => this.open(program, window, cx),
+            Act::QuickConnect => this.show_start(window, cx),
+            Act::Duplicate => this.duplicate_active(window, cx),
+            Act::Reconnect => this.reconnect_active(window, cx),
+            Act::CloseTab => this.close_active(window, cx),
+            Act::Find => window.dispatch_action(Box::new(Find), cx),
+            Act::NewConnection => {}
+        }
+    });
+}

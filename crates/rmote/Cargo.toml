@@ -12,6 +12,7 @@ publish.workspace = true
 async-channel.workspace = true
 futures-lite.workspace = true
 gpui-kit.workspace = true
+jiff.workspace = true
 rmote-core.workspace = true
 rmote-terminal.workspace = true
 tracing.workspace = true

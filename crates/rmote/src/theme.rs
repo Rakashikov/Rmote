@@ -9,6 +9,7 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     px, rgb, rgba, size,
 };
+use rmote_core::Color;
 use rmote_terminal::{Colors, Ink};
 
 const FONT: &str = "Geist";
@@ -31,6 +32,20 @@ pub const MARK_WIDTH: Pixels = px(2.);
 pub const DOT_SIZE: Pixels = px(8.);
 /// A small button in something bigger.
 pub const SEGMENT_HEIGHT: Pixels = px(22.);
+pub const TOOLBAR_HEIGHT: Pixels = px(46.);
+/// Buttons and fields in a bar.
+pub const CONTROL_HEIGHT: Pixels = px(32.);
+pub const SEARCH_WIDTH: Pixels = px(308.);
+/// Buttons in a narrower window have no words.
+pub const WORDS_WIDTH: Pixels = px(860.);
+pub const SIDEBAR_WIDTH: Pixels = px(232.);
+pub const SIDEBAR_LEAST: Pixels = px(160.);
+pub const SIDEBAR_MOST: Pixels = px(420.);
+pub const SIDEBAR_HEADER: Pixels = px(36.);
+pub const SIDEBAR_FIELD: Pixels = px(26.);
+/// A line of a list.
+pub const ROW_HEIGHT: Pixels = px(28.);
+pub const SMALL_ICON: Pixels = px(12.);
 /// Between the title bar and a terminal on a server.
 pub const WIRE_HEIGHT: Pixels = px(36.);
 pub const WIRE_WIDTH: Pixels = px(132.);
@@ -42,7 +57,11 @@ pub const LOST_HEIGHT: Pixels = px(46.);
 /// Fits a fingerprint in one line.
 pub const QUESTION_WIDTH: Pixels = px(520.);
 pub const START_WIDTH: Pixels = px(440.);
-pub const START_ROW_HEIGHT: Pixels = px(40.);
+pub const START_LOGO: Pixels = px(84.);
+pub const RECENT_HEIGHT: Pixels = px(50.);
+pub const PORT_WIDTH: Pixels = px(116.);
+pub const PALETTE_WIDTH: Pixels = px(620.);
+pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);
@@ -147,6 +166,24 @@ pub fn whole(cells: f32) -> u16 {
 /// `--` and `->` stay what was typed: joined letters swallow the space beside them.
 pub fn plain_letters() -> FontFeatures {
     FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]))
+}
+
+/// Tells the servers of a folder from others at a glance. Coral is not among them: it means that
+/// something is lost.
+pub fn folder(color: Option<Color>) -> Hsla {
+    rgb(match color {
+        Some(Color::Amber) => AMBER,
+        Some(Color::Violet) => 0xa897ff,
+        Some(Color::Blue) => 0x7f9dff,
+        Some(Color::Green) => ADDED,
+        Some(Color::Rose) => ROSE,
+        Some(Color::Ice) | None => ACCENT,
+    })
+    .into()
+}
+
+pub fn this_computer() -> Hsla {
+    rgb(0xc5cbd6).into()
 }
 
 /// The two lines of the sign.
