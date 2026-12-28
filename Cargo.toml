@@ -22,8 +22,16 @@ async-channel = "2.5"
 # Waits for one of two things. Small, and in the tree already.
 futures-lite = "2.6"
 gpui-kit = "1.1.0"
+# Hashed names in known_hosts. russh uses all three.
+data-encoding = "2.11"
+hmac = "0.13"
+sha1 = "0.11"
+# SSH. Only what servers of today and of some years ago need, with the cryptography of ring.
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption", "hash-sha1", "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "kex-ecdh", "kex-mlkem", "kex-dh"] }
 # Consoles of Windows for local shells, as plain bytes and without unsafe code of ours.
 portable-pty = "0.9.0"
+# Folders for tests that vanish afterwards.
+tempfile = "3"
 thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
