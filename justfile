@@ -45,3 +45,7 @@ look:
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
     cargo fmt --all
+
+# How fast output becomes a screen
+measure:
+    cargo run -p rmote-terminal --release --example measure
