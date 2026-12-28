@@ -3,15 +3,29 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    Font, FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Pixels, Point, Render, ShapedLine, StrikethroughStyle,
-    Styled as _, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
-    component::ActiveTheme as _, div, fill, outline, point, size,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, Subscription,
+    TestSupportExt as _, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
+    component::{ActiveTheme as _, WindowExt as _},
+    div, fill, outline, point,
+    prelude::FluentBuilder as _,
+    size,
 };
-use rmote_terminal::{Cursor, CursorShape, Held, Ink, Key, Run, Size, Snapshot, Style, press};
+use rmote_terminal::{
+    Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Size, Snapshot, Spot,
+    Style, paste, paste_starts_commands, point as mouse, press,
+};
 
-use crate::{actions::TERMINAL, boxes, terminal::Terminal, theme};
+use crate::{
+    actions::{Copy, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
+    boxes,
+    past::Past,
+    terminal::{Terminal, TerminalEvent},
+    theme,
+};
 
 pub struct TerminalView {
     terminal: Entity<Terminal>,
@@ -20,7 +34,22 @@ pub struct TerminalView {
     unfinished: Option<String>,
     /// Where the window of the input method belongs.
     cursor: Option<Bounds<Pixels>>,
-    _subscriptions: [Subscription; 3],
+    /// Where the cells were drawn last.
+    pen: Option<Pen>,
+    pressed: Option<Pressed>,
+    /// The cell a program was told about last. It need not hear of every pixel.
+    told: Option<Spot>,
+    /// Parts of a line the wheel has turned.
+    turned: f32,
+    past: Past,
+    _subscriptions: [Subscription; 4],
+}
+
+/// What the mouse is doing while a button is down.
+#[derive(Clone, Copy)]
+enum Pressed {
+    Selects,
+    Tells(Button),
 }
 
 impl TerminalView {
@@ -28,6 +57,11 @@ impl TerminalView {
         let focus = cx.focus_handle();
         let subscriptions = [
             cx.observe(&terminal, |_, _, cx| cx.notify()),
+            cx.subscribe(&terminal, |_, _, event, cx| {
+                if let TerminalEvent::Copy(text) = event {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }
+            }),
             cx.on_focus(&focus, window, |this, _, cx| this.tell_focus(true, cx)),
             cx.on_blur(&focus, window, |this, _, cx| this.tell_focus(false, cx)),
         ];
@@ -36,6 +70,11 @@ impl TerminalView {
             focus,
             unfinished: None,
             cursor: None,
+            pen: None,
+            pressed: None,
+            told: None,
+            turned: 0.,
+            past: Past::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -60,11 +99,7 @@ impl TerminalView {
         let key = Key {
             name: &keystroke.key,
             text: keystroke.key_char.as_deref(),
-            held: Held {
-                control: keystroke.modifiers.control,
-                alt: keystroke.modifiers.alt,
-                shift: keystroke.modifiers.shift,
-            },
+            held: held(keystroke.modifiers),
         };
         let bytes = press(&key, self.terminal.read(cx).modes());
         if let Some(bytes) = bytes {
@@ -72,6 +107,236 @@ impl TerminalView {
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
         }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.terminal.update(cx, |terminal, cx| {
+            terminal.look(|screen| screen.selected_text(), cx)
+        });
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if paste_starts_commands(&text, self.terminal.read(cx).modes()) {
+            self.ask_to_paste(text, window, cx);
+        } else {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            let bytes = paste(text, terminal.modes());
+            terminal.send(bytes, cx);
+        });
+    }
+
+    /// The shell would run every line at once.
+    fn ask_to_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let title = match text.lines().count() {
+            1 => "Paste and run 1 line?".to_owned(),
+            lines => format!("Paste {lines} lines?"),
+        };
+        let shown = SharedString::from(text.clone());
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let (view, text, back) = (view.clone(), text.clone(), view.focus_handle(cx));
+            dialog
+                .confirm()
+                .title(title.clone())
+                .ok_text("Paste")
+                .child(
+                    div()
+                        .id("pasted")
+                        .max_h(theme::PASTE_HEIGHT)
+                        .overflow_y_scroll()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .font_features(theme::plain_letters())
+                        .text_size(cx.theme().mono_font_size)
+                        .child(shown.clone()),
+                )
+                // The dialog gives the focus back when it has faded away. Letters typed until then
+                // would be lost.
+                .on_cancel(move |_, window, cx| {
+                    back.focus(window, cx);
+                    true
+                })
+                .on_ok(move |_, window, cx| {
+                    view.focus_handle(cx).focus(window, cx);
+                    view.update(cx, |this, cx| this.paste_text(&text, cx));
+                    true
+                })
+        });
+    }
+
+    fn scroll_page(&mut self, is_up: bool, cx: &mut Context<Self>) {
+        // A program that fills the screen has pages of its own.
+        if self.terminal.read(cx).modes().alt_screen {
+            cx.propagate();
+            return;
+        }
+        self.terminal.update(cx, |terminal, cx| {
+            let lines = i32::from(terminal.size().lines);
+            terminal.look(
+                |screen| screen.scroll(if is_up { lines } else { -lines }),
+                cx,
+            );
+        });
+    }
+
+    fn spot(&self, position: Point<Pixels>, cx: &App) -> Option<Spot> {
+        let size = self.terminal.read(cx).size();
+        Some(self.pen.as_ref()?.spot(position, size))
+    }
+
+    /// Whether the program took what the mouse did. With Shift the mouse is the user's.
+    fn tell_mouse(
+        &mut self,
+        button: Option<Button>,
+        act: Act,
+        spot: Spot,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modes = self.terminal.read(cx).modes();
+        if modifiers.shift {
+            return false;
+        }
+        let bytes = mouse(button, act, spot.line, spot.column, held(modifiers), modes);
+        if let Some(bytes) = bytes {
+            self.terminal.update(cx, |terminal, _| terminal.tell(bytes));
+        }
+        modes.mouse != Mouse::Off
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let Some(spot) = self.spot(event.position, cx) else {
+            return;
+        };
+        let button = match event.button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Middle => Button::Middle,
+            MouseButton::Right => Button::Right,
+            MouseButton::Navigate(_) => return,
+        };
+        if self.tell_mouse(Some(button), Act::Down, spot, event.modifiers, cx) {
+            self.pressed = Some(Pressed::Tells(button));
+            self.told = Some(spot);
+            return;
+        }
+        match button {
+            Button::Left => {
+                let extent = match event.click_count {
+                    0 | 1 => Extent::Letters,
+                    2 => Extent::Word,
+                    _ => Extent::Line,
+                };
+                self.pressed = Some(Pressed::Selects);
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.look(|screen| screen.select(spot, extent), cx);
+                });
+            }
+            Button::Right => self.paste(&Paste, window, cx),
+            _ => {}
+        }
+    }
+
+    /// Also outside of the terminal, when the button was pressed inside.
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spot) = self.spot(event.position, cx) else {
+            return;
+        };
+        let button = match self.pressed {
+            Some(Pressed::Selects) => {
+                let beyond = if event.position.y < bounds.top() {
+                    1
+                } else if event.position.y > bounds.bottom() {
+                    -1
+                } else {
+                    0
+                };
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.look(
+                        |screen| {
+                            screen.scroll(beyond);
+                            screen.select_to(spot);
+                        },
+                        cx,
+                    );
+                });
+                return;
+            }
+            Some(Pressed::Tells(button)) => Some(button),
+            None if bounds.contains(&event.position) => None,
+            None => return,
+        };
+        let cell = Spot {
+            is_right_half: false,
+            ..spot
+        };
+        if self.told.replace(cell) != Some(cell) {
+            self.tell_mouse(button, Act::Move, spot, event.modifiers, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(Pressed::Tells(button)) = self.pressed.take()
+            && let Some(spot) = self.spot(event.position, cx)
+        {
+            // The program has heard of the press, so it hears of the end, with or without Shift.
+            let modifiers = Modifiers {
+                shift: false,
+                ..event.modifiers
+            };
+            self.tell_mouse(Some(button), Act::Up, spot, modifiers, cx);
+        }
+    }
+
+    fn on_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Windows knows how many lines the user wants for a turn. Touchpads speak of pixels.
+        self.turned += match event.delta {
+            ScrollDelta::Lines(lines) => lines.y,
+            ScrollDelta::Pixels(way) => way.y / theme::terminal_row_height(),
+        };
+        let whole = self.turned.trunc();
+        self.turned -= whole;
+        let lines = i32::from(theme::whole(whole.abs()));
+        let Some(spot) = self.spot(event.position, cx).filter(|_| lines > 0) else {
+            return;
+        };
+        let modes = self.terminal.read(cx).modes();
+        if modes.alt_screen || modes.mouse != Mouse::Off && !event.modifiers.shift {
+            let button = if whole > 0. {
+                Button::WheelUp
+            } else {
+                Button::WheelDown
+            };
+            for _ in 0..lines {
+                self.tell_mouse(Some(button), Act::Down, spot, event.modifiers, cx);
+            }
+            return;
+        }
+        let lines = if whole > 0. { lines } else { -lines };
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.look(|screen| screen.scroll(lines), cx)
+        });
     }
 
     /// Fits the terminal into its place, and gets everything ready to be painted.
@@ -82,16 +347,26 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Picture {
         let pen = Pen::new(bounds, window, cx);
+        let wanted = self.past.wanted();
         let snapshot = self.terminal.update(cx, |terminal, cx| {
             terminal.resize(pen.fitting(bounds), cx);
+            if let Some(offset) = wanted {
+                terminal.scroll_to(offset);
+            }
             terminal.snapshot()
         });
+        self.past.show(bounds, snapshot.history, snapshot.offset);
         let is_active = self.focus.is_focused(window) && window.is_window_active();
         let mut picture = Picture::default();
         for (line, row) in (0..).zip(&snapshot.rows) {
             for run in &row.runs {
                 pen.run(line, run, &mut picture, window);
             }
+        }
+        for (line, columns) in &snapshot.selection {
+            let width = columns.end - columns.start;
+            let place = pen.cells(*line, columns.start, width);
+            picture.marks.push((place, theme::selection()));
         }
         self.cursor = snapshot
             .cursor
@@ -101,7 +376,16 @@ impl TerminalView {
         } else if let Some(cursor) = snapshot.cursor {
             pen.cursor(cursor, &snapshot, is_active, &mut picture, window);
         }
+        self.pen = Some(pen);
         picture
+    }
+}
+
+fn held(modifiers: Modifiers) -> Held {
+    Held {
+        control: modifiers.control,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
     }
 }
 
@@ -109,6 +393,7 @@ impl TerminalView {
 #[derive(Default)]
 struct Picture {
     papers: Vec<(Bounds<Pixels>, Hsla)>,
+    marks: Vec<(Bounds<Pixels>, Hsla)>,
     boxes: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<(Point<Pixels>, ShapedLine)>,
     cursor: Option<(Bounds<Pixels>, Hsla)>,
@@ -119,7 +404,7 @@ struct Picture {
 
 impl Picture {
     fn paint(self, line_height: Pixels, window: &mut Window, cx: &mut App) {
-        for (bounds, color) in self.papers.into_iter().chain(self.boxes) {
+        for (bounds, color) in self.papers.into_iter().chain(self.marks).chain(self.boxes) {
             window.paint_quad(fill(bounds, color));
         }
         let mut write = |(origin, text): (Point<Pixels>, ShapedLine), window: &mut Window| {
@@ -173,9 +458,24 @@ impl Pen {
 
     fn fitting(&self, bounds: Bounds<Pixels>) -> Size {
         Size::new(
-            whole((bounds.size.width - theme::TERMINAL_EDGE * 2.) / self.cell.width),
-            whole((bounds.size.height - theme::TERMINAL_TOP) / self.cell.height),
+            theme::whole((bounds.size.width - theme::TERMINAL_EDGE * 2.) / self.cell.width),
+            theme::whole((bounds.size.height - theme::TERMINAL_TOP) / self.cell.height),
         )
+    }
+
+    /// The cell at a place in the window, or the nearest one.
+    fn spot(&self, position: Point<Pixels>, size: Size) -> Spot {
+        let from = position - self.origin;
+        let across = (from.x / self.cell.width).max(0.);
+        let (line, column) = (
+            theme::whole(from.y / self.cell.height),
+            theme::whole(across),
+        );
+        Spot {
+            line: line.min(size.lines - 1),
+            column: column.min(size.columns - 1),
+            is_right_half: column >= size.columns || across.fract() >= 0.5,
+        }
     }
 
     fn cells(&self, line: u16, column: u16, width: u16) -> Bounds<Pixels> {
@@ -355,16 +655,6 @@ fn letter_at(snapshot: &Snapshot, cursor: Cursor) -> Option<(String, Style)> {
     Some((text, run.style))
 }
 
-/// How many cells fit.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "too small and too big ones end at the limits"
-)]
-fn whole(cells: f32) -> u16 {
-    cells as u16
-}
-
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
@@ -462,14 +752,19 @@ impl Render for TerminalView {
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
         div()
+            .id("terminal")
+            .test_support()
+            .relative()
             .size_full()
             .key_context(TERMINAL)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
-            )
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| this.scroll_page(true, cx)))
+            .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_page(false, cx)))
+            .on_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .on_scroll(cx.listener(Self::on_wheel))
             .cursor_text()
             .child(
                 canvas(
@@ -477,11 +772,27 @@ impl Render for TerminalView {
                         before.update(cx, |this, cx| this.prepare(bounds, window, cx))
                     },
                     move |bounds, picture, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, view.clone()),
+                            cx,
+                        );
+                        let moving = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase.bubble() {
+                                moving.update(cx, |this, cx| this.on_mouse_move(event, bounds, cx));
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.bubble() {
+                                view.update(cx, |this, cx| this.on_mouse_up(event, cx));
+                            }
+                        });
                         picture.paint(theme::terminal_row_height(), window, cx);
                     },
                 )
                 .size_full(),
             )
+            .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
     }
 }

@@ -11,12 +11,13 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions, px, size,
-    test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, Modifiers, ScrollDelta,
+    TestAppContext, Window, WindowOptions, point, px, size,
+    test::{ClickOptions, TestWindowExt as _},
 };
 use rmote::{actions, terminal::Terminal, theme, workspace::Workspace};
 use rmote_core::Program;
-use rmote_terminal::{Row, Snapshot};
+use rmote_terminal::{Mouse, Row, Snapshot};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -91,6 +92,36 @@ impl Fixture {
         });
     }
 
+    /// Acts on a freshly drawn window and waits for everything that follows.
+    fn in_window<T>(
+        &self,
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut Window, &mut App) -> T,
+    ) -> T {
+        let result = cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    /// Clicks twice on the first word of the row with this text.
+    fn double_click(&self, text: &str, modifiers: Modifiers, cx: &mut TestAppContext) {
+        let line = self.rows(cx).iter().position(|row| row == text).unwrap();
+        let down = theme::terminal_row_height() * (line as f32 + 0.5);
+        let place = point(theme::TERMINAL_EDGE + px(12.), theme::TERMINAL_TOP + down);
+        let options = ClickOptions::new()
+            .with_offset(place)
+            .with_count(2)
+            .with_modifiers(modifiers);
+        self.in_window(cx, |window, cx| {
+            window.click_with_options("terminal", options, cx)
+        });
+    }
+
     fn command(&self, text: &str, cx: &mut TestAppContext) {
         cx.simulate_input(self.window, text);
         cx.simulate_keystrokes(self.window, "enter");
@@ -145,4 +176,102 @@ async fn tab_and_escape_belong_to_the_program(cx: &mut TestAppContext) {
     window.until(cx, "the answer", |rows| {
         rows.iter().any(|row| row == "here")
     });
+}
+
+#[gpui_kit::test]
+async fn copy_puts_the_selection_into_the_clipboard(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("echo wonderful", cx);
+    window.until(cx, "the word", |rows| {
+        rows.iter().any(|row| row == "wonderful")
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
+    // Without a selection nothing changes.
+    cx.simulate_keystrokes(window.window, "ctrl-shift-c");
+    let copied = |cx: &mut TestAppContext| cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(copied(cx), "before");
+    window.double_click("wonderful", Modifiers::default(), cx);
+    cx.simulate_keystrokes(window.window, "ctrl-shift-c");
+    assert_eq!(copied(cx), "wonderful");
+}
+
+#[gpui_kit::test]
+async fn several_lines_are_asked_about_first(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("echo one\necho two\n".to_owned()));
+    let is_asked =
+        |cx: &mut TestAppContext| window.in_window(cx, |window, _| window.try_find("ok").is_some());
+
+    cx.simulate_keystrokes(window.window, "ctrl-shift-v");
+    assert!(is_asked(cx));
+    window.in_window(cx, |window, cx| window.click("cancel", cx));
+    assert!(!window.rows(cx).concat().contains("echo"));
+
+    cx.simulate_keystrokes(window.window, "ctrl-shift-v");
+    window.in_window(cx, |window, cx| window.click("ok", cx));
+    window.until(cx, "both answers", |rows| {
+        rows.iter().any(|row| row == "one") && rows.iter().any(|row| row == "two")
+    });
+    // And the keys belong to the terminal again.
+    window.command("echo three", cx);
+    window.until(cx, "the third", |rows| {
+        rows.iter().any(|row| row == "three")
+    });
+}
+
+#[gpui_kit::test]
+async fn one_line_is_pasted_at_once(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("echo pasted".to_owned()));
+    window.in_window(cx, |window, cx| window.right_click("terminal", cx));
+    window.until(cx, "the text", |rows| {
+        rows.iter().any(|row| row.ends_with(">echo pasted"))
+    });
+}
+
+#[gpui_kit::test]
+async fn the_mouse_belongs_to_a_program_that_wants_it(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("echo wonderful", cx);
+    window.until(cx, "the word", |rows| {
+        rows.iter().any(|row| row == "wonderful")
+    });
+    // As if the program had asked for the mouse. The console of Windows lets this through for Linux only.
+    window.terminal(cx).update(cx, |terminal, cx| {
+        terminal.look(|screen| screen.feed(b"\x1b[?1000h"), cx);
+    });
+    assert_eq!(window.snapshot(cx).modes.mouse, Mouse::Click);
+    window.double_click("wonderful", Modifiers::default(), cx);
+    assert_eq!(window.snapshot(cx).selection, []);
+    window.double_click("wonderful", Modifiers::shift(), cx);
+    assert_eq!(window.snapshot(cx).selection.len(), 1);
+}
+
+#[gpui_kit::test]
+async fn the_past_can_be_looked_at(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("for /l %i in (1,1,200) do @echo line %i", cx);
+    window.until(cx, "the last line", |rows| {
+        rows.iter().any(|row| row == "line 200")
+    });
+    window.prompt(cx);
+    let lines = usize::from(window.snapshot(cx).size.lines);
+    cx.simulate_keystrokes(window.window, "shift-pageup");
+    assert_eq!(window.snapshot(cx).offset, lines);
+    let turn = |cx: &mut TestAppContext, lines| {
+        let turn = ScrollDelta::Lines(point(0., lines));
+        window.in_window(cx, |window, cx| window.scroll("terminal", turn, cx));
+    };
+    turn(cx, 3.);
+    assert_eq!(window.snapshot(cx).offset, lines + 3);
+    turn(cx, -1.);
+    assert_eq!(window.snapshot(cx).offset, lines + 2);
+    // What is typed can be seen.
+    cx.simulate_input(window.window, "x");
+    assert_eq!(window.snapshot(cx).offset, 0);
 }

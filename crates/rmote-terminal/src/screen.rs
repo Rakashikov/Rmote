@@ -9,8 +9,8 @@ use std::{
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
-    index::Line,
-    selection::SelectionRange,
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionRange, SelectionType},
     term::{
         ClipboardType, Config, Osc52, Term, TermMode,
         cell::{Cell, Flags},
@@ -49,6 +49,22 @@ impl Colors {
             _ => self.foreground,
         }
     }
+}
+
+/// A place on the visible screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub line: u16,
+    pub column: u16,
+    pub is_right_half: bool,
+}
+
+/// How much is selected at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Letters,
+    Word,
+    Line,
 }
 
 /// What a program wants from outside of its screen.
@@ -168,6 +184,55 @@ impl Screen {
     /// Positive goes back in time.
     pub fn scroll(&mut self, lines: i32) {
         self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    /// So many lines above the end, or as many as there are.
+    pub fn scroll_to(&mut self, offset: usize) {
+        let to = i32::try_from(offset).unwrap_or(i32::MAX);
+        let from = i32::try_from(self.term.grid().display_offset()).unwrap_or(0);
+        self.scroll(to - from);
+    }
+
+    fn point(&self, spot: Spot) -> (Point, Side) {
+        let line = Line(spot.line.min(self.size.lines - 1).into());
+        let point = Point::new(
+            line - self.term.grid().display_offset(),
+            Column(spot.column.min(self.size.columns - 1).into()),
+        );
+        let side = if spot.is_right_half {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (point, side)
+    }
+
+    pub fn select(&mut self, from: Spot, extent: Extent) {
+        let kind = match extent {
+            Extent::Letters => SelectionType::Simple,
+            Extent::Word => SelectionType::Semantic,
+            Extent::Line => SelectionType::Lines,
+        };
+        let (point, side) = self.point(from);
+        self.term.selection = Some(Selection::new(kind, point, side));
+    }
+
+    /// Words and lines stay whole.
+    pub fn select_to(&mut self, to: Spot) {
+        let (point, side) = self.point(to);
+        if let Some(selection) = &mut self.term.selection {
+            selection.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
     }
 
     pub fn scroll_to_end(&mut self) {
@@ -549,5 +614,75 @@ mod tests {
         screen.show_held_back();
         assert_eq!(rows(&screen)[0], "half");
         assert_eq!(screen.holds_back_until(), None);
+    }
+
+    fn spot(line: u16, column: u16) -> Spot {
+        Spot {
+            line,
+            column,
+            is_right_half: false,
+        }
+    }
+
+    #[test]
+    fn a_word_is_selected_whole() {
+        let mut screen = screen();
+        screen.feed("one привет two".as_bytes());
+        screen.select(spot(0, 6), Extent::Word);
+        assert_eq!(screen.selected_text().as_deref(), Some("привет"));
+        assert_eq!(screen.snapshot().selection, [(0, 4..10)]);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_screen_is_copied_as_one() {
+        let mut screen = screen();
+        screen.feed(b"first\r\n0123456789012345678901234\r\nlast");
+        screen.select(spot(1, 3), Extent::Line);
+        assert_eq!(
+            screen.selected_text().as_deref().map(str::trim_end),
+            Some("0123456789012345678901234")
+        );
+    }
+
+    #[test]
+    fn letters_are_selected_from_half_to_half() {
+        let mut screen = screen();
+        screen.feed(b"abcdef");
+        screen.select(spot(0, 1), Extent::Letters);
+        assert_eq!(screen.selected_text(), None);
+        screen.select_to(Spot {
+            is_right_half: true,
+            ..spot(0, 3)
+        });
+        assert_eq!(screen.selected_text().as_deref(), Some("bcd"));
+        screen.clear_selection();
+        assert_eq!(screen.selected_text(), None);
+    }
+
+    #[test]
+    fn the_selection_moves_with_its_text() {
+        let mut screen = screen();
+        screen.feed(b"wanted\r\nb\r\nc\r\nd");
+        screen.select(spot(0, 0), Extent::Word);
+        screen.feed(b"\r\ne\r\nf");
+        assert_eq!(screen.selected_text().as_deref(), Some("wanted"));
+        // Above the screen, until one scrolls there.
+        assert_eq!(screen.snapshot().selection, []);
+        screen.scroll(2);
+        assert_eq!(screen.snapshot().selection, [(0, 0..6)]);
+        screen.select(spot(1, 0), Extent::Word);
+        assert_eq!(screen.selected_text().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn one_can_go_to_any_line_of_the_past() {
+        let mut screen = screen();
+        for _ in 0..50 {
+            screen.feed(b"x\r\n");
+        }
+        screen.scroll_to(30);
+        assert_eq!(screen.snapshot().offset, 30);
+        screen.scroll_to(5000);
+        assert_eq!(screen.snapshot().offset, screen.snapshot().history);
     }
 }

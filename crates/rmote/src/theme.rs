@@ -28,6 +28,8 @@ pub const TERMINAL_TOP: Pixels = px(12.);
 pub const TERMINAL_LINE: Pixels = px(1.);
 /// A cursor that is no block.
 pub const TERMINAL_CURSOR: Pixels = px(2.);
+/// The text that is about to be pasted scrolls when it is longer.
+pub const PASTE_HEIGHT: Pixels = px(200.);
 /// How much is left of letters that a program wants faint.
 pub const FAINT: f32 = 0.6;
 
@@ -98,6 +100,21 @@ pub fn ink(ink: Ink, is_on_window: bool) -> Hsla {
 /// A line of the terminal, a little airier than code.
 pub fn terminal_row_height() -> Pixels {
     px((f32::from(CODE_SIZE) * 11. / 6.).round())
+}
+
+/// Behind selected text.
+pub fn selection() -> Hsla {
+    Hsla::from(rgb(ACCENT)).opacity(0.3)
+}
+
+/// How many whole cells there are.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "too small and too big numbers end at the limits"
+)]
+pub fn whole(cells: f32) -> u16 {
+    cells as u16
 }
 
 /// `--` and `->` stay what was typed: joined letters swallow the space beside them.

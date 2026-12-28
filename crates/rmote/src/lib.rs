@@ -3,6 +3,7 @@
 pub mod actions;
 mod boxes;
 mod logo;
+mod past;
 pub mod terminal;
 mod terminal_view;
 pub mod theme;

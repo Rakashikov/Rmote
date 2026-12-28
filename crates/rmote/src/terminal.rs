@@ -36,6 +36,12 @@ struct News {
     ended: Option<Option<u32>>,
 }
 
+/// Until the window has drawn it.
+const FIRST_SIZE: Size = Size {
+    columns: 80,
+    lines: 24,
+};
+
 pub struct Terminal {
     program: Program,
     screen: Arc<FairMutex<Screen>>,
@@ -53,7 +59,7 @@ impl EventEmitter<TerminalEvent> for Terminal {}
 
 impl Terminal {
     pub fn start(program: Program, _: &mut Context<Self>) -> Self {
-        let screen = Screen::new(Size::new(80, 24), theme::terminal_colors());
+        let screen = Screen::new(FIRST_SIZE, theme::terminal_colors());
         Self {
             program,
             screen: Arc::new(FairMutex::new(screen)),
@@ -77,6 +83,15 @@ impl Terminal {
             .unwrap_or_else(|| self.program.name.clone().into())
     }
 
+    pub fn size(&self) -> Size {
+        self.size.unwrap_or(FIRST_SIZE)
+    }
+
+    /// Called while the window is drawn, like `resize`.
+    pub fn scroll_to(&mut self, offset: usize) {
+        self.screen.lock().scroll_to(offset);
+    }
+
     pub fn modes(&self) -> Modes {
         self.screen.lock().modes()
     }
@@ -93,13 +108,29 @@ impl Terminal {
         self.screen.lock().snapshot()
     }
 
-    /// Something the user did, so the end of the text comes into sight.
+    /// Changes what is in sight or selected.
+    pub fn look<T>(&mut self, act: impl FnOnce(&mut Screen) -> T, cx: &mut Context<Self>) -> T {
+        cx.notify();
+        act(&mut self.screen.lock())
+    }
+
+    /// What was typed or pasted, so the end of the text comes into sight.
     pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.look(
+            |screen| {
+                screen.scroll_to_end();
+                screen.clear_selection();
+            },
+            cx,
+        );
+        self.tell(bytes);
+    }
+
+    /// Passes something on without touching what is in sight.
+    pub fn tell(&mut self, bytes: Vec<u8>) {
         if self.state != State::Runs {
             return;
         }
-        self.screen.lock().scroll_to_end();
-        cx.notify();
         match &self.shell {
             // When it has ended just now the news of it is on its way.
             Some(shell) => drop(shell.write(bytes)),

@@ -7,7 +7,7 @@ pub const CONTEXT: &str = "RMote";
 /// The key context of a terminal, where nearly every key belongs to the program.
 pub const TERMINAL: &str = "Terminal";
 
-actions!(rmote, [Quit]);
+actions!(rmote, [Quit, Copy, Paste, ScrollPageUp, ScrollPageDown]);
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -15,6 +15,16 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(
         ["tab", "shift-tab", "ctrl-c"].map(|keys| KeyBinding::new(keys, NoAction, Some(TERMINAL))),
     );
+    let here = Some(TERMINAL);
+    // Ctrl with a letter belongs to the program.
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-c", Copy, here),
+        KeyBinding::new("ctrl-insert", Copy, here),
+        KeyBinding::new("ctrl-shift-v", Paste, here),
+        KeyBinding::new("shift-insert", Paste, here),
+        KeyBinding::new("shift-pageup", ScrollPageUp, here),
+        KeyBinding::new("shift-pagedown", ScrollPageDown, here),
+    ]);
     // The menu bar inside the window reads the first list, a system menu bar the second.
     let owned = menus().into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
