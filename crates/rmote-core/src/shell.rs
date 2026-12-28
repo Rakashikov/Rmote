@@ -12,6 +12,7 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 
 use crate::remote::Remote;
 
@@ -21,7 +22,7 @@ pub const PIECE: usize = 64 * 1024;
 /// Asking for the distributions must not flash a console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
     pub name: String,
     pub file: PathBuf,

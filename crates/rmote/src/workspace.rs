@@ -1,12 +1,12 @@
 //! The window: its title bar, one tab for every shell, and the status bar.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -25,7 +25,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rmote_core::{
-    Address, Change, Host, Program, Question, Recent, Secret, Settings, Status, Vault,
+    Address, Change, Host, Program, Question, Recent, Secret, Settings, Status, Store, Vault,
 };
 
 use crate::{
@@ -38,8 +38,9 @@ use crate::{
     host_dialog,
     library::{Kept, Library, NotWritten},
     logo::logo,
+    place::{Place, TabPlace, WindowPlace},
     questions,
-    sidebar::{Sidebar, Wish},
+    sidebar::{Folded, Sidebar, Wish},
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
@@ -56,6 +57,14 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
     columns: Entity<ResizableState>,
+    /// With which it begins.
+    sidebar_width: Pixels,
+    /// `None` when nothing is remembered.
+    places: Option<Store<Place>>,
+    window_place: Option<WindowPlace>,
+    /// As it was written last.
+    place: Place,
+    remembering: Option<Task<()>>,
     address: Entity<InputState>,
     /// What Enter was pressed on last.
     typed: SharedString,
@@ -111,6 +120,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (places, place) = (kept.places.clone(), kept.place.clone());
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let library = cx.new(|cx| Library::new(kept, vault.unwrap_or_else(Vault::in_memory), cx));
         let focus = cx.focus_handle();
@@ -126,12 +136,28 @@ impl Workspace {
                 InputEvent::PressEnter { .. } => this.connect_as_typed(window, cx),
                 _ => {}
             });
+        let columns = cx.new(|_| ResizableState::default());
         let this = cx.entity();
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
             subscription,
             cx.subscribe_in(&sidebar, window, |this, _, wish, window, cx| {
                 this.fulfil(wish, window, cx);
+            }),
+            cx.subscribe(&sidebar, |this, _, _: &Folded, cx| this.remember_soon(cx)),
+            cx.observe(&columns, |this, _, cx| this.remember_soon(cx)),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                if let Some(place) = WindowPlace::of(window, cx) {
+                    this.window_place = Some(place);
+                    this.remember_soon(cx);
+                }
+            }),
+            cx.observe_self(Self::remember_soon),
+            // The window can go alone, or with the whole program.
+            cx.on_release(|this, cx| this.remember_now(cx)),
+            cx.on_app_quit(|this, cx| {
+                this.remember_now(cx);
+                async {}
             }),
             cx.observe(&library, |this, library, cx| {
                 this.rename_tabs(&library, cx);
@@ -147,7 +173,12 @@ impl Workspace {
             settings,
             library,
             sidebar,
-            columns: cx.new(|_| ResizableState::default()),
+            columns,
+            places,
+            sidebar_width: theme::sidebar_width(place.sidebar),
+            window_place: place.window,
+            place: place.clone(),
+            remembering: None,
             address,
             typed: SharedString::default(),
             complaint: None,
@@ -159,8 +190,116 @@ impl Workspace {
             programs: vec![Program::powershell()],
             _subscriptions: subscriptions,
         };
+        this.restore(place, window, cx);
         this.focus_active(window, cx);
         this
+    }
+
+    /// Servers wait for a click: nothing goes out by itself.
+    fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.close_folders(place.closed_folders, cx);
+        });
+        let mut active = 0;
+        for (ix, tab) in place.tabs.into_iter().enumerate() {
+            if let Some(source) = self.source_of(tab, cx) {
+                if ix <= place.active {
+                    active = self.tabs.len();
+                }
+                self.add_tab(source, window, cx);
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.activate(active, window, cx);
+        }
+    }
+
+    fn source_of(&self, tab: TabPlace, cx: &mut Context<Self>) -> Option<Source> {
+        let (address, host) = match tab {
+            TabPlace::Shell(program) => return Some(Source::Program(program)),
+            TabPlace::Host(id) => {
+                let host = self.library.read(cx).hosts().host(id)?.clone();
+                (host.address.clone(), Some(host))
+            }
+            TabPlace::Address(address) => (address, None),
+        };
+        let connection = self.connection_to(address, host, None, true, cx)?;
+        Some(Source::Server(connection))
+    }
+
+    /// Where the user is now.
+    fn place(&self, cx: &App) -> Place {
+        let tab = |tab: &Tab| match tab.terminal.read(cx).source() {
+            Source::Program(program) => TabPlace::Shell(program.clone()),
+            Source::Server(connection) => {
+                let connection = connection.read(cx);
+                let hosts = self.library.read(cx).hosts();
+                let host = connection.host().filter(|id| hosts.host(*id).is_some());
+                host.map_or_else(
+                    || TabPlace::Address(connection.address().clone()),
+                    TabPlace::Host,
+                )
+            }
+        };
+        // Nothing before the first drawing.
+        let sidebar = self.columns.read(cx).sizes().first().copied();
+        Place {
+            window: self.window_place,
+            sidebar: sidebar.map(f32::from).or(self.place.sidebar),
+            closed_folders: self.sidebar.read(cx).closed().clone(),
+            tabs: self.tabs.iter().map(tab).collect(),
+            active: self.active,
+        }
+    }
+
+    /// Programs change their titles all the time. Once a second is enough.
+    fn remember_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(places) = self.places.clone().filter(|_| self.remembering.is_none()) else {
+            return;
+        };
+        self.remembering = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let changed = this.update(cx, |this, cx| {
+                    let changed = this.changed_place(cx);
+                    if changed.is_none() {
+                        // Lets go of this very task, so it must have nothing left to do.
+                        this.remembering = None;
+                    }
+                    changed
+                });
+                let Ok(Some(place)) = changed else {
+                    return;
+                };
+                let places = places.clone();
+                let writing = cx.background_executor().spawn(async move {
+                    if let Err(error) = places.replace(&place) {
+                        tracing::warn!(%error, "the open tabs were not remembered");
+                    }
+                });
+                writing.await;
+            }
+        }));
+    }
+
+    fn changed_place(&mut self, cx: &App) -> Option<Place> {
+        let place = self.place(cx);
+        (place != self.place).then(|| {
+            self.place = place.clone();
+            place
+        })
+    }
+
+    /// The program ends, so this has to wait for the disk.
+    fn remember_now(&mut self, cx: &App) {
+        self.remembering = None;
+        let place = self.changed_place(cx);
+        if let Some(places) = self.places.take() {
+            let written = places.replace(place.as_ref().unwrap_or(&self.place));
+            if let Err(error) = written {
+                tracing::warn!(%error, "the open tabs were not remembered");
+            }
+        }
     }
 
     pub fn library(&self) -> &Entity<Library> {
@@ -390,19 +529,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut settings) = self.settings.clone() else {
+        let Some(connection) = self.connection_to(address, host, first, false, cx) else {
             self.complaint = Some("Windows does not say where your home folder is".into());
             cx.notify();
             return;
         };
         self.address
             .update(cx, |address, cx| address.set_value("", window, cx));
+        self.open_source(Source::Server(connection), window, cx);
+    }
+
+    /// `None` when there is no home folder with keys.
+    fn connection_to(
+        &self,
+        address: Address,
+        host: Option<Host>,
+        first: Option<(Secret, bool)>,
+        is_asleep: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Connection>> {
+        let mut settings = self.settings.clone()?;
         settings.first = first;
         if let Some(host) = &host {
             settings.way = host.way.clone();
         }
         let host = host.map(|host| (host.id, host.name));
-        let connection = cx.new(|cx| Connection::open(address, host, settings, cx));
+        let connection = cx.new(|cx| {
+            if is_asleep {
+                Connection::asleep(address, host, settings)
+            } else {
+                Connection::open(address, host, settings, cx)
+            }
+        });
         let library = self.library.clone();
         let mut is_written = false;
         cx.subscribe(&connection, move |_, connection, _: &StatusChanged, cx| {
@@ -417,7 +575,7 @@ impl Workspace {
             }
         })
         .detach();
-        self.open_source(Source::Server(connection), window, cx);
+        Some(connection)
     }
 
     /// One more tab like this one. On a server it needs no second sign-in.
@@ -429,6 +587,11 @@ impl Workspace {
     }
 
     fn open_source(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(source, window, cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn add_tab(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         let mut subscriptions = Vec::new();
         let name = match &source {
             Source::Program(program) => program.name.clone().into(),
@@ -457,7 +620,6 @@ impl Workspace {
             view,
             _subscriptions: subscriptions,
         });
-        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     /// The question that waits in the tab in sight. Those of other tabs wait until they are.
@@ -973,7 +1135,7 @@ impl Render for Workspace {
                         .with_state(&self.columns)
                         .child(
                             resizable_panel()
-                                .size(theme::SIDEBAR_WIDTH)
+                                .size(self.sidebar_width)
                                 .size_range(theme::SIDEBAR_LEAST..theme::SIDEBAR_MOST)
                                 .fixed()
                                 .child(self.sidebar.clone()),

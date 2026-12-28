@@ -123,12 +123,10 @@ impl Sidebar {
         self.arrange(cx);
     }
 
-    #[expect(dead_code, reason = "session.json comes next")]
     pub fn closed(&self) -> &BTreeSet<String> {
         &self.closed
     }
 
-    #[expect(dead_code, reason = "session.json comes next")]
     pub fn close_folders(&mut self, closed: BTreeSet<String>, cx: &mut Context<Self>) {
         self.closed = closed;
         self.arrange(cx);

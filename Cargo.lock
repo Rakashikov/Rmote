@@ -6843,6 +6843,7 @@ dependencies = [
  "rmote-core",
  "rmote-terminal",
  "russh",
+ "serde",
  "tempfile",
  "tokio",
  "tracing",

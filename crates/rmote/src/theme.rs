@@ -5,12 +5,14 @@
 use std::{borrow::Cow, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, FontFeatures, Hsla, Pixels, Size, WindowBounds,
+    Anchor, App, Bounds, DisplayId, FontFeatures, Hsla, Pixels, Size, WindowBounds,
     component::{Theme, ThemeMode},
-    px, rgb, rgba, size,
+    point, px, rgb, rgba, size,
 };
 use rmote_core::Color;
 use rmote_terminal::{Colors, Ink};
+
+use crate::place::WindowPlace;
 
 const FONT: &str = "Geist";
 const FONT_MONO: &str = "Geist Mono";
@@ -196,9 +198,37 @@ pub fn window_least() -> Size<Pixels> {
     size(px(640.), px(400.))
 }
 
-/// Where the window opens.
-pub fn window_bounds(cx: &App) -> WindowBounds {
-    WindowBounds::centered(None, size(px(1280.), px(800.)), cx)
+/// Where the window opens, and on which screen: where it was, if that screen is still there.
+pub fn window_bounds(place: Option<WindowPlace>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let known = place.and_then(|place| {
+        let least = window_least();
+        let bounds = Bounds {
+            origin: point(px(place.x), px(place.y)),
+            size: size(
+                px(place.width).max(least.width),
+                px(place.height).max(least.height),
+            ),
+        };
+        let mut displays = cx.displays().into_iter();
+        let display = displays.find(|display| display.bounds().contains(&bounds.center()))?;
+        let bounds = if place.is_maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        Some((bounds, Some(display.id())))
+    });
+    known.unwrap_or_else(|| {
+        let size = size(px(1280.), px(800.));
+        (WindowBounds::centered(None, size, cx), None)
+    })
+}
+
+/// How wide the list of servers begins.
+pub fn sidebar_width(remembered: Option<f32>) -> Pixels {
+    remembered.map_or(SIDEBAR_WIDTH, |width| {
+        px(width).clamp(SIDEBAR_LEAST, SIDEBAR_MOST)
+    })
 }
 
 /// Loads the fonts and turns the component theme into RMote's.

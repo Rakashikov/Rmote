@@ -76,16 +76,30 @@ impl<T: Stored> Store<T> {
 
     /// Changes what is in the file now, and not what this window saw last.
     pub fn change(&self, act: impl FnOnce(&mut T)) -> Result<T, StoreError> {
-        if let Some(folder) = self.path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let lock = File::create(self.path.with_extension("lock"))?;
-        // Is given back together with the file.
-        patiently(|| lock.try_lock().map_err(from_lock))?;
+        let _lock = self.lock()?;
         let mut kept = self.read()?;
         act(&mut kept);
         self.write(&kept)?;
         Ok(kept)
+    }
+
+    /// For what is not worth repairing. Only the file of a newer RMote stays.
+    pub fn replace(&self, kept: &T) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        if let Err(StoreError::TooNew) = self.read() {
+            return Err(StoreError::TooNew);
+        }
+        self.write(kept)
+    }
+
+    /// Is given back together with the file.
+    fn lock(&self) -> Result<File, StoreError> {
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let lock = File::create(self.path.with_extension("lock"))?;
+        patiently(|| lock.try_lock().map_err(from_lock))?;
+        Ok(lock)
     }
 
     fn write(&self, kept: &T) -> Result<(), StoreError> {
@@ -199,6 +213,20 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_damaged_file_can_be_replaced_but_not_a_newer_one() {
+        let (_folder, path, store) = store();
+        let kept = Words {
+            words: vec!["one".to_owned()],
+        };
+        store.replace(&kept).unwrap();
+        fs::write(&path, "damaged").unwrap();
+        store.replace(&kept).unwrap();
+        assert_eq!(store.read().unwrap(), kept);
+        fs::write(&path, "{\"version\": 2}").unwrap();
+        assert!(matches!(store.replace(&kept), Err(StoreError::TooNew)));
     }
 
     #[test]

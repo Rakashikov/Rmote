@@ -10,6 +10,7 @@ pub mod library;
 mod logo;
 mod palette;
 mod past;
+pub mod place;
 mod questions;
 mod sidebar;
 mod start;

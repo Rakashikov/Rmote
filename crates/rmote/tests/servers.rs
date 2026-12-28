@@ -12,8 +12,11 @@ use gpui_kit::{
     component::WindowExt as _,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use rmote::theme;
-use rmote_core::{Change, Entry, Host, Way};
+use rmote::{
+    place::{Place, TabPlace, WindowPlace},
+    theme,
+};
+use rmote_core::{Change, Entry, Host, Program, Store, Way};
 use window::{Before, Fixture, prepare};
 
 // The list and the tabs.
@@ -616,4 +619,136 @@ async fn ctrl_k_belongs_to_the_program_in_a_terminal(cx: &mut TestAppContext) {
     window.keys("ctrl-shift-k", cx);
     let has_dialog = window.in_window(cx, |window, cx| window.has_active_dialog(cx));
     assert!(has_dialog);
+}
+
+// The next start.
+
+impl Fixture {
+    fn close(self, cx: &mut TestAppContext) {
+        self.in_window(cx, |window, _| window.remove_window());
+        drop(self);
+        // What nobody holds any more is let go after an update.
+        cx.update(|_| {});
+        cx.run_until_parked();
+    }
+}
+
+fn place(before: &Before) -> Place {
+    let store = Store::<Place>::new(before.files().join("session.json"));
+    store.read().unwrap()
+}
+
+#[gpui_kit::test]
+async fn the_tabs_come_back_and_wait(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let [web, ..] = two_folders(&before);
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click("start PowerShell", cx);
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    window.command("echo secret words", cx);
+    window.until_row("secret words", cx);
+    window.keys("ctrl-shift-n", cx);
+    let other = format!("me@localhost:{}", window.server.port);
+    window.types(&other, cx);
+    window.keys("enter", cx);
+    window.until_seen("fingerprint", cx);
+    window.click("cancel", cx);
+    window.let_time_pass(cx);
+    window.keys("ctrl-tab ctrl-tab", cx);
+    window.click("folder Staging", cx);
+    window.close(cx);
+    let kept = place(&before);
+    let tabs = [
+        TabPlace::Shell(Program::powershell()),
+        TabPlace::Host(web.id),
+        TabPlace::Address(other.parse().unwrap()),
+    ];
+    assert_eq!((kept.tabs.as_slice(), kept.active), (&tabs[..], 1));
+    let text = fs::read_to_string(before.files().join("session.json")).unwrap();
+    assert!(!text.contains("secret words"), "{text}");
+
+    let connections = before.server.connections();
+    let window = before.open(cx).await;
+    assert_eq!(window.count(cx), 3);
+    assert!(window.sees("not connected", cx));
+    assert!(window.sees("folder Staging", cx));
+    window.let_time_pass(cx);
+    assert_eq!(before.server.connections(), connections);
+    window.keys("enter", cx);
+    window.prompt(cx);
+    window.command("echo here", cx);
+    window.until_row("here", cx);
+}
+
+#[gpui_kit::test]
+async fn a_click_in_the_list_wakes_a_tab(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let [web, _, db] = two_folders(&before);
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    window.click(row(&db), cx);
+    window.prompt(cx);
+    window.close(cx);
+    // One of them is not in the list any more.
+    let remove = Change::Remove(db.id);
+    before.hosts().change(|hosts| hosts.apply(remove)).unwrap();
+    let window = before.open(cx).await;
+    assert_eq!(window.count(cx), 1);
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    assert_eq!(window.count(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn without_tabs_it_begins_with_the_start_page(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    fs::create_dir_all(before.files()).unwrap();
+    fs::write(before.files().join("session.json"), "damaged").unwrap();
+    let window = before.open(cx).await;
+    assert_eq!(window.count(cx), 0);
+    assert!(window.sees("address", cx));
+    window.click("start PowerShell", cx);
+    window.close(cx);
+    assert_eq!(place(&before).tabs.len(), 1);
+}
+
+#[gpui_kit::test]
+async fn it_remembers_also_when_it_does_not_end_well(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let window = before.open(cx).await;
+    window.click("start PowerShell", cx);
+    cx.simulate_window_resize(window.window, theme::window_least());
+    window.until("the file", cx, |cx| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        let kept = place(&before);
+        let width = kept.window.map(|window| window.width);
+        kept.tabs.len() == 1 && width == Some(f32::from(theme::window_least().width))
+    });
+}
+
+#[gpui_kit::test]
+async fn a_window_of_a_screen_that_is_gone_comes_to_the_middle(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let place = |x| WindowPlace {
+            x,
+            y: 10.,
+            width: 700.,
+            height: 500.,
+            is_maximized: false,
+        };
+        let (bounds, _) = theme::window_bounds(Some(place(20.)), cx);
+        assert_eq!(WindowPlace::from(bounds), place(20.));
+        let (bounds, _) = theme::window_bounds(Some(place(90_000.)), cx);
+        let (middle, _) = theme::window_bounds(None, cx);
+        assert_eq!(WindowPlace::from(bounds), WindowPlace::from(middle));
+    });
 }

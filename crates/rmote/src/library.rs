@@ -7,17 +7,25 @@ use async_channel::Sender;
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{Address, Change, Entry, Hosts, Store, StoreError, Vault};
 
+use crate::place::Place;
+
 /// What was read before the window opened.
 pub struct Kept {
     store: Option<Store<Hosts>>,
     hosts: Result<Hosts, StoreError>,
+    pub(crate) places: Option<Store<Place>>,
+    pub place: Place,
 }
 
 impl Kept {
     /// Reads the files of RMote in this folder. Waits for the disk.
     pub fn read(folder: &Path) -> Self {
         let store = Store::new(folder.join("hosts.json"));
+        let places = Store::new(folder.join("session.json"));
         Self {
+            // Without it RMote simply begins anew.
+            place: places.read().unwrap_or_default(),
+            places: Some(places),
             hosts: store.read(),
             store: Some(store),
         }
@@ -28,6 +36,8 @@ impl Kept {
         Self {
             store: None,
             hosts: Ok(Hosts::default()),
+            places: None,
+            place: Place::default(),
         }
     }
 
@@ -54,7 +64,7 @@ impl EventEmitter<NotWritten> for Library {}
 
 impl Library {
     pub fn new(kept: Kept, vault: Vault, cx: &mut Context<Self>) -> Self {
-        let Kept { store, hosts } = kept;
+        let Kept { store, hosts, .. } = kept;
         let problem = hosts.as_ref().err().map(|error| {
             let what = format!(
                 "The list of servers cannot be read: {error}. RMote leaves the file as it is."

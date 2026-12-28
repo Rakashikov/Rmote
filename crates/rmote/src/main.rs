@@ -2,7 +2,7 @@
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
 use rmote::{actions, library::Kept, theme, workspace::Workspace};
-use rmote_core::{Program, Settings};
+use rmote_core::Settings;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -21,11 +21,7 @@ fn main() {
             gpui_kit::init(cx);
             theme::init(cx);
             actions::init(cx);
-            let options = WindowOptions {
-                window_bounds: Some(theme::window_bounds(cx)),
-                window_min_size: Some(theme::window_least()),
-                ..TitleBar::window_options()
-            };
+
             let reading = cx.background_executor().spawn(async {
                 let folder = Kept::folder_of_the_user();
                 folder.map_or_else(Kept::nowhere, |folder| Kept::read(&folder))
@@ -33,6 +29,13 @@ fn main() {
             cx.spawn(async move |cx| {
                 let kept = reading.await;
                 let opening = cx.update(|cx| {
+                    let (bounds, display_id) = theme::window_bounds(kept.place.window, cx);
+                    let options = WindowOptions {
+                        window_bounds: Some(bounds),
+                        display_id,
+                        window_min_size: Some(theme::window_least()),
+                        ..TitleBar::window_options()
+                    };
                     gpui_kit::open_window(options, cx, |window, cx| {
                         window.set_window_title("RMote");
                         cx.new(|cx| {
@@ -40,7 +43,6 @@ fn main() {
                             let mut workspace =
                                 Workspace::with_settings(settings, kept, window, cx);
                             workspace.read_programs(cx);
-                            workspace.open(Program::powershell(), window, cx);
                             workspace
                         })
                     })
