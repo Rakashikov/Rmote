@@ -1,7 +1,11 @@
 //! The list of servers, as the window sees it. What the user changes is there at once, and is
 //! written beside everything else.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use async_channel::Sender;
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
@@ -53,8 +57,46 @@ pub struct Library {
     problem: Option<SharedString>,
     vault: Vault,
     /// `None` when nothing is written.
-    changes: Option<Sender<Change>>,
+    writer: Option<Arc<Writer>>,
+    /// Says that there is something to write.
+    wake: Sender<()>,
     _writing: Task<()>,
+}
+
+/// Brings the changes into the file, in their order.
+struct Writer {
+    store: Store<Hosts>,
+    waiting: Mutex<VecDeque<Change>>,
+    /// Is held as long as one is on its way to the disk.
+    turn: Mutex<()>,
+}
+
+type Written = Result<Hosts, (StoreError, Option<Hosts>)>;
+
+impl Writer {
+    fn add(&self, change: Change) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.push_back(change);
+    }
+
+    fn next(&self) -> Option<Change> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.pop_front()
+    }
+
+    fn is_done(&self) -> bool {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.is_empty()
+    }
+
+    /// Waits for the disk. `None` when there was nothing to write.
+    fn write_one(&self) -> Option<Written> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let change = self.next()?;
+        let written = self.store.change(|hosts| hosts.apply(change));
+        // What is there counts, and not what the window wishes.
+        Some(written.map_err(|error| (error, self.store.read().ok())))
+    }
 }
 
 /// A change could not be written, and why.
@@ -72,22 +114,29 @@ impl Library {
             what.into()
         });
         let hosts = hosts.unwrap_or_default();
-        let (changes, changed) = async_channel::unbounded::<Change>();
+        let (wake, woken) = async_channel::unbounded();
         let store = store.filter(|_| problem.is_none());
-        let is_written = store.is_some();
+        let writer = store.map(|store| {
+            Arc::new(Writer {
+                store,
+                waiting: Mutex::default(),
+                turn: Mutex::default(),
+            })
+        });
+        let writes = writer.clone();
         let writing = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Some(store) = store else {
+            let Some(writer) = writes else {
                 return;
             };
-            while let Ok(change) = changed.recv().await {
-                let store = store.clone();
-                let written = cx.background_executor().spawn(async move {
-                    let written = store.change(|hosts| hosts.apply(change));
-                    // What is there counts, and not what the window wishes.
-                    written.map_err(|error| (error, store.read().ok()))
-                });
-                let written = written.await;
-                let is_last = changed.is_empty();
+            while let Ok(()) = woken.recv().await {
+                let one = writer.clone();
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { one.write_one() });
+                let Some(written) = written.await else {
+                    continue;
+                };
+                let is_last = writer.is_done();
                 let told = this.update(cx, |this, cx| this.hear(written, is_last, cx));
                 if told.is_err() {
                     return;
@@ -98,7 +147,8 @@ impl Library {
             hosts,
             problem,
             vault,
-            changes: is_written.then_some(changes),
+            writer,
+            wake,
             _writing: writing,
         }
     }
@@ -120,18 +170,28 @@ impl Library {
             return;
         }
         self.hosts.apply(change.clone());
-        if let Some(changes) = &self.changes {
-            let _ = changes.try_send(change);
+        if let Some(writer) = &self.writer {
+            writer.add(change);
+            let _ = self.wake.try_send(());
         }
         cx.notify();
     }
 
-    fn hear(
-        &mut self,
-        written: Result<Hosts, (StoreError, Option<Hosts>)>,
-        is_last: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// The program ends, so this waits for the disk.
+    pub fn write_now(&self) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        while let Some(written) = writer.write_one() {
+            if let Err((error, _)) = written {
+                tracing::warn!(%error, "the list of servers was not saved");
+                // Whatever is wrong takes time with every single one.
+                return;
+            }
+        }
+    }
+
+    fn hear(&mut self, written: Written, is_last: bool, cx: &mut Context<Self>) {
         let there = match written {
             Ok(hosts) => Some(hosts),
             Err((error, there)) => {

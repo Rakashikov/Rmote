@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
-use rmote_core::{Address, Answer, Error, Question, Said, Session, Settings, Shell, Status};
+use rmote_core::{Address, Answer, Error, Host, Question, Said, Session, Settings, Shell, Status};
 
 use crate::controls::Dot;
 
@@ -17,6 +17,8 @@ pub struct Connection {
     /// `None` while it sleeps.
     session: Option<Session>,
     settings: Settings,
+    /// The settings have changed since the session began.
+    is_stale: bool,
     status: Status,
     /// How many times it has begun to work.
     round: usize,
@@ -55,6 +57,7 @@ impl Connection {
             address,
             session: None,
             settings,
+            is_stale: false,
             status: Status::Closed,
             round: 0,
             is_expected: true,
@@ -68,6 +71,7 @@ impl Connection {
         // The session has it now.
         self.settings.first = None;
         self.session = Some(session);
+        self.is_stale = false;
         self.status = Status::Connecting;
         self.hearing = Some(
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -109,6 +113,12 @@ impl Connection {
         self.is_expected
     }
 
+    /// Its question has to wait until the user has time for it.
+    pub fn postpone(&mut self, cx: &mut Context<Self>) {
+        self.is_expected = false;
+        cx.notify();
+    }
+
     /// The user wants to hear its question now.
     pub fn expect(&mut self, cx: &mut Context<Self>) {
         self.is_expected = true;
@@ -129,6 +139,36 @@ impl Connection {
             self.name = name.to_owned().into();
             cx.notify();
         }
+    }
+
+    /// The server was edited in the list. One that works stays where it is: programs run there.
+    pub fn adopt(&mut self, host: &Host, cx: &mut Context<Self>) {
+        let is_elsewhere = self.address != host.address;
+        if is_elsewhere && self.works() {
+            // From now on the name belongs to another machine.
+            self.host = None;
+            self.rename(&self.address.host.clone(), cx);
+            return;
+        }
+        self.rename(&host.name, cx);
+        if !is_elsewhere && self.settings.way == host.way {
+            return;
+        }
+        self.address = host.address.clone();
+        self.settings.way = host.way.clone();
+        if self.works() {
+            self.is_stale = true;
+        } else {
+            self.sleep(cx);
+        }
+    }
+
+    /// Whatever it was doing does not count any more.
+    fn sleep(&mut self, cx: &mut Context<Self>) {
+        self.hearing = None;
+        self.session = None;
+        self.is_expected = true;
+        self.hear(Status::Closed, cx);
     }
 
     pub fn host(&self) -> Option<u64> {
@@ -152,6 +192,9 @@ impl Connection {
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_over() || matches!(self.status, Status::Lost { .. }) {
             self.is_expected = true;
+            if self.is_stale {
+                self.session = None;
+            }
             match &self.session {
                 Some(session) => session.reconnect(),
                 None => self.wake(cx),
@@ -162,6 +205,9 @@ impl Connection {
 
     /// Also when it still works, or seems to.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.is_stale {
+            self.sleep(cx);
+        }
         if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {
             session.close();
             session.reconnect();

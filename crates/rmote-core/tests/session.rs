@@ -1356,3 +1356,33 @@ fn measure() {
     let megabytes = server.sent() as f64 / 1024. / 1024.;
     println!("ssh {:.0} MB/s", megabytes / start.elapsed().as_secs_f64());
 }
+
+// A server that asks again without beginning anew.
+
+#[test]
+fn a_password_refused_within_one_exchange_is_not_remembered() {
+    let server = Server::start(Rules {
+        password: None,
+        prompts: vec![("Password: ", false, "right")],
+        asks_on: true,
+        ..Rules::default()
+    });
+    let client = Client::friend_of(&server);
+    let entry = Entry::password(&client.address);
+    let mut talk = client.connect();
+    assert_eq!(talk.question(), password(false));
+    talk.remembers("wrong");
+    assert_eq!(talk.question(), password(true));
+    talk.says("right");
+    talk.works();
+    assert!(!is_kept(&client, &entry));
+    keep(&client, &client.address, "old");
+    let mut talk = client.connect();
+    assert!(matches!(
+        talk.question(),
+        Question::Password { was_kept: true, .. }
+    ));
+    talk.remembers("right");
+    talk.works();
+    only_wants(&mut client.connect());
+}

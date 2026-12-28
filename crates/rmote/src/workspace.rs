@@ -160,7 +160,7 @@ impl Workspace {
                 async {}
             }),
             cx.observe(&library, |this, library, cx| {
-                this.rename_tabs(&library, cx);
+                this.follow_the_list(&library, cx);
                 cx.notify();
             }),
             cx.subscribe_in(&library, window, |_, _, NotWritten(why), window, cx| {
@@ -293,6 +293,8 @@ impl Workspace {
     /// The program ends, so this has to wait for the disk.
     fn remember_now(&mut self, cx: &App) {
         self.remembering = None;
+        // The tabs may be on a server that was added just now.
+        self.library.read(cx).write_now();
         let place = self.changed_place(cx);
         if let Some(places) = self.places.take() {
             let written = places.replace(place.as_ref().unwrap_or(&self.place));
@@ -429,16 +431,16 @@ impl Workspace {
         theme::folder(host.and_then(|host| hosts.color(host)))
     }
 
-    /// A server was given another name in the list.
-    fn rename_tabs(&self, library: &Entity<Library>, cx: &mut Context<Self>) {
+    /// A server was edited in the list.
+    fn follow_the_list(&self, library: &Entity<Library>, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             let Some(connection) = tab.connection(cx).cloned() else {
                 continue;
             };
             let id = connection.read(cx).host();
             let host = id.and_then(|id| library.read(cx).hosts().host(id));
-            if let Some(name) = host.map(|host| host.name.clone()) {
-                connection.update(cx, |connection, cx| connection.rename(&name, cx));
+            if let Some(host) = host.cloned() {
+                connection.update(cx, |connection, cx| connection.adopt(&host, cx));
             }
         }
     }
@@ -639,6 +641,11 @@ impl Workspace {
         let Some(question) = connection.read(cx).question().cloned() else {
             return;
         };
+        // Whoever is typing there must not answer by accident.
+        if window.has_active_dialog(cx) {
+            connection.update(cx, Connection::postpone);
+            return;
+        }
         let back = tab.view.focus_handle(cx);
         let dialog = questions::ask(&connection, &question, back, window, cx);
         self.asking = Some((connection, dialog));
@@ -677,6 +684,11 @@ impl Workspace {
         Some(self.connection(cx)?.read(cx).note())
     }
 
+    /// What the server of the tab in sight is called.
+    pub fn name(&self, cx: &App) -> Option<SharedString> {
+        Some(self.connection(cx)?.read(cx).name())
+    }
+
     fn is_on_start(&self) -> bool {
         self.is_start || self.tabs.is_empty()
     }
@@ -684,7 +696,7 @@ impl Workspace {
     pub(crate) fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_start = true;
         self.focus_active(window, cx);
-        cx.defer_in(window, Self::focus_active);
+        cx.defer_in(window, Self::focus_after_menu);
         cx.notify();
     }
 
@@ -707,9 +719,16 @@ impl Workspace {
         self.focus_active(window, cx);
         // A menu gives the focus back to where it was opened, after it has done what it was asked
         // for. That tab may be out of sight by now, or gone.
-        cx.defer_in(window, Self::focus_active);
+        cx.defer_in(window, Self::focus_after_menu);
         self.ask(window, cx);
         cx.notify();
+    }
+
+    /// A dialog that was opened meanwhile keeps the keys.
+    fn focus_after_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) {
+            self.focus_active(window, cx);
+        }
     }
 
     pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -890,7 +909,7 @@ impl Workspace {
         let (id, title, said, again) = match connection.read(cx).status() {
             Status::Asks(question) if !is_expected => {
                 return Some(
-                    self.render_waiting(question, connection, cx)
+                    self.render_waiting(question, was_there, connection, cx)
                         .into_any_element(),
                 );
             }
@@ -937,10 +956,16 @@ impl Workspace {
     fn render_waiting(
         &self,
         question: &Question,
+        was_there: bool,
         connection: &Entity<Connection>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, said, label) = match question {
+            Question::NewKey { .. } if !was_there => (
+                "look at the key",
+                "RMote does not know this server yet.",
+                "Look at the key",
+            ),
             Question::NewKey { .. } | Question::ChangedKey { .. } => (
                 "look at the key",
                 "The server shows another key than before.",
@@ -950,14 +975,18 @@ impl Workspace {
                 ("sign in", "The server asks who you are.", "Sign in")
             }
         };
+        let (strip, title) = if was_there {
+            ("connection lost", "Connection lost")
+        } else {
+            ("not connected", "Not connected yet")
+        };
         let connection = connection.clone();
-        self.strip("connection lost", "Connection lost", said.to_owned(), cx)
-            .child(
-                Button::new(id)
-                    .primary()
-                    .label(label)
-                    .on_click(move |_, _, cx| connection.update(cx, Connection::expect)),
-            )
+        self.strip(strip, title, said.to_owned(), cx).child(
+            Button::new(id)
+                .primary()
+                .label(label)
+                .on_click(move |_, _, cx| connection.update(cx, Connection::expect)),
+        )
     }
 
     fn strip(
@@ -971,7 +1000,10 @@ impl Workspace {
         let ix = self.active;
         // Nothing went wrong with a tab that only waits for its first connection.
         let connection = self.tabs.get(ix).and_then(|tab| tab.connection(cx));
-        let is_asleep = connection.is_some_and(|connection| connection.read(cx).is_asleep());
+        let is_fine = connection.is_some_and(|connection| {
+            let (connection, was_there) = (connection.read(cx), id == "connection lost");
+            connection.is_asleep() || connection.question().is_some() && !was_there
+        });
         h_flex()
             .id(id)
             .test_support()
@@ -987,7 +1019,7 @@ impl Workspace {
                 div()
                     .flex_none()
                     .font_semibold()
-                    .when(!is_asleep, |title| title.text_color(colors.danger))
+                    .when(!is_fine, |title| title.text_color(colors.danger))
                     .child(title),
             )
             .child(div().flex_1().min_w_0().truncate().child(said))

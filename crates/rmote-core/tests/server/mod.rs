@@ -42,6 +42,8 @@ pub struct Rules {
     pub holds_shells: bool,
     /// Without a word.
     pub hangs_up_on_passwords: bool,
+    /// After a wrong answer the same question comes again at once.
+    pub asks_on: bool,
 }
 
 impl Default for Rules {
@@ -55,6 +57,7 @@ impl Default for Rules {
             holds_keys: false,
             holds_shells: false,
             hangs_up_on_passwords: false,
+            asks_on: false,
         }
     }
 }
@@ -351,6 +354,16 @@ impl server::Handler for Guest {
         let right = self.rules.prompts.iter().map(|(_, _, right)| *right);
         let is_right = answers.len() == right.len()
             && answers.iter().zip(right).all(|(a, b)| a == b.as_bytes());
+        if !is_right && self.rules.asks_on {
+            let prompts = self.rules.prompts.iter();
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: prompts
+                    .map(|(text, is_shown, _)| ((*text).into(), *is_shown))
+                    .collect(),
+            });
+        }
         Ok(if is_right { Auth::Accept } else { no() })
     }
 

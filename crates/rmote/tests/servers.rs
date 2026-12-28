@@ -752,3 +752,145 @@ async fn a_window_of_a_screen_that_is_gone_comes_to_the_middle(cx: &mut TestAppC
         assert_eq!(WindowPlace::from(bounds), WindowPlace::from(middle));
     });
 }
+
+// A server that is edited while it has a tab.
+
+#[gpui_kit::test]
+async fn a_mended_address_is_used_by_its_tab(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut web = before.host("web-01", None);
+    let right = std::mem::replace(&mut web.address, "me@127.0.0.1:1".parse().unwrap());
+    let put = Change::Put(web.clone());
+    before.hosts().change(|hosts| hosts.apply(put)).unwrap();
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click(row(&web), cx);
+    window.until_seen("not connected", cx);
+    web.address = right;
+    window.change(Change::Put(web.clone()), cx);
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    assert_eq!(window.count(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn a_mended_way_is_used_by_its_tab(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut web = before.host("web-01", None);
+    web.way = Way::Key(r"C:\nowhere\id".into());
+    let put = Change::Put(web.clone());
+    before.hosts().change(|hosts| hosts.apply(put)).unwrap();
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click(row(&web), cx);
+    window.until_seen("not connected", cx);
+    web.way = Way::Any;
+    window.change(Change::Put(web.clone()), cx);
+    window.click("again", cx);
+    window.prompt(cx);
+}
+
+#[gpui_kit::test]
+async fn a_tab_that_works_stays_where_it_is_and_says_so(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut web = before.host("web-01", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    // Now the name belongs to another machine.
+    web.address = "me@127.0.0.1:1".parse().unwrap();
+    window.change(Change::Put(web.clone()), cx);
+    window.command("echo still here", cx);
+    window.until_row("still here", cx);
+    let name = window.view.read_with(cx, |view, cx| view.name(cx).unwrap());
+    assert_eq!(name, "127.0.0.1");
+    window.click(row(&web), cx);
+    window.until_seen("not connected", cx);
+    assert_eq!(window.count(cx), 2);
+}
+
+#[gpui_kit::test]
+async fn a_new_way_counts_from_the_next_connection(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut web = before.host("web-01", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click(row(&web), cx);
+    window.prompt(cx);
+    web.way = Way::Password;
+    window.change(Change::Put(web.clone()), cx);
+    window.command("echo still here", cx);
+    window.until_row("still here", cx);
+    window.click("reconnect", cx);
+    window.until_seen("password", cx);
+}
+
+// What is typed into a dialog.
+
+#[gpui_kit::test]
+async fn a_question_does_not_come_between_a_dialog_and_its_keys(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let web = before.host("web-01", None);
+    let window = before.open(cx).await;
+    window.meet();
+    // Before the server has had time to ask.
+    let (view, id) = (window.view.clone(), web.id);
+    window.in_window(cx, |window, cx| {
+        view.update(cx, |view, cx| view.open_host(id, window, cx));
+        window.click("new connection", cx);
+    });
+    window.until_seen("name", cx);
+    window.until("the question", cx, |cx| {
+        window
+            .view
+            .read_with(cx, |view, cx| view.waits_for_the_user(0, cx))
+    });
+    window.let_time_pass(cx);
+    assert!(!window.sees("password", cx));
+    window.types("web-02", cx);
+    window.let_time_pass(cx);
+    window.keys("escape", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("name", cx));
+    assert_eq!(window.server.offers(), [""; 0]);
+    // It is still there for whoever wants to answer.
+    assert!(!window.sees("connection lost", cx));
+    window.click("sign in", cx);
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
+    window.prompt(cx);
+}
+
+#[gpui_kit::test]
+async fn a_server_saved_at_the_last_moment_is_there(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let window = before.open(cx).await;
+    let host = Host::new("web-01".to_owned(), "me@web".parse().unwrap());
+    let Fixture { window, view, .. } = window;
+    let changes = [Change::Put(host.clone()), Change::Remove(1)];
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, cx| {
+                let library = view.read(cx).library().clone();
+                library.update(cx, |library, cx| {
+                    for change in changes {
+                        library.change(change, cx);
+                    }
+                });
+                window.remove_window();
+            })
+            .unwrap();
+        // The program ends before anything else gets its turn.
+        drop(view);
+    });
+    let hosts = before.hosts().read().unwrap();
+    assert_eq!(hosts.hosts(), [host]);
+}

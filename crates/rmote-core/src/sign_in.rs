@@ -352,6 +352,8 @@ impl Worker {
         let starting = server.authenticate_keyboard_interactive_start(&user, None);
         let mut reply = self.unless_closed(starting).await?;
         let mut was_asked = false;
+        // The last answer was a password, and nothing else came before it.
+        let mut had_password = false;
         loop {
             if reply.is_ok() && !server.is_closed() {
                 self.given = None;
@@ -375,7 +377,14 @@ impl Worker {
                         prompts,
                     } => (name, instructions, prompts),
                 };
-            let is_alone = !was_asked && harmless(&(name.clone() + &text)).trim().is_empty();
+            let is_plain = harmless(&(name.clone() + &text)).trim().is_empty();
+            let is_alone = is_plain && (!was_asked || had_password);
+            let wants_it_again =
+                |prompt: &russh::client::Prompt| !prompt.echo && wants_password(&prompt.prompt);
+            if had_password && prompts.iter().any(wants_it_again) {
+                // It does not say so, but the answer was wrong.
+                self.secrets.was_wrong();
+            }
             let answers = if prompts.is_empty() {
                 Vec::new()
             } else if let [prompt] = &*prompts
@@ -384,10 +393,11 @@ impl Worker {
                 && wants_password(&prompt.prompt)
             {
                 // The usual password in other clothes, so the one in the vault fits.
-                was_asked = true;
+                let is_again = is_again || had_password;
+                (was_asked, had_password) = (true, true);
                 vec![self.password(server, is_again).await?]
             } else {
-                was_asked = true;
+                (was_asked, had_password) = (true, false);
                 let question = Question::Server {
                     name: harmless(&name),
                     text: harmless(&text),

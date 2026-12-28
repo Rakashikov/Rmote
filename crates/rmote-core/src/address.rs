@@ -22,6 +22,9 @@ pub enum AddressError {
     Host,
     #[error("The user name cannot be read")]
     User,
+    /// It would be shown, and written down with the address.
+    #[error("Leave the password out of the address. RMote asks for it")]
+    Password,
     #[error("The port is a number from 1 to 65535")]
     Port,
     #[error("Of the options of ssh only -p and -l are understood")]
@@ -104,6 +107,9 @@ fn read_command(command: &str) -> Result<Address, AddressError> {
 fn read_user(user: &str) -> Result<String, AddressError> {
     // Letters only of those that are seen: the name is shown when asking for the password.
     let is_fine = |letter: char| letter.is_alphanumeric() || letter.is_ascii_graphic();
+    if user.contains(':') {
+        return Err(AddressError::Password);
+    }
     if user.is_empty() || user.starts_with('-') || !user.chars().all(is_fine) {
         return Err(AddressError::User);
     }
@@ -184,6 +190,19 @@ mod tests {
     fn is(user: &str, host: &str, port: u16) -> (Option<String>, String, u16) {
         let user = (!user.is_empty()).then(|| user.to_owned());
         (user, host.to_owned(), port)
+    }
+
+    #[test]
+    fn a_password_does_not_belong_into_an_address() {
+        for text in [
+            "ssh://me:secret@web",
+            "me:se@cret@web:22",
+            "ssh -l me:secret web",
+        ] {
+            let error = text.parse::<Address>().unwrap_err();
+            assert_eq!(error, AddressError::Password, "{text}");
+            assert!(!error.to_string().contains("secret"));
+        }
     }
 
     #[test]
