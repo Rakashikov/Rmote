@@ -26,6 +26,28 @@ pub struct Program {
     pub args: Vec<String>,
 }
 
+impl Program {
+    fn new(name: &str, file: PathBuf, args: &[&str]) -> Self {
+        Self {
+            name: name.to_owned(),
+            file,
+            args: args.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// What a new tab starts.
+    pub fn powershell() -> Self {
+        let file = system(r"WindowsPowerShell\v1.0\powershell.exe");
+        Self::new("PowerShell", file, &["-NoLogo"])
+    }
+}
+
+/// A program of Windows by its whole path: one with the same name elsewhere must not be started.
+fn system(file: &str) -> PathBuf {
+    let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join("System32").join(file)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
     Bytes(Vec<u8>),
@@ -182,22 +204,9 @@ fn command(program: &Program) -> CommandBuilder {
 /// The shells of this computer. Asks Windows for the distributions of Linux, which takes a moment: not
 /// for the thread of the window.
 pub fn programs() -> Vec<Program> {
-    let system = |file: &str| {
-        let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        PathBuf::from(root).join("System32").join(file)
-    };
-    let program = |name: &str, file: PathBuf, args: &[&str]| Program {
-        name: name.to_owned(),
-        file,
-        args: args.iter().map(ToString::to_string).collect(),
-    };
     let mut programs = vec![
-        program(
-            "PowerShell",
-            system(r"WindowsPowerShell\v1.0\powershell.exe"),
-            &["-NoLogo"],
-        ),
-        program("Command Prompt", system("cmd.exe"), &[]),
+        Program::powershell(),
+        Program::new("Command Prompt", system("cmd.exe"), &[]),
     ];
     let wsl = system("wsl.exe");
     let list = Command::new(&wsl)
@@ -211,7 +220,7 @@ pub fn programs() -> Vec<Program> {
         programs.extend(
             distributions(&list.stdout)
                 .iter()
-                .map(|name| program(name, wsl.clone(), &["-d", name, "--cd", "~"])),
+                .map(|name| Program::new(name, wsl.clone(), &["-d", name, "--cd", "~"])),
         );
     }
     programs

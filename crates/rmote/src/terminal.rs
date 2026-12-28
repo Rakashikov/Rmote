@@ -1,0 +1,268 @@
+//! A program in its terminal: joins the shell with the screen it prints on.
+
+use std::{
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::Instant,
+};
+
+use async_channel::{Receiver, Sender};
+use futures_lite::future::or;
+use gpui_kit::{BackgroundExecutor, Context, EventEmitter, SharedString, Task};
+use rmote_core::{Program, Said, Shell};
+use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
+
+use crate::theme;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Runs,
+    Ended { code: Option<u32> },
+    NotStarted { reason: String },
+}
+
+pub enum TerminalEvent {
+    Title,
+    Ended,
+    /// The program wants this in the clipboard.
+    Copy(String),
+}
+
+/// What happened since the window looked last. Only the latest of each counts, so a program that
+/// talks without end cannot fill the memory.
+#[derive(Default)]
+struct News {
+    title: Option<Option<String>>,
+    copy: Option<String>,
+    ended: Option<Option<u32>>,
+}
+
+pub struct Terminal {
+    program: Program,
+    screen: Arc<FairMutex<Screen>>,
+    /// Unknown until the window has drawn it once. The program starts then.
+    size: Option<Size>,
+    shell: Option<Arc<Shell>>,
+    /// Typed before the program was there.
+    waiting: Vec<u8>,
+    state: State,
+    title: Option<SharedString>,
+    running: Option<Task<()>>,
+}
+
+impl EventEmitter<TerminalEvent> for Terminal {}
+
+impl Terminal {
+    pub fn start(program: Program, _: &mut Context<Self>) -> Self {
+        let screen = Screen::new(Size::new(80, 24), theme::terminal_colors());
+        Self {
+            program,
+            screen: Arc::new(FairMutex::new(screen)),
+            size: None,
+            shell: None,
+            waiting: Vec::new(),
+            state: State::Runs,
+            title: None,
+            running: None,
+        }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// What the program calls itself, or else its own name.
+    pub fn title(&self) -> SharedString {
+        self.title
+            .clone()
+            .unwrap_or_else(|| self.program.name.clone().into())
+    }
+
+    pub fn modes(&self) -> Modes {
+        self.screen.lock().modes()
+    }
+
+    /// Some programs want to know whether the user is with them.
+    pub fn tell_focus(&mut self, is_here: bool, _: &mut Context<Self>) {
+        if let Some(shell) = self.shell.as_ref().filter(|_| self.modes().reports_focus) {
+            let bytes: &[u8] = if is_here { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = shell.write(bytes.to_vec());
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.screen.lock().snapshot()
+    }
+
+    /// Something the user did, so the end of the text comes into sight.
+    pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.state != State::Runs {
+            return;
+        }
+        self.screen.lock().scroll_to_end();
+        cx.notify();
+        match &self.shell {
+            // When it has ended just now the news of it is on its way.
+            Some(shell) => drop(shell.write(bytes)),
+            None => self.waiting.extend(bytes),
+        }
+    }
+
+    /// Called while the window is drawn, so it asks for no other drawing.
+    pub fn resize(&mut self, size: Size, cx: &mut Context<Self>) {
+        let before = self.size.replace(size);
+        if before == Some(size) {
+            return;
+        }
+        self.screen.lock().resize(size);
+        if before.is_none() {
+            self.running = Some(self.run(size, cx));
+        } else if let Some(shell) = &self.shell {
+            // An ended program does not care.
+            let _ = shell.resize(size.columns, size.lines);
+        }
+    }
+
+    fn run(&self, size: Size, cx: &mut Context<Self>) -> Task<()> {
+        let program = self.program.clone();
+        let screen = self.screen.clone();
+        // Windows takes its time to start a program, more so with a virus scanner.
+        let starting = cx
+            .background_executor()
+            .spawn(async move { Shell::start(&program, size.columns, size.lines) });
+        cx.spawn(async move |this, cx| {
+            let (shell, said) = match starting.await {
+                Ok(started) => started,
+                Err(error) => {
+                    let state = State::NotStarted {
+                        reason: error.to_string(),
+                    };
+                    let _ = this.update(cx, |this, cx| this.end(state, cx));
+                    return;
+                }
+            };
+            let shell = Arc::new(shell);
+            let news = Arc::new(Mutex::new(News::default()));
+            let (wake, woken) = async_channel::bounded(1);
+            let reader = Reader {
+                said,
+                screen,
+                shell: Arc::downgrade(&shell),
+                news: news.clone(),
+                wake,
+                timers: cx.background_executor().clone(),
+            };
+            let reading = cx.background_executor().spawn(reader.read());
+            if this.update(cx, |this, _| this.adopt(shell, size)).is_err() {
+                return;
+            }
+            while woken.recv().await.is_ok() {
+                let news =
+                    std::mem::take(&mut *news.lock().unwrap_or_else(PoisonError::into_inner));
+                if this.update(cx, |this, cx| this.hear(news, cx)).is_err() {
+                    return;
+                }
+            }
+            reading.await;
+        })
+    }
+
+    fn adopt(&mut self, shell: Arc<Shell>, started_with: Size) {
+        // It went on while the program was starting.
+        if let Some(size) = self.size.filter(|size| *size != started_with) {
+            let _ = shell.resize(size.columns, size.lines);
+        }
+        if !self.waiting.is_empty() {
+            let _ = shell.write(std::mem::take(&mut self.waiting));
+        }
+        self.shell = Some(shell);
+    }
+
+    fn hear(&mut self, news: News, cx: &mut Context<Self>) {
+        if let Some(title) = news.title {
+            self.title = title.map(SharedString::from);
+            cx.emit(TerminalEvent::Title);
+        }
+        if let Some(text) = news.copy {
+            cx.emit(TerminalEvent::Copy(text));
+        }
+        if let Some(code) = news.ended {
+            self.end(State::Ended { code }, cx);
+        }
+        cx.notify();
+    }
+
+    fn end(&mut self, state: State, cx: &mut Context<Self>) {
+        self.state = state;
+        self.shell = None;
+        self.waiting.clear();
+        cx.emit(TerminalEvent::Ended);
+        cx.notify();
+    }
+}
+
+/// Puts what the program says on the screen, away from the thread of the window.
+struct Reader {
+    said: Receiver<Said>,
+    screen: Arc<FairMutex<Screen>>,
+    /// The terminal owns the program: reading must not keep it alive.
+    shell: Weak<Shell>,
+    news: Arc<Mutex<News>>,
+    /// Holds one call at most: many pieces make one drawing.
+    wake: Sender<()>,
+    timers: BackgroundExecutor,
+}
+
+impl Reader {
+    async fn read(self) {
+        while let Some(events) = self.next().await {
+            self.pass_on(events);
+            // Full means that the window will look anyway.
+            let _ = self.wake.try_send(());
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    /// The lock is held for one piece only: the window needs it, too.
+    async fn next(&self) -> Option<Vec<ScreenEvent>> {
+        let held_back = self.screen.lock().holds_back_until();
+        let said = match held_back {
+            Some(until) => {
+                let rest = until.saturating_duration_since(Instant::now());
+                or(async { Some(self.said.recv().await) }, async {
+                    self.timers.timer(rest).await;
+                    None
+                })
+                .await
+            }
+            None => Some(self.said.recv().await),
+        };
+        match said {
+            None => Some(self.screen.lock().show_held_back()),
+            Some(Ok(Said::Bytes(bytes))) => Some(self.screen.lock().feed(&bytes)),
+            Some(Ok(Said::Ended { code })) => {
+                self.news().ended = Some(code);
+                None
+            }
+            Some(Err(_)) => None,
+        }
+    }
+
+    fn pass_on(&self, events: Vec<ScreenEvent>) {
+        for event in events {
+            match event {
+                ScreenEvent::Reply(bytes) => {
+                    if let Some(shell) = self.shell.upgrade() {
+                        let _ = shell.write(bytes);
+                    }
+                }
+                ScreenEvent::Title(title) => self.news().title = Some(title),
+                ScreenEvent::Copy(text) => self.news().copy = Some(text),
+                ScreenEvent::Bell => {}
+            }
+        }
+    }
+
+    fn news(&self) -> std::sync::MutexGuard<'_, News> {
+        self.news.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

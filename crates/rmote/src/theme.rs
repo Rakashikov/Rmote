@@ -2,13 +2,14 @@
 //!
 //! This is the only file that may contain raw colours, font names and pixel sizes.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, Hsla, Pixels, WindowBounds,
+    Anchor, App, FontFeatures, Hsla, Pixels, WindowBounds,
     component::{Theme, ThemeMode},
     px, rgb, rgba, size,
 };
+use rmote_terminal::{Colors, Ink};
 
 const FONT: &str = "Geist";
 const FONT_MONO: &str = "Geist Mono";
@@ -20,6 +21,15 @@ pub const LOGO_SIZE: Pixels = px(18.);
 pub const SMALL_TEXT: Pixels = px(12.);
 /// Fits the menus of `actions::init`. The menu bar scrolls, so it has no width of its own.
 pub const MENU_BAR_WIDTH: Pixels = px(150.);
+/// Between the text of a terminal and the edges beside it.
+pub const TERMINAL_EDGE: Pixels = px(16.);
+pub const TERMINAL_TOP: Pixels = px(12.);
+/// Of frames, and under and through letters.
+pub const TERMINAL_LINE: Pixels = px(1.);
+/// A cursor that is no block.
+pub const TERMINAL_CURSOR: Pixels = px(2.);
+/// How much is left of letters that a program wants faint.
+pub const FAINT: f32 = 0.6;
 
 const BACKGROUND: u32 = 0x07080a;
 const RAISED: u32 = 0x14161b;
@@ -36,6 +46,64 @@ const ROSE: u32 = 0xe39be8;
 const REMOVED: u32 = 0xff8b7d;
 const ADDED: u32 = 0x7ee2a8;
 const CODE_SIZE: Pixels = px(13.);
+
+/// The colours of a terminal, in the shades of the design: black, red, green, yellow, blue,
+/// magenta, cyan and white, and the same once more, brighter.
+const INKS: [u32; 16] = [
+    0x6b7280, REMOVED, ADDED, 0xf0c274, 0x7f9dff, ROSE, ACCENT, 0xc5cbd6, 0x8a93a3, 0xffaba0,
+    0xa4f0c4, 0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
+];
+
+/// What programs hear when they ask for the colours.
+pub fn terminal_colors() -> Colors {
+    let parts = |color: u32| {
+        let [_, red, green, blue] = color.to_be_bytes();
+        [red, green, blue]
+    };
+    Colors {
+        foreground: parts(TEXT),
+        background: parts(BACKGROUND),
+        palette: INKS.map(parts),
+    }
+}
+
+/// `is_on_window` is for letters without a paper of their own: dark ones would drown in the dark
+/// background, so they are lifted. Papers, and letters on them, stay as the program wants them.
+pub fn ink(ink: Ink, is_on_window: bool) -> Hsla {
+    let color = match ink {
+        Ink::Foreground => return rgb(TEXT).into(),
+        Ink::Background => return rgb(BACKGROUND).into(),
+        Ink::Rgb(red, green, blue) => u32::from_be_bytes([0, red, green, blue]),
+        // Black letters are grey on the window, but black paper is black.
+        Ink::Palette(0) if !is_on_window => FIELD,
+        Ink::Palette(ix @ 0..=15) => INKS[usize::from(ix)],
+        // A cube of six shades each.
+        Ink::Palette(ix @ 16..=231) => {
+            let ix = u32::from(ix) - 16;
+            let shade = |part: u32| if part == 0 { 0 } else { 55 + part * 40 };
+            shade(ix / 36) << 16 | shade(ix / 6 % 6) << 8 | shade(ix % 6)
+        }
+        Ink::Palette(ix) => (8 + (u32::from(ix) - 232) * 10) * 0x01_01_01,
+    };
+    let color: Hsla = rgb(color).into();
+    if !is_on_window {
+        return color;
+    }
+    Hsla {
+        l: color.l.max(0.42),
+        ..color
+    }
+}
+
+/// A line of the terminal, a little airier than code.
+pub fn terminal_row_height() -> Pixels {
+    px((f32::from(CODE_SIZE) * 11. / 6.).round())
+}
+
+/// `--` and `->` stay what was typed: joined letters swallow the space beside them.
+pub fn plain_letters() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]))
+}
 
 /// The two lines of the sign.
 pub fn sign() -> [Hsla; 2] {
@@ -130,4 +198,22 @@ pub fn init(cx: &mut App) {
         colors.danger = rgb(REMOVED).into();
         colors.success = rgb(ADDED).into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_letters_can_be_read() {
+        assert!(ink(Ink::Rgb(0, 0, 80), true).l >= 0.42);
+        assert!(ink(Ink::Palette(16), true).l >= 0.42);
+    }
+
+    #[test]
+    fn papers_and_letters_on_them_stay_dark() {
+        assert!(ink(Ink::Rgb(0, 0, 80), false).l < 0.2);
+        assert!(ink(Ink::Palette(0), false).l < 0.1);
+        assert_eq!(ink(Ink::Background, true), rgb(BACKGROUND).into());
+    }
 }

@@ -2,6 +2,7 @@
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
 use rmote::{actions, theme, workspace::Workspace};
+use rmote_core::Program;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -26,7 +27,7 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("RMote");
-                cx.new(|cx| Workspace::new(window, cx))
+                cx.new(|cx| Workspace::new([Program::powershell()], window, cx))
             })
             .detach_and_log_err(cx);
         });
