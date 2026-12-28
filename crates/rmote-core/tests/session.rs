@@ -903,6 +903,7 @@ fn a_broken_connection_says_lost() {
 /// `just measure-ssh`: what arrives in a second from a server that is as fast as it can be.
 #[test]
 #[ignore = "measures, and needs a release build"]
+#[allow(clippy::print_stdout, reason = "the number is what it is for")]
 fn measure() {
     let server = Server::start(Rules::default());
     let (_client, talk) = with_key(&server);
