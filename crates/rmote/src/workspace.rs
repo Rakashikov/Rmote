@@ -20,7 +20,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Address, Program, Settings, Status};
+use rmote_core::{Address, Program, Question, Settings, Status};
 
 use crate::{
     actions::{
@@ -234,6 +234,9 @@ impl Workspace {
         let Some(connection) = tab.connection(cx).cloned() else {
             return;
         };
+        if !connection.read(cx).is_expected() {
+            return;
+        }
         let Some(question) = connection.read(cx).question().cloned() else {
             return;
         };
@@ -555,11 +558,17 @@ impl Workspace {
     }
 
     /// What happened to the connection, and what can be done about it.
-    fn render_lost(&self, tab: &Tab, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let colors = cx.theme();
+    fn render_lost(&self, tab: &Tab, cx: &Context<Self>) -> Option<AnyElement> {
         let connection = tab.connection(cx)?;
         let was_there = *tab.terminal.read(cx).state() == State::Lost;
+        let is_expected = connection.read(cx).is_expected();
         let (id, title, said, again) = match connection.read(cx).status() {
+            Status::Asks(question) if !is_expected => {
+                return Some(
+                    self.render_waiting(question, connection, cx)
+                        .into_any_element(),
+                );
+            }
             Status::Lost { reason, next } => {
                 let seconds = seconds_until(*next);
                 let said = format!("{reason}. Trying again in {seconds} s.");
@@ -576,47 +585,84 @@ impl Workspace {
             }
             _ => return None,
         };
-        let (connection, ix) = (connection.clone(), self.active);
-        Some(
-            h_flex()
-                .id(id)
-                .test_support()
-                .flex_none()
-                .h(theme::LOST_HEIGHT)
-                .pl(theme::TERMINAL_EDGE)
-                .pr(theme::TERMINAL_EDGE)
-                .gap_3()
-                .bg(colors.muted)
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .flex_none()
-                        .font_semibold()
-                        .text_color(colors.danger)
-                        .child(title),
+        let connection = connection.clone();
+        let strip = self
+            .strip(id, title, said, cx)
+            .when(!again.is_empty(), |strip| {
+                strip.child(
+                    Button::new("again")
+                        .primary()
+                        .label(again)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            connection.update(cx, Connection::reconnect);
+                            this.focus_active(window, cx);
+                        })),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(said))
-                .child(
-                    Button::new("close lost")
-                        .ghost()
-                        .label("Close tab")
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.close(ix, window, cx)),
-                        ),
-                )
-                .when(!again.is_empty(), |strip| {
-                    strip.child(
-                        Button::new("again")
-                            .primary()
-                            .label(again)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                connection.update(cx, Connection::reconnect);
-                                this.focus_active(window, cx);
-                            })),
-                    )
-                }),
-        )
+            });
+        Some(strip.into_any_element())
+    }
+
+    /// The connection is on its way back, but not without the user.
+    fn render_waiting(
+        &self,
+        question: &Question,
+        connection: &Entity<Connection>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (id, said, label) = match question {
+            Question::NewKey { .. } | Question::ChangedKey { .. } => (
+                "look at the key",
+                "The server shows another key than before.",
+                "Look at the key",
+            ),
+            Question::Password { .. } | Question::Passphrase { .. } | Question::Server { .. } => {
+                ("sign in", "The server asks who you are.", "Sign in")
+            }
+        };
+        let connection = connection.clone();
+        self.strip("connection lost", "Connection lost", said.to_owned(), cx)
+            .child(
+                Button::new(id)
+                    .primary()
+                    .label(label)
+                    .on_click(move |_, _, cx| connection.update(cx, Connection::expect)),
+            )
+    }
+
+    fn strip(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        said: String,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + gpui_kit::ParentElement + gpui_kit::prelude::FluentBuilder + use<> {
+        let colors = cx.theme();
+        let ix = self.active;
+        h_flex()
+            .id(id)
+            .test_support()
+            .flex_none()
+            .h(theme::LOST_HEIGHT)
+            .pl(theme::TERMINAL_EDGE)
+            .pr(theme::TERMINAL_EDGE)
+            .gap_3()
+            .bg(colors.muted)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex_none()
+                    .font_semibold()
+                    .text_color(colors.danger)
+                    .child(title),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(said))
+            .child(
+                Button::new("close lost")
+                    .ghost()
+                    .label("Close tab")
+                    .on_click(cx.listener(move |this, _, window, cx| this.close(ix, window, cx))),
+            )
     }
 
     fn render_active(&self, tab: &Tab, cx: &Context<Self>) -> AnyElement {

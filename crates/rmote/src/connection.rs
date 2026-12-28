@@ -12,6 +12,9 @@ pub struct Connection {
     status: Status,
     /// How many times it has begun to work.
     round: usize,
+    /// The user has asked for it, and expects its questions. After a loss it comes back by itself,
+    /// while the user may be typing something else.
+    is_expected: bool,
     /// Counts the seconds until the next attempt.
     counting: Option<Task<()>>,
     _hearing: Task<()>,
@@ -37,6 +40,7 @@ impl Connection {
             session,
             status: Status::Connecting,
             round: 0,
+            is_expected: true,
             counting: None,
             _hearing: hearing,
         }
@@ -62,6 +66,18 @@ impl Connection {
         }
     }
 
+    /// Whether its question may come into sight by itself.
+    pub fn is_expected(&self) -> bool {
+        self.is_expected
+    }
+
+    /// The user wants to hear its question now.
+    pub fn expect(&mut self, cx: &mut Context<Self>) {
+        self.is_expected = true;
+        cx.emit(StatusChanged);
+        cx.notify();
+    }
+
     pub fn round(&self) -> usize {
         self.round
     }
@@ -84,6 +100,7 @@ impl Connection {
 
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_over() || matches!(self.status, Status::Lost { .. }) {
+            self.is_expected = true;
             self.session.reconnect();
             self.hear(Status::Connecting, cx);
         }
@@ -101,6 +118,7 @@ impl Connection {
     fn hear(&mut self, status: Status, cx: &mut Context<Self>) {
         let worked = self.works();
         self.status = status;
+        self.is_expected &= !matches!(self.status, Status::Lost { .. });
         self.round += usize::from(!worked && self.works());
         self.counting = matches!(self.status, Status::Lost { .. }).then(|| {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {

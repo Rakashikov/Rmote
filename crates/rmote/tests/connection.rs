@@ -504,3 +504,49 @@ async fn a_local_tab_is_duplicated_too(cx: &mut TestAppContext) {
     window.keys("ctrl-shift-d", cx);
     assert_eq!(window.count(cx), 2);
 }
+
+// Questions after a loss: whoever is typing must not answer them by accident.
+
+#[gpui_kit::test]
+async fn a_password_after_a_loss_waits_for_a_click(cx: &mut TestAppContext) {
+    let window = Fixture::open(cx).await;
+    window.meet();
+    window.connect(cx);
+    // The first time there is nothing else to do.
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
+    window.prompt(cx);
+    window.let_time_pass(cx);
+    window.server.hang_up();
+    window.until_seen("sign in", cx);
+    assert!(!window.sees("password", cx));
+    let before = window.server.offers();
+    window.command("rm -rf build", cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.server.offers(), before);
+    assert!(!window.sees("password", cx));
+    window.click("sign in", cx);
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
+    window.prompt(cx);
+    window.command("echo here", cx);
+    window.until_row("here", cx);
+}
+
+#[gpui_kit::test]
+async fn a_changed_key_after_a_loss_waits_for_a_click(cx: &mut TestAppContext) {
+    let window = Fixture::open(cx).await;
+    window.befriend();
+    window.connect(cx);
+    window.prompt(cx);
+    window.server.change_key();
+    window.server.hang_up();
+    window.until_seen("look at the key", cx);
+    assert!(!window.sees("replace", cx));
+    window.click("look at the key", cx);
+    window.until_seen("replace", cx);
+    window.presses("enter", cx);
+    window.until_seen("not connected", cx);
+}
