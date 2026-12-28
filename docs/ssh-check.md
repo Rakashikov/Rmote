@@ -35,6 +35,7 @@ The last line is the limit of that server: its terminals are slow. A fast real s
 ## Not checked by hand
 
 - The agent of Windows and Pageant. A test covers an agent that speaks through a pipe of Windows.
+- Remembered secrets are in `servers-check.md`.
 - Passwords and codes on a real server. Tests cover both with the test server.
 - A server on another computer, a slow network, a network that vanishes without a word. Tests cover silence.
 - Keys of the kinds RSA and ECDSA on a real server.

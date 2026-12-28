@@ -969,6 +969,9 @@ impl Workspace {
     ) -> impl IntoElement + gpui_kit::ParentElement + gpui_kit::prelude::FluentBuilder + use<> {
         let colors = cx.theme();
         let ix = self.active;
+        // Nothing went wrong with a tab that only waits for its first connection.
+        let connection = self.tabs.get(ix).and_then(|tab| tab.connection(cx));
+        let is_asleep = connection.is_some_and(|connection| connection.read(cx).is_asleep());
         h_flex()
             .id(id)
             .test_support()
@@ -984,7 +987,7 @@ impl Workspace {
                 div()
                     .flex_none()
                     .font_semibold()
-                    .text_color(colors.danger)
+                    .when(!is_asleep, |title| title.text_color(colors.danger))
                     .child(title),
             )
             .child(div().flex_1().min_w_0().truncate().child(said))
