@@ -27,7 +27,11 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("RMote");
-                cx.new(|cx| Workspace::new([Program::powershell()], window, cx))
+                cx.new(|cx| {
+                    let mut workspace = Workspace::new([Program::powershell()], window, cx);
+                    workspace.read_programs(cx);
+                    workspace
+                })
             })
             .detach_and_log_err(cx);
         });

@@ -20,7 +20,17 @@ pub const LOGO_SIZE: Pixels = px(18.);
 /// Notes beside the text. The text itself is `text_sm`.
 pub const SMALL_TEXT: Pixels = px(12.);
 /// Fits the menus of `actions::init`. The menu bar scrolls, so it has no width of its own.
-pub const MENU_BAR_WIDTH: Pixels = px(150.);
+pub const MENU_BAR_WIDTH: Pixels = px(52.);
+pub const TAB_WIDTH: Pixels = px(164.);
+/// With many tabs in a small window.
+pub const TAB_LEAST: Pixels = px(72.);
+/// The line that marks the active tab.
+pub const MARK_WIDTH: Pixels = px(2.);
+pub const DOT_SIZE: Pixels = px(8.);
+/// A small button in something bigger.
+pub const SEGMENT_HEIGHT: Pixels = px(22.);
+pub const START_WIDTH: Pixels = px(440.);
+pub const START_ROW_HEIGHT: Pixels = px(40.);
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);

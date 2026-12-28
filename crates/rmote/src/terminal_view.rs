@@ -10,7 +10,7 @@ use gpui_kit::{
     ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
     Styled as _, Subscription, TestSupportExt as _, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, canvas,
-    component::{ActiveTheme as _, WindowExt as _},
+    component::{ActiveTheme as _, WindowExt as _, h_flex},
     div, fill, outline, point,
     prelude::FluentBuilder as _,
     size,
@@ -25,7 +25,7 @@ use crate::{
     boxes,
     find_bar::{Closed, FindBar},
     past::Past,
-    terminal::{Terminal, TerminalEvent},
+    terminal::{State, Terminal, TerminalEvent},
     theme,
 };
 
@@ -83,10 +83,6 @@ impl TerminalView {
         }
     }
 
-    pub fn terminal(&self) -> &Entity<Terminal> {
-        &self.terminal
-    }
-
     fn tell_focus(&mut self, is_here: bool, cx: &mut Context<Self>) {
         cx.notify();
         self.terminal.update(cx, |terminal, cx| {
@@ -100,6 +96,13 @@ impl TerminalView {
         if keystroke.modifiers.platform || self.unfinished.is_some() {
             return;
         }
+        if *self.terminal.read(cx).state() != State::Runs {
+            if keystroke.key == "enter" {
+                cx.stop_propagation();
+                self.terminal.update(cx, Terminal::restart);
+            }
+            return;
+        }
         let key = Key {
             name: &keystroke.key,
             text: keystroke.key_char.as_deref(),
@@ -111,6 +114,41 @@ impl TerminalView {
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
         }
+    }
+
+    /// Why there is no program any more, and what can be done about it.
+    fn render_end(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let colors = cx.theme();
+        let (id, said, color) = match self.terminal.read(cx).state() {
+            State::Runs => return None,
+            State::Ended {
+                code: Some(code @ 1..),
+            } => {
+                let said = format!("Ended with code {code}");
+                (said.clone(), said, colors.foreground)
+            }
+            State::Ended { .. } => ("Ended".into(), "Ended".into(), colors.foreground),
+            State::NotStarted { reason } => ("not started".into(), reason.clone(), colors.danger),
+        };
+        Some(
+            h_flex()
+                .id(SharedString::from(id))
+                .test_support()
+                .flex_none()
+                .pl(theme::TERMINAL_EDGE)
+                .pr(theme::TERMINAL_EDGE)
+                .py_2()
+                .gap_3()
+                .border_t_1()
+                .border_color(colors.border)
+                .child(div().min_w_0().text_color(color).child(said))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(colors.muted_foreground)
+                        .child("Enter starts it again"),
+                ),
+        )
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -814,10 +852,18 @@ impl Render for TerminalView {
             .when(!self.past.is_empty(), |view| view.child(self.past.bar()));
         // The bar stands beside the terminal: what is typed there must not reach the program.
         div()
-            .relative()
+            .flex()
+            .flex_col()
             .size_full()
             .on_action(cx.listener(Self::find))
-            .child(terminal)
-            .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(terminal)
+                    .children(self.find.as_ref().map(|(bar, _)| bar.clone())),
+            )
+            .children(self.render_end(cx))
     }
 }

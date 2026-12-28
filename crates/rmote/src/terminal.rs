@@ -22,7 +22,9 @@ pub enum State {
 
 pub enum TerminalEvent {
     Title,
-    Ended,
+    /// It has ended, did not start, or was started again.
+    State,
+    Size,
     /// The program wants this in the clipboard.
     Copy(String),
 }
@@ -41,6 +43,12 @@ const FIRST_SIZE: Size = Size {
     columns: 80,
     lines: 24,
 };
+
+/// A program can end without tidying up: this leaves its full screen, gives back the mouse, the
+/// arrows, the paste and the cursor, and forgets its colours.
+const CALM: &[u8] =
+    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\
+\x1b[?1l\x1b>\x1b[?25h\x1b7\x1b[r\x1b8\x1b[0m";
 
 pub struct Terminal {
     program: Program,
@@ -81,6 +89,25 @@ impl Terminal {
         self.title
             .clone()
             .unwrap_or_else(|| self.program.name.clone().into())
+    }
+
+    /// Its number in Windows, while it runs.
+    pub fn process(&self) -> Option<u32> {
+        self.shell.as_ref()?.process()
+    }
+
+    /// Starts the program once more after its end. What it has said stays above.
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.state == State::Runs {
+            return;
+        }
+        self.state = State::Runs;
+        self.title = None;
+        if let Some(size) = self.size {
+            self.running = Some(self.run(size, cx));
+        }
+        cx.emit(TerminalEvent::State);
+        cx.notify();
     }
 
     pub fn size(&self) -> Size {
@@ -145,6 +172,7 @@ impl Terminal {
             return;
         }
         self.screen.lock().resize(size);
+        cx.emit(TerminalEvent::Size);
         if before.is_none() {
             self.running = Some(self.run(size, cx));
         } else if let Some(shell) = &self.shell {
@@ -224,9 +252,10 @@ impl Terminal {
 
     fn end(&mut self, state: State, cx: &mut Context<Self>) {
         self.state = state;
+        self.screen.lock().feed(CALM);
         self.shell = None;
         self.waiting.clear();
-        cx.emit(TerminalEvent::Ended);
+        cx.emit(TerminalEvent::State);
         cx.notify();
     }
 }

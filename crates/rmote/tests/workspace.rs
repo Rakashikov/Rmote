@@ -15,7 +15,12 @@ use gpui_kit::{
     TestAppContext, Window, WindowOptions, point, px, size,
     test::{ClickOptions, TestWindowExt as _},
 };
-use rmote::{actions, terminal::Terminal, theme, workspace::Workspace};
+use rmote::{
+    actions,
+    terminal::{State, Terminal},
+    theme,
+    workspace::Workspace,
+};
 use rmote_core::Program;
 use rmote_terminal::{Mouse, Row, Snapshot};
 
@@ -57,7 +62,7 @@ impl Fixture {
 
     fn terminal(&self, cx: &mut TestAppContext) -> Entity<Terminal> {
         self.view
-            .read_with(cx, |view, cx| view.terminal(cx).unwrap())
+            .read_with(cx, |view, _| view.terminal().unwrap().clone())
     }
 
     fn snapshot(&self, cx: &mut TestAppContext) -> Snapshot {
@@ -82,6 +87,20 @@ impl Fixture {
                 return;
             }
             assert!(start.elapsed() < PATIENCE, "{what} did not come: {rows:#?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn state(&self, cx: &mut TestAppContext) -> State {
+        self.terminal(cx)
+            .read_with(cx, |terminal, _| terminal.state().clone())
+    }
+
+    fn until_state(&self, cx: &mut TestAppContext, state: &State) {
+        let start = Instant::now();
+        while self.state(cx) != *state {
+            assert!(start.elapsed() < PATIENCE, "still {:?}", self.state(cx));
+            self.until(cx, "anything", |_| true);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -307,4 +326,123 @@ async fn text_is_found_and_escape_goes_back_to_the_program(cx: &mut TestAppConte
     window.until(cx, "the answer", |rows| {
         rows.iter().any(|row| row == "back")
     });
+}
+
+#[gpui_kit::test]
+async fn every_tab_has_its_own_shell(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("set WHO=first", cx);
+    let count = |cx: &mut TestAppContext| window.view.read_with(cx, |view, _| view.count());
+    window.in_window(cx, |window, cx| {
+        window.dispatch_action(Box::new(actions::NewTab), cx);
+    });
+    assert_eq!(count(cx), 2);
+    window.prompt(cx);
+    // PowerShell, because that is what a new tab starts.
+    window.command("\"[$env:WHO]\"", cx);
+    window.until(cx, "nothing in there", |rows| {
+        rows.iter().any(|row| row == "[]")
+    });
+    cx.simulate_keystrokes(window.window, "ctrl-tab");
+    window.command("echo [%WHO%]", cx);
+    window.until(cx, "its own name", |rows| {
+        rows.iter().any(|row| row == "[first]")
+    });
+    cx.simulate_keystrokes(window.window, "ctrl-shift-tab");
+    window.until(cx, "the other tab", |rows| {
+        rows.iter().any(|row| row == "[]")
+    });
+}
+
+#[gpui_kit::test]
+async fn a_shell_that_ended_leaves_its_tab(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("echo before", cx);
+    window.command("exit 3", cx);
+    let ended = State::Ended { code: Some(3) };
+    window.until_state(cx, &ended);
+    assert!(window.rows(cx).iter().any(|row| row == "before"));
+    // Resetting must not send the cursor back to the top.
+    assert!(window.snapshot(cx).cursor.unwrap().line > 0);
+    let says = |cx: &mut TestAppContext, id: &'static str| {
+        window.in_window(cx, |window, _| window.try_find(id).is_some())
+    };
+    assert!(says(cx, "Ended with code 3"));
+    // Other keys do nothing.
+    cx.simulate_input(window.window, "x");
+    assert_eq!(window.state(cx), ended);
+    cx.simulate_keystrokes(window.window, "enter");
+    assert_eq!(window.state(cx), State::Runs);
+    assert!(!says(cx, "Ended with code 3"));
+    window.prompt(cx);
+    window.command("echo after", cx);
+    window.until(cx, "the new shell", |rows| {
+        rows.iter().any(|row| row == "after")
+    });
+}
+
+#[gpui_kit::test]
+async fn a_shell_that_did_not_start_says_why(cx: &mut TestAppContext) {
+    let missing = Program {
+        file: PathBuf::from("C:\\nowhere\\shell.exe"),
+        ..cmd(&[])
+    };
+    let window = Fixture::open(missing, cx).await;
+    let start = Instant::now();
+    let reason = loop {
+        window.until(cx, "anything", |_| true);
+        if let State::NotStarted { reason } = window.state(cx) {
+            break reason;
+        }
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        reason.starts_with("Command Prompt did not start: "),
+        "{reason}"
+    );
+    window.in_window(cx, |window, _| window.find("not started"));
+}
+
+#[gpui_kit::test]
+async fn closing_a_tab_ends_its_program(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    let terminal = window.terminal(cx);
+    let process = terminal.read_with(cx, |terminal, _| terminal.process().unwrap());
+    drop(terminal);
+    assert!(runs(process));
+    cx.simulate_keystrokes(window.window, "ctrl-shift-w");
+    let start = Instant::now();
+    while runs(process) {
+        assert!(start.elapsed() < PATIENCE, "{process} still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[gpui_kit::test]
+async fn closing_the_last_tab_leaves_the_window(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.in_window(cx, |window, cx| window.click("close 0", cx));
+    let count = |cx: &mut TestAppContext| window.view.read_with(cx, |view, _| view.count());
+    assert_eq!(count(cx), 0);
+    window.in_window(cx, |window, cx| window.click("start PowerShell", cx));
+    assert_eq!(count(cx), 1);
+    window.prompt(cx);
+    // The new one has the keys.
+    window.command("'he' + 're'", cx);
+    window.until(cx, "the answer", |rows| {
+        rows.iter().any(|row| row == "here")
+    });
+}
+
+fn runs(process: u32) -> bool {
+    let list = std::process::Command::new("tasklist")
+        .args(["/NH", "/FI", &format!("PID eq {process}")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&list.stdout).contains(&process.to_string())
 }

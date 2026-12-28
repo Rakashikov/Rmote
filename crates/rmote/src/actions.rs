@@ -19,7 +19,11 @@ actions!(
         ScrollPageUp,
         ScrollPageDown,
         Find,
-        CloseFind
+        CloseFind,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab
     ]
 );
 
@@ -42,6 +46,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-pageup", ScrollPageUp, here),
         KeyBinding::new("shift-pagedown", ScrollPageDown, here),
     ]);
+    let window = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-t", NewTab, window),
+        KeyBinding::new("ctrl-shift-w", CloseTab, window),
+        KeyBinding::new("ctrl-tab", NextTab, window),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
+    ]);
     // The menu bar inside the window reads the first list, a system menu bar the second.
     let owned = menus().into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
@@ -49,5 +60,10 @@ pub fn init(cx: &mut App) {
 }
 
 fn menus() -> [Menu; 1] {
-    [Menu::new("File").items([MenuItem::action("Quit", Quit)])]
+    [Menu::new("File").items([
+        MenuItem::action("New Tab", NewTab),
+        MenuItem::action("Close Tab", CloseTab),
+        MenuItem::separator(),
+        MenuItem::action("Quit", Quit),
+    ])]
 }
