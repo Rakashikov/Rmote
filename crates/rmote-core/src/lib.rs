@@ -5,10 +5,12 @@ mod hosts;
 mod known_hosts;
 mod remote;
 mod secret;
+mod secrets;
 mod session;
 mod shell;
 mod sign_in;
 mod store;
+mod vault;
 
 pub use address::{Address, AddressError};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
@@ -17,3 +19,4 @@ pub use secret::Secret;
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Status, Times};
 pub use shell::{Error, Program, Said, Shell, programs};
 pub use store::{Store, StoreError, Stored};
+pub use vault::{Entry, Vault};

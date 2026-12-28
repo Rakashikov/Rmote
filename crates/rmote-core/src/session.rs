@@ -26,7 +26,9 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
-use crate::{Address, Error, Known, KnownHosts, Said, Secret, Shell, remote};
+use crate::{
+    Address, Error, Known, KnownHosts, Said, Secret, Shell, Vault, Way, remote, secrets::Secrets,
+};
 
 /// Signs of life that may stay without an answer.
 const UNANSWERED: usize = 3;
@@ -42,6 +44,10 @@ pub struct Settings {
     pub keys: Vec<PathBuf>,
     pub agent: Agent,
     pub times: Times,
+    pub vault: Vault,
+    pub way: Way,
+    /// A password that was typed before, and whether it shall be remembered. It is used once.
+    pub first: Option<(Secret, bool)>,
 }
 
 /// Who keeps the keys that are unlocked already.
@@ -84,6 +90,9 @@ impl Settings {
                 .into(),
             agent: Agent::OfTheUser,
             times: Times::default(),
+            vault: Vault::of_the_user(),
+            way: Way::Any,
+            first: None,
         })
     }
 }
@@ -124,11 +133,14 @@ pub enum Question {
     Password {
         user: String,
         is_again: bool,
+        /// The one that was remembered is not right any more.
+        was_kept: bool,
     },
     /// An empty answer passes over the key.
     Passphrase {
         file: PathBuf,
         is_again: bool,
+        was_kept: bool,
     },
     /// In the words of the server, without signs that could play tricks.
     Server {
@@ -145,9 +157,13 @@ impl Question {
         let first = |question: &Self| {
             let mut question = question.clone();
             match &mut question {
-                Self::Password { is_again, .. }
-                | Self::Passphrase { is_again, .. }
-                | Self::Server { is_again, .. } => *is_again = false,
+                Self::Password {
+                    is_again, was_kept, ..
+                }
+                | Self::Passphrase {
+                    is_again, was_kept, ..
+                } => (*is_again, *was_kept) = (false, false),
+                Self::Server { is_again, .. } => *is_again = false,
                 Self::NewKey { .. } | Self::ChangedKey { .. } => {}
             }
             question
@@ -165,7 +181,11 @@ pub struct Prompt {
 #[derive(Clone, Debug)]
 pub enum Answer {
     Trust,
-    Secret(Secret),
+    Secret {
+        secret: Secret,
+        /// In the vault, if it is right.
+        remember: bool,
+    },
     Secrets(Vec<Secret>),
     Cancel,
 }
@@ -191,7 +211,20 @@ pub struct Session {
 
 impl Session {
     /// Never waits. The status tells how it goes.
-    pub fn connect(address: Address, settings: Settings) -> (Self, Receiver<Status>) {
+    pub fn connect(address: Address, mut settings: Settings) -> (Self, Receiver<Status>) {
+        // Whoever wants only one of them gets only that.
+        match &settings.way {
+            Way::Any => {}
+            Way::Key(file) => {
+                settings.keys = vec![file.clone()];
+                settings.agent = Agent::None;
+            }
+            Way::Agent => settings.keys = Vec::new(),
+            Way::Password => {
+                settings.keys = Vec::new();
+                settings.agent = Agent::None;
+            }
+        }
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
         let user = address.user_name();
@@ -200,6 +233,7 @@ impl Session {
                 let worker = Worker {
                     address,
                     user,
+                    secrets: Secrets::new(settings.vault.clone(), settings.first.take()),
                     settings,
                     orders: ordered,
                     told,
@@ -282,6 +316,7 @@ pub(crate) struct Worker {
     pub(crate) address: Address,
     pub(crate) user: String,
     pub(crate) settings: Settings,
+    pub(crate) secrets: Secrets,
     orders: mpsc::UnboundedReceiver<Order>,
     told: Sender<Status>,
     /// Given when the server had already hung up. The next connection uses it.
@@ -395,6 +430,12 @@ impl Worker {
         }
     }
 
+    pub(crate) fn has_late(&self, question: &Question) -> bool {
+        self.late
+            .as_ref()
+            .is_some_and(|(asked, _)| asked.is_like(question))
+    }
+
     /// People need longer for an answer than some servers wait. Then the answer is kept for the next
     /// connection, once.
     pub(crate) async fn ask_beside(
@@ -427,6 +468,7 @@ impl Worker {
         }
         self.late = None;
         self.passed = 0;
+        self.secrets.settle().await;
         Ok((server, lost))
     }
 

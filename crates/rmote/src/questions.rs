@@ -119,7 +119,7 @@ pub fn ask(
             focus.focus(window, cx);
             id
         }
-        Question::Password { user, is_again } => {
+        Question::Password { user, is_again, .. } => {
             let form = Form {
                 title: format!("Password for {user} on {name}").into(),
                 text: SharedString::default(),
@@ -128,12 +128,15 @@ pub fn ask(
             };
             form.open(
                 asked,
-                |mut secrets| Answer::Secret(first(&mut secrets)),
+                |mut secrets| Answer::Secret {
+                    secret: first(&mut secrets),
+                    remember: false,
+                },
                 window,
                 cx,
             )
         }
-        Question::Passphrase { file, is_again } => {
+        Question::Passphrase { file, is_again, .. } => {
             let form = Form {
                 title: "Passphrase for your key".into(),
                 text: format!(
@@ -146,7 +149,10 @@ pub fn ask(
             };
             form.open(
                 asked,
-                |mut secrets| Answer::Secret(first(&mut secrets)),
+                |mut secrets| Answer::Secret {
+                    secret: first(&mut secrets),
+                    remember: false,
+                },
                 window,
                 cx,
             )

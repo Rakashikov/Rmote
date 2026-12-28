@@ -38,6 +38,9 @@ tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0.21"
+# Passwords in the Credential Manager of Windows, without unsafe code of ours.
+keyring-core = "1.1"
+windows-native-keyring-store = { version = "1.1", default-features = false }
 # The network of SSH: one thread for all servers.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tracing = "0.1.45"

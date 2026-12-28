@@ -40,6 +40,8 @@ pub struct Rules {
     pub holds_keys: bool,
     /// Never says whether there is a shell.
     pub holds_shells: bool,
+    /// Without a word.
+    pub hangs_up_on_passwords: bool,
 }
 
 impl Default for Rules {
@@ -52,6 +54,7 @@ impl Default for Rules {
             tries: 6,
             holds_keys: false,
             holds_shells: false,
+            hangs_up_on_passwords: false,
         }
     }
 }
@@ -269,6 +272,10 @@ impl server::Handler for Guest {
 
     async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
         self.offered("password".to_owned());
+        if self.rules.hangs_up_on_passwords {
+            self.shared.line.lock().unwrap().send_replace(Line::Cut);
+            std::future::pending::<()>().await;
+        }
         let is_right = self.rules.password.as_deref() == Some(password);
         if is_right {
             return Ok(Auth::Accept);
@@ -326,9 +333,14 @@ impl server::Handler for Guest {
     ) -> Result<Auth, Self::Error> {
         let Some(answers) = response else {
             let prompts = self.rules.prompts.iter();
+            // A single one stands alone, as with the usual passwords of Linux.
+            let (name, instructions) = match prompts.len() {
+                1 => ("", ""),
+                _ => ("Two\u{1b}[2J steps", "Look at your\u{202e} phone"),
+            };
             return Ok(Auth::Partial {
-                name: "Two\u{1b}[2J steps".into(),
-                instructions: "Look at your\u{202e} phone".into(),
+                name: name.into(),
+                instructions: instructions.into(),
                 prompts: prompts
                     .map(|(text, is_shown, _)| ((*text).into(), *is_shown))
                     .collect(),

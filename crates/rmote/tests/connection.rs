@@ -23,7 +23,7 @@ use rmote::{
     theme,
     workspace::Workspace,
 };
-use rmote_core::{Agent, KnownHosts, Program, Settings, Times};
+use rmote_core::{Agent, KnownHosts, Program, Settings, Times, Vault, Way};
 use rmote_terminal::{Mouse, Row};
 use russh::keys::{Algorithm, ssh_key::LineEnding};
 use server::{Rules, Server, new_key};
@@ -60,6 +60,9 @@ impl Fixture {
                 alive: Duration::from_millis(100),
                 again: again.iter().copied().map(Duration::from_millis).collect(),
             },
+            vault: Vault::in_memory(),
+            way: Way::Any,
+            first: None,
         };
         let (window, view) = cx
             .update(|cx| {

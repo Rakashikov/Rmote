@@ -12,6 +12,7 @@ publish.workspace = true
 async-channel.workspace = true
 data-encoding.workspace = true
 hmac.workspace = true
+keyring-core.workspace = true
 portable-pty.workspace = true
 russh.workspace = true
 serde.workspace = true
@@ -19,6 +20,7 @@ serde_json.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+windows-native-keyring-store.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

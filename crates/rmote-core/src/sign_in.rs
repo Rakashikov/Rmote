@@ -21,7 +21,7 @@ use russh::{
 use tokio::time::timeout;
 
 use crate::{
-    Agent, Answer, Prompt, Question, Secret,
+    Agent, Answer, Entry, Prompt, Question, Secret, Way,
     session::{Server, Stop, Worker, aside},
 };
 
@@ -46,6 +46,14 @@ enum Candidate {
 
 impl Worker {
     pub(crate) async fn sign_in(&mut self, server: &mut Server) -> Result<(), Stop> {
+        self.secrets.begin();
+        if let Way::Key(file) = &self.settings.way {
+            let file = file.clone();
+            let is_there = aside(move || Ok(file.is_file()));
+            if !self.unless_closed(is_there).await?.unwrap_or(false) {
+                return Err(self.no_key("There is no key"));
+            }
+        }
         let user = self.user.clone();
         let asked = server.authenticate_none(&user);
         let asked = self.unless_closed(asked).await?;
@@ -55,7 +63,10 @@ impl Worker {
                 remaining_methods, ..
             } => remaining_methods,
         };
-        let only_keys = accepted.len() == 1;
+        // With a key as the only way a password is asked for when the server wants both.
+        let is_key_enough = matches!(self.settings.way, Way::Key(_) | Way::Agent);
+        let mut may_ask = !is_key_enough;
+        let only_keys = accepted.len() == 1 || is_key_enough;
         let (mut agent, mut keys, has_more) = if accepted.contains(&MethodKind::PublicKey) {
             self.candidates(only_keys).await?
         } else {
@@ -71,20 +82,15 @@ impl Worker {
                     Some(result) => result,
                     None => continue,
                 }
-            } else if accepted.contains(&MethodKind::KeyboardInteractive) && has_prompts {
+            } else if may_ask && accepted.contains(&MethodKind::KeyboardInteractive) && has_prompts
+            {
                 let (result, was_asked) = self.try_prompts(server, answers > 0).await?;
                 answers += 1;
                 has_prompts = was_asked;
                 result
-            } else if accepted.contains(&MethodKind::Password) {
-                let question = Question::Password {
-                    user: user.clone(),
-                    is_again: passwords > 0,
-                };
+            } else if may_ask && accepted.contains(&MethodKind::Password) {
+                let password = self.password(server, answers + passwords > 0).await?;
                 passwords += 1;
-                let Answer::Secret(password) = self.ask_beside(server, question).await? else {
-                    return Err(Stop::Closed);
-                };
                 let trying = server.authenticate_password(&user, password.text());
                 let tried = self.unless_closed(trying).await?;
                 tried.map_err(|error| Stop::Refused(self.words(&error)))?
@@ -92,8 +98,16 @@ impl Worker {
                 // This server has seen enough of them for one connection.
                 self.passed += KEYS;
                 return Err(Stop::Again);
-            } else {
+            } else if may_ask || server.is_closed() || !accepted.contains(&MethodKind::PublicKey) {
                 return Err(self.no_way_in(server, &accepted));
+            } else {
+                let host = &self.address.host;
+                return Err(match self.settings.way {
+                    Way::Agent => {
+                        Stop::Refused(format!("{host} does not accept a key of the agent"))
+                    }
+                    _ => self.no_key(&format!("{host} does not accept the key")),
+                });
             };
             match result {
                 AuthResult::Success => return Ok(()),
@@ -108,11 +122,64 @@ impl Worker {
                     if partial_success {
                         // The next step is a new question, not a wrong answer.
                         (answers, passwords, has_prompts) = (0, 0, true);
+                        may_ask = true;
+                        self.secrets.was_right();
+                    } else {
+                        self.secrets.was_wrong();
                     }
                     accepted = remaining_methods;
                 }
             }
         }
+    }
+
+    fn no_key(&self, what: &str) -> Stop {
+        Stop::Refused(match &self.settings.way {
+            Way::Key(file) => format!("{what} {}", file.display()),
+            _ => what.to_owned(),
+        })
+    }
+
+    /// Asks only when nobody has told it before.
+    async fn password(&mut self, server: &Server, is_again: bool) -> Result<Secret, Stop> {
+        let entry = Entry::password(&self.address);
+        let was_kept = self.secrets.is_wrong(&entry);
+        let question = Question::Password {
+            user: self.user.clone(),
+            is_again: is_again && !was_kept,
+            was_kept,
+        };
+        self.secret(server, &entry, question).await
+    }
+
+    async fn secret(
+        &mut self,
+        server: &Server,
+        entry: &Entry,
+        question: Question,
+    ) -> Result<Secret, Stop> {
+        if !self.has_late(&question)
+            && let Some((secret, remember)) = self.secrets.typed(entry)
+        {
+            let answer = Answer::Secret {
+                secret: secret.clone(),
+                remember,
+            };
+            self.given = Some((question, answer));
+            self.secrets.uses(entry, &secret, Some(remember));
+            return Ok(secret);
+        }
+        if !self.has_late(&question)
+            && let Some(secret) = self.secrets.kept(entry).await
+        {
+            self.given = None;
+            return Ok(secret);
+        }
+        let Answer::Secret { secret, remember } = self.ask_beside(server, question).await? else {
+            return Err(Stop::Closed);
+        };
+        self.secrets.uses(entry, &secret, Some(remember));
+        Ok(secret)
     }
 
     fn no_way_in(&self, server: &Server, accepted: &MethodSet) -> Stop {
@@ -222,6 +289,9 @@ impl Worker {
         match self.unless_closed(load(&path, None)).await? {
             Ok(key) => return Ok(Some(key)),
             Err(keys::Error::KeyIsEncrypted) => {}
+            Err(_) if matches!(self.settings.way, Way::Key(_)) => {
+                return Err(self.no_key("RMote cannot read the key"));
+            }
             Err(_) => return Ok(None),
         }
         if let Some(public) = public {
@@ -234,21 +304,28 @@ impl Worker {
                 return Ok(None);
             }
         }
-        for tried in 0..PASSPHRASES {
+        let entry = Entry::Passphrase { file: path.clone() };
+        let mut tried = 0;
+        while tried < PASSPHRASES {
+            let was_wrong = self.secrets.is_wrong(&entry);
             let question = Question::Passphrase {
                 file: path.clone(),
                 is_again: tried > 0,
+                was_kept: was_wrong && tried == 0,
             };
-            let Answer::Secret(passphrase) = self.ask_beside(server, question).await? else {
-                return Err(Stop::Closed);
-            };
+            let passphrase = self.secret(server, &entry, question).await?;
             if passphrase.text().is_empty() {
                 break;
             }
             if let Ok(key) = self.unless_closed(load(&path, Some(passphrase))).await? {
+                self.secrets.was_right();
                 return Ok(Some(key));
             }
+            self.secrets.was_wrong();
+            // One from the vault was not typed wrong.
+            tried += usize::from(was_wrong == self.secrets.is_wrong(&entry));
         }
+        self.secrets.was_wrong();
         // Forgotten. There may be another way in.
         self.given = None;
         Ok(None)
@@ -298,8 +375,17 @@ impl Worker {
                         prompts,
                     } => (name, instructions, prompts),
                 };
+            let is_alone = !was_asked && harmless(&(name.clone() + &text)).trim().is_empty();
             let answers = if prompts.is_empty() {
                 Vec::new()
+            } else if let [prompt] = &*prompts
+                && is_alone
+                && !prompt.echo
+                && wants_password(&prompt.prompt)
+            {
+                // The usual password in other clothes, so the one in the vault fits.
+                was_asked = true;
+                vec![self.password(server, is_again).await?]
             } else {
                 was_asked = true;
                 let question = Question::Server {
@@ -316,7 +402,7 @@ impl Worker {
                 };
                 match self.ask_beside(server, question).await? {
                     Answer::Secrets(answers) => answers,
-                    Answer::Secret(answer) => vec![answer],
+                    Answer::Secret { secret, .. } => vec![secret],
                     Answer::Trust | Answer::Cancel => return Err(Stop::Closed),
                 }
             };
@@ -325,6 +411,16 @@ impl Worker {
             reply = self.unless_closed(answering).await?;
         }
     }
+}
+
+/// Many servers ask for the password with a question of their own. A new one, or one that is used
+/// once, is something else.
+fn wants_password(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    let others = [
+        "new", "old", "current", "again", "retype", "one-time", "one time", "otp", "code", "token",
+    ];
+    prompt.contains("password") && !others.iter().any(|other| prompt.contains(other))
 }
 
 /// Only finds out whether the server would take a key.
