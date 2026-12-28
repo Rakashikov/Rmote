@@ -8,5 +8,5 @@ mod snapshot;
 pub use alacritty_terminal::sync::FairMutex;
 
 pub use keys::{Act, Button, Held, Key, paste, paste_starts_commands, point, press};
-pub use screen::{Colors, Extent, Screen, ScreenEvent, Spot};
+pub use screen::{Colors, Extent, Screen, ScreenEvent, Spot, Way};
 pub use snapshot::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};

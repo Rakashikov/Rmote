@@ -275,3 +275,36 @@ async fn the_past_can_be_looked_at(cx: &mut TestAppContext) {
     cx.simulate_input(window.window, "x");
     assert_eq!(window.snapshot(cx).offset, 0);
 }
+
+#[gpui_kit::test]
+async fn text_is_found_and_escape_goes_back_to_the_program(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("for /l %i in (1,1,200) do @echo line %i", cx);
+    window.until(cx, "the last line", |rows| {
+        rows.iter().any(|row| row == "line 200")
+    });
+    window.prompt(cx);
+    cx.simulate_keystrokes(window.window, "ctrl-shift-f");
+    cx.simulate_input(window.window, "line 7");
+    let found = |cx: &mut TestAppContext| {
+        let snapshot = window.snapshot(cx);
+        let (line, _) = snapshot.selection.first()?.clone();
+        Some(snapshot.rows[usize::from(line)].text())
+    };
+    assert_eq!(found(cx).as_deref(), Some("line 79"));
+    cx.simulate_keystrokes(window.window, "enter");
+    assert_eq!(found(cx).as_deref(), Some("line 78"));
+    cx.simulate_keystrokes(window.window, "shift-enter");
+    assert_eq!(found(cx).as_deref(), Some("line 79"));
+    cx.simulate_input(window.window, "x");
+    assert_eq!(found(cx), None);
+    let is_missing = window.in_window(cx, |window, _| window.try_find("nothing-found").is_some());
+    assert!(is_missing);
+
+    cx.simulate_keystrokes(window.window, "escape");
+    window.command("echo back", cx);
+    window.until(cx, "the answer", |rows| {
+        rows.iter().any(|row| row == "back")
+    });
+}

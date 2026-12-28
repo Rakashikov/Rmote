@@ -7,7 +7,21 @@ pub const CONTEXT: &str = "RMote";
 /// The key context of a terminal, where nearly every key belongs to the program.
 pub const TERMINAL: &str = "Terminal";
 
-actions!(rmote, [Quit, Copy, Paste, ScrollPageUp, ScrollPageDown]);
+/// The key context of the bar that looks for text.
+pub const FIND: &str = "FindBar";
+
+actions!(
+    rmote,
+    [
+        Quit,
+        Copy,
+        Paste,
+        ScrollPageUp,
+        ScrollPageDown,
+        Find,
+        CloseFind
+    ]
+);
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -22,6 +36,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-insert", Copy, here),
         KeyBinding::new("ctrl-shift-v", Paste, here),
         KeyBinding::new("shift-insert", Paste, here),
+        KeyBinding::new("ctrl-shift-f", Find, here),
+        KeyBinding::new("ctrl-shift-f", Find, Some(FIND)),
+        KeyBinding::new("escape", CloseFind, Some(FIND)),
         KeyBinding::new("shift-pageup", ScrollPageUp, here),
         KeyBinding::new("shift-pagedown", ScrollPageDown, here),
     ]);

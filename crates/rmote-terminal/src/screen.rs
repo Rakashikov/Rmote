@@ -9,12 +9,13 @@ use std::{
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
-    index::{Column, Line, Point, Side},
+    index::{Boundary, Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionRange, SelectionType},
     term::{
         ClipboardType, Config, Osc52, Term, TermMode,
         cell::{Cell, Flags},
         color::Colors as Changed,
+        search::RegexSearch,
     },
     vte::ansi::{self, Color, NamedColor, Processor, Rgb},
 };
@@ -65,6 +66,13 @@ pub enum Extent {
     Letters,
     Word,
     Line,
+}
+
+/// Where to look for the next match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Older,
+    Newer,
 }
 
 /// What a program wants from outside of its screen.
@@ -306,6 +314,43 @@ impl Screen {
         }
     }
 
+    /// Selects the next match from the selection on, or from the end, and brings it into sight. After
+    /// the last one it starts again. The case matters only when there is a capital letter.
+    pub fn find(&mut self, text: &str, way: Way) -> bool {
+        let before = self.term.selection.take();
+        let before = before.and_then(|selection| selection.to_range(&self.term));
+        let expression = as_it_is(text);
+        // Too long a text is the only thing that can go wrong here.
+        let Some(mut expression) = Some(expression)
+            .filter(|expression| !expression.is_empty())
+            .and_then(|expression| RegexSearch::new(&expression).ok())
+        else {
+            return false;
+        };
+        let end = Point::new(self.term.bottommost_line(), self.term.last_column());
+        let (direction, from) = match way {
+            Way::Older => (
+                Direction::Left,
+                before.map_or(end, |range| range.start.sub(&self.term, Boundary::None, 1)),
+            ),
+            Way::Newer => (
+                Direction::Right,
+                before.map_or(end, |range| range.start.add(&self.term, Boundary::None, 1)),
+            ),
+        };
+        let Some(found) = self
+            .term
+            .search_next(&mut expression, from, direction, Side::Left, None)
+        else {
+            return false;
+        };
+        let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+        selection.update(*found.end(), Side::Right);
+        self.term.selection = Some(selection);
+        self.term.scroll_to_point(*found.start());
+        true
+    }
+
     /// Where a line of the terminal is on the screen, if it is there.
     fn on_screen(&self, line: Line, offset: usize) -> Option<u16> {
         let line = i64::from(line.0) + i64::try_from(offset).ok()?;
@@ -326,6 +371,18 @@ impl Screen {
             })
             .collect()
     }
+}
+
+/// An expression that finds exactly this text.
+fn as_it_is(text: &str) -> String {
+    let mut expression = String::with_capacity(text.len());
+    for letter in text.chars() {
+        if r"\.+*?()|[]{}^$#&-~".contains(letter) {
+            expression.push('\\');
+        }
+        expression.push(letter);
+    }
+    expression
 }
 
 /// How many colours a program can change.
@@ -684,5 +741,63 @@ mod tests {
         assert_eq!(screen.snapshot().offset, 30);
         screen.scroll_to(5000);
         assert_eq!(screen.snapshot().offset, screen.snapshot().history);
+    }
+
+    #[test]
+    fn signs_are_looked_for_as_they_are() {
+        let mut screen = screen();
+        screen.feed(b"a.b axb\r\n(x) [y] <z> a\\b");
+        assert!(screen.find("a.b", Way::Older));
+        assert_eq!(screen.snapshot().selection, [(0, 0..3)]);
+        assert!(!screen.find("A.B", Way::Older));
+        for text in ["(x)", "[y] <z>", "a\\b"] {
+            assert!(screen.find(text, Way::Older), "{text}");
+            assert_eq!(screen.selected_text().as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn only_a_capital_letter_makes_the_case_matter() {
+        let mut screen = screen();
+        screen.feed("Привет\r\nпривет".as_bytes());
+        assert!(screen.find("привет", Way::Older));
+        assert_eq!(screen.snapshot().selection, [(1, 0..6)]);
+        assert!(screen.find("привет", Way::Older));
+        assert_eq!(screen.snapshot().selection, [(0, 0..6)]);
+        screen.clear_selection();
+        assert!(screen.find("Привет", Way::Older));
+        assert_eq!(screen.snapshot().selection, [(0, 0..6)]);
+    }
+
+    #[test]
+    fn one_goes_from_match_to_match_and_around() {
+        let mut screen = screen();
+        screen.feed(b"x1 x2\r\nx3");
+        let mut go = |way| {
+            assert!(screen.find("x", way));
+            screen.snapshot().selection
+        };
+        assert_eq!(go(Way::Older), [(1, 0..1)]);
+        assert_eq!(go(Way::Older), [(0, 3..4)]);
+        assert_eq!(go(Way::Older), [(0, 0..1)]);
+        assert_eq!(go(Way::Older), [(1, 0..1)]);
+        assert_eq!(go(Way::Newer), [(0, 0..1)]);
+        assert_eq!(go(Way::Newer), [(0, 3..4)]);
+    }
+
+    #[test]
+    fn the_past_is_searched_and_shown() {
+        let mut screen = screen();
+        screen.feed(b"needle\r\n");
+        for _ in 0..5000 {
+            screen.feed(b"hay\r\n");
+        }
+        assert!(screen.find("needle", Way::Older));
+        let snapshot = screen.snapshot();
+        assert!(snapshot.offset > 4900);
+        assert_eq!(snapshot.selection.len(), 1);
+        assert!(!screen.find("nothing", Way::Older));
+        assert_eq!(screen.selected_text(), None);
+        assert!(!screen.find("", Way::Older));
     }
 }

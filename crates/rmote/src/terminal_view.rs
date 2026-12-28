@@ -3,12 +3,13 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, Subscription,
-    TestSupportExt as _, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
+    App, AppContext as _, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
+    Styled as _, Subscription, TestSupportExt as _, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, canvas,
     component::{ActiveTheme as _, WindowExt as _},
     div, fill, outline, point,
     prelude::FluentBuilder as _,
@@ -20,8 +21,9 @@ use rmote_terminal::{
 };
 
 use crate::{
-    actions::{Copy, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
+    actions::{Copy, Find, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
     boxes,
+    find_bar::{Closed, FindBar},
     past::Past,
     terminal::{Terminal, TerminalEvent},
     theme,
@@ -42,6 +44,7 @@ pub struct TerminalView {
     /// Parts of a line the wheel has turned.
     turned: f32,
     past: Past,
+    find: Option<(Entity<FindBar>, Subscription)>,
     _subscriptions: [Subscription; 4],
 }
 
@@ -75,6 +78,7 @@ impl TerminalView {
             told: None,
             turned: 0.,
             past: Past::default(),
+            find: None,
             _subscriptions: subscriptions,
         }
     }
@@ -116,6 +120,20 @@ impl TerminalView {
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        let (bar, _) = self.find.get_or_insert_with(|| {
+            let bar = cx.new(|cx| FindBar::new(self.terminal.clone(), window, cx));
+            let closed = cx.subscribe_in(&bar, window, |this, _, _: &Closed, window, cx| {
+                this.find = None;
+                this.focus.focus(window, cx);
+                cx.notify();
+            });
+            (bar, closed)
+        });
+        bar.update(cx, |bar, cx| bar.focus(window, cx));
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -751,7 +769,7 @@ impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
-        div()
+        let terminal = div()
             .id("terminal")
             .test_support()
             .relative()
@@ -793,6 +811,13 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
+            .when(!self.past.is_empty(), |view| view.child(self.past.bar()));
+        // The bar stands beside the terminal: what is typed there must not reach the program.
+        div()
+            .relative()
+            .size_full()
+            .on_action(cx.listener(Self::find))
+            .child(terminal)
+            .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
     }
 }

@@ -28,6 +28,9 @@ pub const TERMINAL_TOP: Pixels = px(12.);
 pub const TERMINAL_LINE: Pixels = px(1.);
 /// A cursor that is no block.
 pub const TERMINAL_CURSOR: Pixels = px(2.);
+pub const ICON_BUTTON: Pixels = px(28.);
+pub const FIND_WIDTH: Pixels = px(360.);
+pub const FIND_EDGE: Pixels = px(8.);
 /// The text that is about to be pasted scrolls when it is longer.
 pub const PASTE_HEIGHT: Pixels = px(200.);
 /// How much is left of letters that a program wants faint.

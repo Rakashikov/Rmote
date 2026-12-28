@@ -2,6 +2,8 @@
 
 pub mod actions;
 mod boxes;
+mod controls;
+mod find_bar;
 mod logo;
 mod past;
 pub mod terminal;
