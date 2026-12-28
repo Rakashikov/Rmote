@@ -30,13 +30,19 @@ sha1 = "0.11"
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption", "hash-sha1", "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "kex-ecdh", "kex-mlkem", "kex-dh"] }
 # Consoles of Windows for local shells, as plain bytes and without unsafe code of ours.
 portable-pty = "0.9.0"
+# Keys for tests. The version that russh uses.
+rand = "0.10"
 # Folders for tests that vanish afterwards.
 tempfile = "3"
 thiserror = "2.0.21"
+# The network of SSH: one thread for all servers.
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # How many cells a letter takes. The same version as in alacritty_terminal.
 unicode-width = "0.2"
+# Wipes secrets from memory.
+zeroize = "1.9"
 
 # The icon and the version inside the .exe. Only for the build, and in the tree already.
 embed-resource = "3"

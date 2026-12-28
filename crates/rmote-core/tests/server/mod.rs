@@ -1,0 +1,471 @@
+//! A server of SSH inside the test: it lets in whom it is told to, and can fail on demand.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "every test uses a part of it, and a failed setup must fail the test"
+)]
+
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use russh::{
+    Channel, ChannelId, ChannelMsg, MethodKind, MethodSet, Pty,
+    keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
+    server::{
+        self, Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey,
+    },
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+
+#[derive(Clone)]
+pub struct Rules {
+    pub password: Option<String>,
+    pub keys: Vec<PublicKey>,
+    /// Question, whether the answer is shown, and the right answer.
+    pub prompts: Vec<(&'static str, bool, &'static str)>,
+    /// A key alone is not enough.
+    pub needs_both: bool,
+    pub tries: usize,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            password: Some("right".to_owned()),
+            keys: Vec::new(),
+            prompts: Vec::new(),
+            needs_both: false,
+            tries: 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Flows,
+    Silent,
+    Cut,
+}
+
+struct Shared {
+    key: Mutex<PrivateKey>,
+    rules: Mutex<Rules>,
+    offers: Mutex<Vec<String>>,
+    sign_ins: AtomicUsize,
+    connections: AtomicUsize,
+    is_away: AtomicBool,
+    /// Bytes that a shell has got rid of.
+    sent: AtomicUsize,
+    /// What the shells were told about their windows.
+    sizes: Mutex<Vec<String>>,
+    line: Mutex<watch::Sender<Line>>,
+    open_shells: AtomicUsize,
+}
+
+pub struct Server {
+    pub port: u16,
+    shared: Arc<Shared>,
+    _end: tokio::sync::oneshot::Sender<()>,
+}
+
+pub fn new_key(kind: Algorithm) -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), kind).unwrap()
+}
+
+impl Server {
+    pub fn start(rules: Rules) -> Self {
+        let shared = Arc::new(Shared {
+            key: Mutex::new(new_key(Algorithm::Ed25519)),
+            rules: Mutex::new(rules),
+            offers: Mutex::default(),
+            sign_ins: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            is_away: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
+            sizes: Mutex::default(),
+            line: Mutex::new(watch::channel(Line::Flows).0),
+            open_shells: AtomicUsize::new(0),
+        });
+        let (port_in, port_out) = std::sync::mpsc::channel();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let state = shared.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                port_in.send(listener.local_addr().unwrap().port()).unwrap();
+                tokio::select! {
+                    () = listen(listener, state) => {}
+                    _ = ended => {}
+                }
+            });
+        });
+        Self {
+            port: port_out.recv().unwrap(),
+            shared,
+            _end: end,
+        }
+    }
+
+    pub fn key(&self) -> PublicKey {
+        self.shared.key.lock().unwrap().public_key().clone()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.key().fingerprint(HashAlg::Sha256).to_string()
+    }
+
+    pub fn change_key(&self) {
+        *self.shared.key.lock().unwrap() = new_key(Algorithm::Ed25519);
+    }
+
+    pub fn rule(&self, change: impl FnOnce(&mut Rules)) {
+        change(&mut self.shared.rules.lock().unwrap());
+    }
+
+    /// Ends every connection that there is.
+    pub fn hang_up(&self) {
+        self.shared.line.lock().unwrap().send_replace(Line::Cut);
+    }
+
+    /// Keeps the connections, but neither reads nor answers any more.
+    pub fn fall_silent(&self) {
+        self.shared.line.lock().unwrap().send_replace(Line::Silent);
+    }
+
+    /// Whether new connections are ended at once.
+    pub fn stay_away(&self, is_away: bool) {
+        self.shared.is_away.store(is_away, Ordering::SeqCst);
+    }
+
+    /// What the clients have shown so far.
+    pub fn offers(&self) -> Vec<String> {
+        self.shared.offers.lock().unwrap().clone()
+    }
+
+    pub fn sign_ins(&self) -> usize {
+        self.shared.sign_ins.load(Ordering::SeqCst)
+    }
+
+    pub fn connections(&self) -> usize {
+        self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn sent(&self) -> usize {
+        self.shared.sent.load(Ordering::SeqCst)
+    }
+
+    pub fn sizes(&self) -> Vec<String> {
+        self.shared.sizes.lock().unwrap().clone()
+    }
+
+    pub fn open_shells(&self) -> usize {
+        self.shared.open_shells.load(Ordering::SeqCst)
+    }
+}
+
+async fn listen(listener: TcpListener, shared: Arc<Shared>) {
+    while let Ok((stream, _)) = listener.accept().await {
+        shared.connections.fetch_add(1, Ordering::SeqCst);
+        if shared.is_away.load(Ordering::SeqCst) {
+            continue;
+        }
+        let line = {
+            let mut line = shared.line.lock().unwrap();
+            // What happens to the connections before does not concern this one.
+            if *line.borrow() != Line::Flows {
+                *line = watch::channel(Line::Flows).0;
+            }
+            line.subscribe()
+        };
+        tokio::spawn(serve(stream, line, shared.clone()));
+    }
+}
+
+async fn serve(stream: TcpStream, mut line: watch::Receiver<Line>, shared: Arc<Shared>) {
+    let rules = shared.rules.lock().unwrap().clone();
+    let mut methods = MethodSet::empty();
+    for (method, is_on) in [
+        (MethodKind::PublicKey, !rules.keys.is_empty()),
+        (MethodKind::KeyboardInteractive, !rules.prompts.is_empty()),
+        (
+            MethodKind::Password,
+            rules.password.is_some() && !rules.needs_both,
+        ),
+    ] {
+        if is_on {
+            methods.push(method);
+        }
+    }
+    let mut config = server::Config::default();
+    config.keys = vec![shared.key.lock().unwrap().clone()];
+    config.methods = methods;
+    config.max_auth_attempts = rules.tries;
+    config.auth_rejection_time = Duration::from_millis(1);
+    let (mut near, far) = tokio::io::duplex(64 * 1024);
+    let guest = Guest {
+        rules,
+        shared,
+        channels: HashMap::new(),
+    };
+    tokio::spawn(async move {
+        if let Ok(running) = server::run_stream(Arc::new(config), far, guest).await {
+            let _ = running.await;
+        }
+    });
+    let mut stream = stream;
+    let copying = tokio::io::copy_bidirectional(&mut stream, &mut near);
+    let failed = async {
+        let _ = line.wait_for(|line| *line != Line::Flows).await;
+        *line.borrow()
+    };
+    let how = tokio::select! {
+        _ = copying => Line::Cut,
+        how = failed => how,
+    };
+    if how == Line::Silent {
+        // Both ends stay open, and nothing passes.
+        let _ = line.wait_for(|line| *line == Line::Cut).await;
+    }
+}
+
+struct Guest {
+    rules: Rules,
+    shared: Arc<Shared>,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+impl Guest {
+    fn offered(&self, what: String) {
+        self.shared.offers.lock().unwrap().push(what);
+    }
+}
+
+fn no() -> Auth {
+    Auth::reject()
+}
+
+impl server::Handler for Guest {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.offered("password".to_owned());
+        let is_right = self.rules.password.as_deref() == Some(password);
+        if is_right {
+            return Ok(Auth::Accept);
+        }
+        // Another try is welcome, as with OpenSSH.
+        let mut again = MethodSet::empty();
+        again.push(MethodKind::Password);
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(again),
+            partial_success: false,
+        })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let print = offer.public_key.fingerprint(HashAlg::Sha256);
+        self.offered(format!("key {print}"));
+        let known = |key: &PublicKey| key.key_data() == offer.public_key.key_data();
+        let is_known = self.rules.keys.iter().any(known);
+        Ok(if is_known { Auth::Accept } else { no() })
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.offered(format!("signed {}", key.algorithm));
+        let known = |one: &PublicKey| one.key_data() == key.public_key.key_data();
+        if !self.rules.keys.iter().any(known) {
+            return Ok(no());
+        }
+        if self.rules.needs_both {
+            let mut more = MethodSet::empty();
+            more.push(MethodKind::Password);
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(more),
+                partial_success: true,
+            });
+        }
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &mut self,
+        _: &str,
+        _: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(answers) = response else {
+            let prompts = self.rules.prompts.iter();
+            return Ok(Auth::Partial {
+                name: "Two\u{1b}[2J steps".into(),
+                instructions: "Look at your\u{202e} phone".into(),
+                prompts: prompts
+                    .map(|(text, is_shown, _)| ((*text).into(), *is_shown))
+                    .collect(),
+            });
+        };
+        self.offered("answers".to_owned());
+        let answers: Vec<_> = answers.collect();
+        let right = self.rules.prompts.iter().map(|(_, _, right)| *right);
+        let is_right = answers.len() == right.len()
+            && answers.iter().zip(right).all(|(a, b)| a == b.as_bytes());
+        Ok(if is_right { Auth::Accept } else { no() })
+    }
+
+    async fn auth_succeeded(&mut self, _: &mut Session) -> Result<(), Self::Error> {
+        self.shared.sign_ins.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        term: &str,
+        columns: u32,
+        lines: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let size = format!("{term} {columns}x{lines}");
+        self.shared.sizes.lock().unwrap().push(size);
+        session.channel_success(channel)
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _: ChannelId,
+        columns: u32,
+        lines: u32,
+        _: u32,
+        _: u32,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let size = format!("{columns}x{lines}");
+        self.shared.sizes.lock().unwrap().push(size);
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        if let Some(channel) = self.channels.remove(&channel) {
+            tokio::spawn(shell(channel, self.shared.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Knows `echo`, `flood` and `exit`, and shows what is typed.
+async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>) {
+    shared.open_shells.fetch_add(1, Ordering::SeqCst);
+    let _ = channel.data_bytes(b"$ ".to_vec()).await;
+    let mut typed = String::new();
+    'open: while let Some(message) = channel.wait().await {
+        let data = match message {
+            ChannelMsg::Data { data } => data,
+            ChannelMsg::Close => break,
+            _ => continue,
+        };
+        for letter in String::from_utf8_lossy(&data).chars() {
+            if letter != '\r' {
+                typed.push(letter);
+                let _ = channel.data_bytes(letter.to_string().into_bytes()).await;
+                continue;
+            }
+            let line = std::mem::take(&mut typed);
+            let mut answer = "\r\n".to_owned();
+            if let Some(text) = line.strip_prefix("echo ") {
+                answer += &format!("{text}\r\n");
+            } else if let Some(code) = line.strip_prefix("exit ") {
+                let _ = channel.data_bytes(b"\r\nlast words\r\n".to_vec()).await;
+                let _ = channel.exit_status(code.parse().unwrap()).await;
+                let _ = channel.eof().await;
+                let _ = channel.close().await;
+                break 'open;
+            } else if line == "flood" {
+                while channel.data_bytes(vec![b'0'; 16 * 1024]).await.is_ok() {
+                    shared.sent.fetch_add(16 * 1024, Ordering::SeqCst);
+                }
+            }
+            let _ = channel.data_bytes((answer + "$ ").into_bytes()).await;
+        }
+    }
+    shared.open_shells.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[derive(Clone)]
+struct Willing;
+
+impl russh::keys::agent::server::Agent for Willing {}
+
+/// An agent like that of Windows, with one key. It lives as long as the test.
+pub fn agent(pipe: &str) -> PublicKey {
+    use russh::keys::agent::{client::AgentClient, server::serve};
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let key = new_key(Algorithm::Ed25519);
+    let public = key.public_key().clone();
+    let (ready_in, ready_out) = std::sync::mpsc::channel();
+    let pipe = pipe.to_owned();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let first = ServerOptions::new().create(&pipe).unwrap();
+            let name = pipe.clone();
+            let guests = futures_lite::stream::unfold(first, move |free| {
+                let name = name.clone();
+                async move {
+                    let guest = free.connect().await.map(|()| free);
+                    Some((guest, ServerOptions::new().create(&name).unwrap()))
+                }
+            });
+            tokio::spawn(serve(Box::pin(guests), Willing));
+            let mut client = AgentClient::connect_named_pipe(&pipe).await.unwrap();
+            client.add_identity(&key, &[]).await.unwrap();
+            ready_in.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    ready_out.recv().unwrap();
+    public
+}

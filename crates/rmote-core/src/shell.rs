@@ -1,4 +1,4 @@
-//! A program in a console of Windows: bytes in, bytes out.
+//! A shell, wherever it runs: bytes in, bytes out. Here are the ones in a console of Windows.
 
 use std::{
     env,
@@ -13,9 +13,11 @@ use std::{
 use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::remote::Remote;
+
 /// So many pieces wait to be read. Then the program has to wait, too.
-const PIECES: usize = 16;
-const PIECE: usize = 64 * 1024;
+pub const PIECES: usize = 16;
+pub const PIECE: usize = 64 * 1024;
 /// Asking for the distributions must not flash a console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -55,6 +57,8 @@ pub enum Said {
     Ended {
         code: Option<u32>,
     },
+    /// The connection broke. Comes instead of the end, which nobody knows.
+    Lost,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,7 +71,15 @@ pub enum Error {
 
 type Console = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
-pub struct Shell {
+/// Nobody has to know whether it is here or on a server.
+pub struct Shell(Place);
+
+enum Place {
+    Here(Local),
+    There(Remote),
+}
+
+struct Local {
     input: mpsc::Sender<Vec<u8>>,
     /// Empty when the program has ended.
     console: Console,
@@ -137,36 +149,52 @@ impl Shell {
                 }
             }
         });
-        let shell = Self {
+        let shell = Local {
             input,
             console,
             killer,
             output,
             process,
         };
-        Ok((shell, said))
+        Ok((Self(Place::Here(shell)), said))
     }
 
     /// Never waits for the program.
     pub fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
-        self.input.send(bytes).map_err(|_| Error::Lost)
+        match &self.0 {
+            Place::Here(local) => local.input.send(bytes).map_err(|_| Error::Lost),
+            Place::There(remote) => remote.write(bytes),
+        }
     }
 
     pub fn resize(&self, columns: u16, lines: u16) -> Result<(), Error> {
-        let console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+        let local = match &self.0 {
+            Place::Here(local) => local,
+            Place::There(remote) => return remote.resize(columns, lines),
+        };
+        let console = local.console.lock().unwrap_or_else(PoisonError::into_inner);
         let console = console.as_ref().ok_or(Error::Lost)?;
         console
             .resize(size(columns, lines))
             .map_err(|_| Error::Lost)
     }
 
-    /// Its number in Windows.
+    /// Its number in Windows, if it runs there.
     pub fn process(&self) -> Option<u32> {
-        self.process
+        match &self.0 {
+            Place::Here(local) => local.process,
+            Place::There(_) => None,
+        }
     }
 }
 
-impl Drop for Shell {
+impl From<Remote> for Shell {
+    fn from(remote: Remote) -> Self {
+        Self(Place::There(remote))
+    }
+}
+
+impl Drop for Local {
     fn drop(&mut self) {
         // The threads end by themselves: first the one that waits for the program, then the others.
         self.output.close();

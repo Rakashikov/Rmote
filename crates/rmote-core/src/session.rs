@@ -1,0 +1,682 @@
+//! One connection to one server: getting there, staying there, and coming back.
+
+use std::{
+    borrow::Cow,
+    env,
+    future::Future,
+    io,
+    path::PathBuf,
+    pin::pin,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use async_channel::{Receiver, Sender};
+use russh::{
+    Disconnect, Preferred,
+    client::{self, DisconnectReason, Handle},
+    keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate},
+};
+use tokio::{
+    net::TcpStream,
+    runtime,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{sleep, sleep_until, timeout},
+};
+
+use crate::{Address, Error, Known, KnownHosts, Said, Secret, Shell, remote};
+
+/// Signs of life that may stay without an answer.
+const UNANSWERED: usize = 3;
+/// Bytes that a server may send to one terminal before it has to wait.
+const WINDOW: u32 = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub known_hosts: KnownHosts,
+    /// Files of keys to try, in this order.
+    pub keys: Vec<PathBuf>,
+    pub agent: Agent,
+    pub times: Times,
+}
+
+/// Who keeps the keys that are unlocked already.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Agent {
+    /// The one of Windows, or else Pageant.
+    OfTheUser,
+    Pipe(String),
+    None,
+}
+
+#[derive(Clone, Debug)]
+pub struct Times {
+    /// Until the server has to answer the first time.
+    pub connect: Duration,
+    /// Between two signs of life.
+    pub alive: Duration,
+    /// Before it tries again after a loss. The last one repeats.
+    pub again: Vec<Duration>,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            alive: Duration::from_secs(15),
+            again: [5, 10, 30].map(Duration::from_secs).into(),
+        }
+    }
+}
+
+impl Settings {
+    /// Everything where `ssh` has it. `None` without a home folder.
+    pub fn of_the_user() -> Option<Self> {
+        let folder = env::home_dir()?.join(".ssh");
+        Some(Self {
+            known_hosts: KnownHosts::of_the_user()?,
+            keys: ["id_ed25519", "id_ecdsa", "id_rsa"]
+                .map(|name| folder.join(name))
+                .into(),
+            agent: Agent::OfTheUser,
+            times: Times::default(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    /// The server is known. Now it has to know the user.
+    SigningIn,
+    Works {
+        /// How long the server took to answer last time.
+        answers_in: Option<Duration>,
+    },
+    /// Goes on with [`Session::answer`].
+    Asks(Question),
+    Lost {
+        reason: String,
+        /// When it tries again.
+        next: Instant,
+    },
+    /// Does not try again by itself.
+    Refused {
+        reason: String,
+    },
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    NewKey {
+        kind: String,
+        fingerprint: String,
+    },
+    ChangedKey {
+        before: Vec<String>,
+        now: String,
+    },
+    Password {
+        user: String,
+        is_again: bool,
+    },
+    Passphrase {
+        file: PathBuf,
+        is_again: bool,
+    },
+    /// In the words of the server, without signs that could play tricks.
+    Server {
+        name: String,
+        text: String,
+        prompts: Vec<Prompt>,
+        is_again: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub is_shown: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Answer {
+    Trust,
+    Secret(Secret),
+    Secrets(Vec<Secret>),
+    Cancel,
+}
+
+enum Order {
+    Answer(Answer),
+    Reconnect,
+    Close,
+    /// Is dropped without an answer when there is no connection.
+    Shell {
+        columns: u16,
+        lines: u16,
+        opened: oneshot::Sender<Result<Opened, Error>>,
+    },
+}
+
+type Opened = (Shell, Receiver<Said>);
+
+/// Ends with everything in it when it is dropped.
+pub struct Session {
+    orders: mpsc::UnboundedSender<Order>,
+}
+
+impl Session {
+    /// Never waits. The status tells how it goes.
+    pub fn connect(address: Address, settings: Settings) -> (Self, Receiver<Status>) {
+        let (orders, ordered) = mpsc::unbounded_channel();
+        let (told, status) = async_channel::unbounded();
+        let user = address.user.clone().unwrap_or_else(|| {
+            // As ssh does it.
+            env::var("USERNAME").unwrap_or_default().to_lowercase()
+        });
+        match net() {
+            Some(net) => {
+                let worker = Worker {
+                    address,
+                    user,
+                    settings,
+                    orders: ordered,
+                    told,
+                    late: None,
+                };
+                net.spawn(worker.run());
+            }
+            None => {
+                let reason = "Windows does not let RMote use the network".to_owned();
+                let _ = told.try_send(Status::Refused { reason });
+            }
+        }
+        (Self { orders }, status)
+    }
+
+    pub fn answer(&self, answer: Answer) {
+        let _ = self.orders.send(Order::Answer(answer));
+    }
+
+    /// Now, when it is lost, refused or closed.
+    pub fn reconnect(&self) {
+        let _ = self.orders.send(Order::Reconnect);
+    }
+
+    /// One more terminal in this connection. Only when it works.
+    pub fn shell(
+        &self,
+        columns: u16,
+        lines: u16,
+    ) -> impl Future<Output = Result<Opened, Error>> + Send + use<> {
+        let (opened, answer) = oneshot::channel();
+        let _ = self.orders.send(Order::Shell {
+            columns,
+            lines,
+            opened,
+        });
+        async move { answer.await.unwrap_or(Err(Error::Lost)) }
+    }
+
+    pub fn close(&self) {
+        let _ = self.orders.send(Order::Close);
+    }
+}
+
+/// One thread for all servers. It never works long on anything.
+fn net() -> Option<&'static runtime::Handle> {
+    static NET: OnceLock<Option<runtime::Handle>> = OnceLock::new();
+    NET.get_or_init(|| {
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let handle = runtime.handle().clone();
+        thread::Builder::new()
+            .name("rmote-net".to_owned())
+            .spawn(move || runtime.block_on(std::future::pending::<()>()))
+            .ok()?;
+        Some(handle)
+    })
+    .as_ref()
+}
+
+/// Why an attempt or a connection came to its end.
+pub(crate) enum Stop {
+    /// The user wants it.
+    Closed,
+    /// It makes no sense to try the same once more.
+    Refused(String),
+    /// The network failed.
+    Failed(String),
+    /// Something is different now: once more, at once.
+    Again,
+}
+
+pub(crate) type Server = Handle<Ears>;
+
+pub(crate) struct Worker {
+    pub(crate) address: Address,
+    pub(crate) user: String,
+    pub(crate) settings: Settings,
+    orders: mpsc::UnboundedReceiver<Order>,
+    told: Sender<Status>,
+    /// Given when the server had already hung up. The next connection uses it.
+    late: Option<(Question, Answer)>,
+}
+
+impl Worker {
+    async fn run(mut self) {
+        // An address that never worked is probably wrong, so only a loss is repaired without asking.
+        let mut has_worked = false;
+        let mut losses = 0;
+        loop {
+            let stop = match self.sign_on().await {
+                Ok((server, lost)) => {
+                    has_worked = true;
+                    losses = 0;
+                    self.work(server, lost).await
+                }
+                Err(stop) => stop,
+            };
+            let next = match stop {
+                Stop::Again => continue,
+                Stop::Failed(reason) if has_worked => {
+                    let pauses = &self.settings.times.again;
+                    let pause = pauses.get(losses).or(pauses.last()).copied();
+                    losses += 1;
+                    let next = Instant::now() + pause.unwrap_or(Duration::from_secs(30));
+                    self.tell(Status::Lost { reason, next });
+                    Some(next)
+                }
+                Stop::Failed(reason) | Stop::Refused(reason) => {
+                    self.tell(Status::Refused { reason });
+                    None
+                }
+                Stop::Closed => {
+                    self.tell(Status::Closed);
+                    None
+                }
+            };
+            if !self.rest(next).await {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn tell(&self, status: Status) {
+        let _ = self.told.try_send(status);
+    }
+
+    /// Until it is time to try again. `false` when nobody needs the session any more.
+    async fn rest(&mut self, mut next: Option<Instant>) -> bool {
+        loop {
+            let time = async {
+                match next {
+                    Some(next) => sleep_until(next.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = time => return true,
+                order = self.orders.recv() => match order {
+                    None => return false,
+                    Some(Order::Reconnect) => return true,
+                    Some(Order::Close) => {
+                        if next.take().is_some() {
+                            self.tell(Status::Closed);
+                        }
+                    }
+                    Some(Order::Answer(_) | Order::Shell { .. }) => {}
+                }
+            }
+        }
+    }
+
+    /// Does something that takes time, unless the user closes the session.
+    pub(crate) async fn unless_closed<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Stop> {
+        let mut work = pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return Ok(done),
+                order = self.orders.recv() => {
+                    if matches!(order, None | Some(Order::Close)) {
+                        return Err(Stop::Closed);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn ask(&mut self, question: &Question) -> Result<Answer, Stop> {
+        self.tell(Status::Asks(question.clone()));
+        loop {
+            match self.orders.recv().await {
+                None | Some(Order::Close | Order::Answer(Answer::Cancel)) => {
+                    return Err(Stop::Closed);
+                }
+                Some(Order::Answer(answer)) => return Ok(answer),
+                Some(Order::Reconnect | Order::Shell { .. }) => {}
+            }
+        }
+    }
+
+    /// People need longer for an answer than some servers wait. Then the answer is kept for the next
+    /// connection, once.
+    pub(crate) async fn ask_beside(
+        &mut self,
+        server: &Server,
+        question: Question,
+    ) -> Result<Answer, Stop> {
+        if let Some((_, answer)) = self.late.take_if(|(asked, _)| *asked == question) {
+            return Ok(answer);
+        }
+        let answer = self.ask(&question).await?;
+        if server.is_closed() {
+            self.late = Some((question, answer));
+            return Err(Stop::Again);
+        }
+        self.tell(Status::SigningIn);
+        Ok(answer)
+    }
+
+    async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<String>), Stop> {
+        self.tell(Status::Connecting);
+        let (mut server, lost) = self.open().await?;
+        self.tell(Status::SigningIn);
+        self.sign_in(&mut server).await?;
+        self.late = None;
+        Ok((server, lost))
+    }
+
+    /// Gets as far as the key of the server, and no further if it is not the right one.
+    async fn open(&mut self) -> Result<(Server, oneshot::Receiver<String>), Stop> {
+        let Address { host, port, .. } = self.address.clone();
+        let known_hosts = self.settings.known_hosts.clone();
+        let kinds = {
+            let (known_hosts, host) = (known_hosts.clone(), host.clone());
+            self.unless_closed(aside(move || known_hosts.kinds(&host, port)))
+                .await?
+        };
+        let kinds = kinds.map_err(|error| Stop::Refused(unreadable(&error)))?;
+        let mut config = client::Config::default();
+        config.preferred = preferred(&kinds);
+        config.keepalive_interval = Some(self.settings.times.alive);
+        config.keepalive_max = UNANSWERED;
+        config.nodelay = true;
+        // The library stops the whole connection when the queue of one channel is full. The window of
+        // SSH has to be full before that, even if every byte came alone.
+        config.window_size = WINDOW;
+        config.channel_buffer_size = WINDOW as usize;
+        let config = Arc::new(config);
+        let shown = Arc::new(Mutex::new(None));
+        let (lost, is_lost) = oneshot::channel();
+        let ears = Ears {
+            host: host.clone(),
+            port,
+            known_hosts,
+            shown: shown.clone(),
+            lost: Some(lost),
+        };
+        let connecting = timeout(self.settings.times.connect, async {
+            let stream = TcpStream::connect((host.as_str(), port)).await?;
+            stream.set_nodelay(true)?;
+            client::connect_stream(config, stream, ears).await
+        });
+        let connected = self.unless_closed(connecting).await?;
+        let shown = shown.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match (connected, shown) {
+            (Ok(Ok(server)), _) => Ok((server, is_lost)),
+            (_, Some(shown)) => Err(self.judge(shown).await),
+            (Ok(Err(error)), None) => Err(Stop::Failed(self.words(&error))),
+            (Err(_), None) => Err(Stop::Failed(format!("{host} did not answer in time"))),
+        }
+    }
+
+    /// The connection is closed by now: no server has to wait until the fingerprint is compared.
+    async fn judge(&mut self, shown: Shown) -> Stop {
+        let Shown { key, known } = shown;
+        let now = key.fingerprint(HashAlg::Sha256).to_string();
+        let (question, is_new) = match known {
+            Ok(Known::New) => (
+                Question::NewKey {
+                    kind: kind(&key.algorithm()),
+                    fingerprint: now,
+                },
+                true,
+            ),
+            Ok(Known::Changed { before }) => (Question::ChangedKey { before, now }, false),
+            Ok(Known::Revoked) => {
+                return Stop::Refused(format!(
+                    "The key of {} was revoked in known_hosts",
+                    self.address.host
+                ));
+            }
+            // Is not kept, or the connection would have gone on.
+            Ok(Known::Yes) => return Stop::Again,
+            Err(reason) => return Stop::Refused(reason),
+        };
+        match self.ask(&question).await {
+            Ok(Answer::Trust) => {}
+            Ok(_) => return Stop::Closed,
+            Err(stop) => return stop,
+        }
+        let Address { host, port, .. } = self.address.clone();
+        let known_hosts = self.settings.known_hosts.clone();
+        let written = aside(move || {
+            if is_new {
+                known_hosts.remember(&host, port, &key)
+            } else {
+                known_hosts.replace(&host, port, &key)
+            }
+        });
+        match self.unless_closed(written).await {
+            // The key is checked once more there. It may be another one again.
+            Ok(Ok(())) => Stop::Again,
+            Ok(Err(error)) => Stop::Refused(format!("known_hosts cannot be written: {error}")),
+            Err(stop) => stop,
+        }
+    }
+
+    async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<String>) -> Stop {
+        let server = Arc::new(server);
+        self.tell(Status::Works { answers_in: None });
+        let (timed, mut times) = mpsc::unbounded_channel();
+        let _pings = Aborted(tokio::spawn(ping(
+            server.clone(),
+            self.settings.times.alive,
+            timed,
+        )));
+        loop {
+            tokio::select! {
+                reason = &mut lost => {
+                    let gone = || format!("{} closed the connection", self.address.host);
+                    return Stop::Failed(reason.unwrap_or_else(|_| gone()));
+                }
+                Some(time) = times.recv() => {
+                    self.tell(Status::Works { answers_in: Some(time) });
+                }
+                order = self.orders.recv() => match order {
+                    None | Some(Order::Close) => {
+                        let bye = server.disconnect(Disconnect::ByApplication, "", "");
+                        let _ = timeout(Duration::from_secs(1), bye).await;
+                        return Stop::Closed;
+                    }
+                    Some(Order::Shell { columns, lines, opened }) => {
+                        let (server, name) = (server.clone(), self.address.host.clone());
+                        // The server may take its time. The session goes on meanwhile.
+                        tokio::spawn(async move {
+                            let open = remote::open(server, name, columns, lines).await;
+                            let open = open.map(|(remote, said)| (Shell::from(remote), said));
+                            let _ = opened.send(open);
+                        });
+                    }
+                    Some(Order::Answer(_) | Order::Reconnect) => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn words(&self, error: &russh::Error) -> String {
+        words(error, &self.address.host, self.address.port)
+    }
+}
+
+/// Files and hard sums must not hold up the other servers.
+pub(crate) async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+}
+
+struct Aborted(JoinHandle<()>);
+
+impl Drop for Aborted {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn ping(server: Arc<Server>, pause: Duration, timed: mpsc::UnboundedSender<Duration>) {
+    loop {
+        let start = Instant::now();
+        if server.send_ping().await.is_err() || server.is_closed() {
+            return;
+        }
+        if timed.send(start.elapsed()).is_err() {
+            return;
+        }
+        sleep(pause).await;
+    }
+}
+
+fn unreadable(error: &io::Error) -> String {
+    format!("known_hosts cannot be read: {error}")
+}
+
+/// As ssh-keygen calls it.
+fn kind(algorithm: &Algorithm) -> String {
+    match algorithm {
+        Algorithm::Ed25519 => "ED25519".to_owned(),
+        Algorithm::Ecdsa { .. } => "ECDSA".to_owned(),
+        Algorithm::Rsa { .. } => "RSA".to_owned(),
+        other => other.as_str().to_uppercase(),
+    }
+}
+
+/// Asks for a key of a kind that is known already. Others would look like a changed key.
+fn preferred(known: &[Algorithm]) -> Preferred {
+    let is_known = |algorithm: &Algorithm| {
+        known.iter().any(|known| match (known, algorithm) {
+            // The same key, whatever it signs with.
+            (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+            (known, algorithm) => known == algorithm,
+        })
+    };
+    let usual = Preferred::default();
+    let mut key = usual.key.to_vec();
+    key.sort_by_key(|algorithm| !is_known(algorithm));
+    Preferred {
+        key: Cow::Owned(key),
+        ..usual
+    }
+}
+
+fn words(error: &russh::Error, host: &str, port: u16) -> String {
+    match error {
+        russh::Error::IO(error) => match error.kind() {
+            io::ErrorKind::ConnectionRefused => {
+                format!("{host} does not accept connections on port {port}")
+            }
+            io::ErrorKind::TimedOut => format!("{host} did not answer in time"),
+            io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
+                format!("There is no way to {host} from here")
+            }
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => format!("{host} closed the connection"),
+            // The numbers of Windows for names that nobody knows.
+            _ if matches!(error.raw_os_error(), Some(11001 | 11004)) => {
+                format!("There is no server called {host}")
+            }
+            _ => format!("{host}: {error}"),
+        },
+        russh::Error::KeepaliveTimeout | russh::Error::ConnectionTimeout => {
+            format!("{host} stopped answering")
+        }
+        russh::Error::HUP | russh::Error::Disconnect | russh::Error::SendError => {
+            format!("{host} closed the connection")
+        }
+        russh::Error::Version => format!("{host} does not speak SSH on port {port}"),
+        russh::Error::NoCommonAlgo { .. } => {
+            format!("{host} is too old or too new: {error}")
+        }
+        _ => format!("{host}: {error}"),
+    }
+}
+
+/// The key of the server, when it is not simply the right one.
+struct Shown {
+    key: PublicKey,
+    known: Result<Known, String>,
+}
+
+/// Hears what the server says beside the terminals.
+pub(crate) struct Ears {
+    host: String,
+    port: u16,
+    known_hosts: KnownHosts,
+    shown: Arc<Mutex<Option<Shown>>>,
+    lost: Option<oneshot::Sender<String>>,
+}
+
+impl client::Handler for Ears {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        // Certificates are never asked for.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Ok(false);
+        };
+        let (known_hosts, host, port) = (self.known_hosts.clone(), self.host.clone(), self.port);
+        let checked = key.clone();
+        let known = aside(move || known_hosts.check(&host, port, &checked)).await;
+        if matches!(known, Ok(Known::Yes)) {
+            return Ok(true);
+        }
+        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shown {
+            key: key.clone(),
+            known: known.map_err(|error| unreadable(&error)),
+        });
+        Ok(false)
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let (said, result) = match reason {
+            DisconnectReason::ReceivedDisconnect(_) => {
+                (format!("{} closed the connection", self.host), Ok(()))
+            }
+            DisconnectReason::Error(error) => (words(&error, &self.host, self.port), Err(error)),
+        };
+        if let Some(lost) = self.lost.take() {
+            let _ = lost.send(said);
+        }
+        result
+    }
+}

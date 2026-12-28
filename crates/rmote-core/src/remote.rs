@@ -1,0 +1,156 @@
+//! A shell on a server, in a channel of a connection that others use, too.
+
+use std::sync::Arc;
+
+use async_channel::{Receiver, Sender};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg};
+use tokio::sync::{mpsc, watch};
+
+use crate::{
+    Error, Said,
+    session::Server,
+    shell::{PIECE, PIECES},
+};
+
+/// What programs may expect of the terminal. The local ones hear the same.
+const TERM: &str = "xterm-256color";
+
+enum Order {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+}
+
+pub struct Remote {
+    orders: mpsc::UnboundedSender<Order>,
+    /// Dropped with the shell. What waits for the server then stops waiting.
+    _is_needed: watch::Sender<()>,
+}
+
+impl Remote {
+    pub fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
+        self.orders
+            .send(Order::Write(bytes))
+            .map_err(|_| Error::Lost)
+    }
+
+    pub fn resize(&self, columns: u16, lines: u16) -> Result<(), Error> {
+        self.orders
+            .send(Order::Resize(columns, lines))
+            .map_err(|_| Error::Lost)
+    }
+}
+
+pub async fn open(
+    server: Arc<Server>,
+    name: String,
+    columns: u16,
+    lines: u16,
+) -> Result<(Remote, Receiver<Said>), Error> {
+    let failed = |reason: String| Error::NotStarted {
+        name: name.clone(),
+        reason,
+    };
+    let mut channel = server
+        .channel_open_session()
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let (columns, lines) = (columns.into(), lines.into());
+    let asked = async {
+        channel
+            .request_pty(false, TERM, columns, lines, 0, 0, &[])
+            .await?;
+        channel.request_shell(true).await
+    };
+    asked.await.map_err(|error| failed(error.to_string()))?;
+    // Somebody may be greeted before the shell is confirmed.
+    let early = confirmed(&mut channel)
+        .await
+        .ok_or_else(|| failed("the server gives no shell to this user".to_owned()))?;
+
+    let (output, said) = async_channel::bounded(PIECES);
+    let (orders, ordered) = mpsc::unbounded_channel();
+    let (is_needed, needed) = watch::channel(());
+    let (from, to) = channel.split();
+    tokio::spawn(listen(from, early, output, needed.clone()));
+    tokio::spawn(speak(to, ordered, needed));
+    let remote = Remote {
+        orders,
+        _is_needed: is_needed,
+    };
+    Ok((remote, said))
+}
+
+async fn confirmed(channel: &mut Channel<Msg>) -> Option<Vec<Vec<u8>>> {
+    let mut early = Vec::new();
+    loop {
+        match channel.wait().await? {
+            ChannelMsg::Success => return Some(early),
+            ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof => return None,
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                early.push(data.to_vec());
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn listen(
+    mut from: ChannelReadHalf,
+    early: Vec<Vec<u8>>,
+    output: Sender<Said>,
+    mut needed: watch::Receiver<()>,
+) {
+    let hearing = async {
+        for bytes in early {
+            output.send(Said::Bytes(bytes)).await.ok()?;
+        }
+        let mut code = None;
+        loop {
+            match from.wait().await {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    // Waits when nobody reads. Then the server has to wait, too.
+                    // The library puts together what has come meanwhile, up to a whole window.
+                    for piece in data.chunks(PIECE) {
+                        output.send(Said::Bytes(piece.to_vec())).await.ok()?;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
+                Some(ChannelMsg::Close) => return Some(Said::Ended { code }),
+                Some(_) => {}
+                None => return Some(Said::Lost),
+            }
+        }
+    };
+    let end = tokio::select! {
+        end = hearing => end,
+        _ = needed.changed() => None,
+    };
+    if let Some(end) = end {
+        let _ = output.send(end).await;
+    }
+}
+
+async fn speak(
+    to: ChannelWriteHalf<Msg>,
+    mut ordered: mpsc::UnboundedReceiver<Order>,
+    mut needed: watch::Receiver<()>,
+) {
+    let speaking = async {
+        while let Some(order) = ordered.recv().await {
+            let done = match order {
+                Order::Write(bytes) => to.data_bytes(bytes).await,
+                Order::Resize(columns, lines) => {
+                    to.window_change(columns.into(), lines.into(), 0, 0).await
+                }
+            };
+            if done.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = speaking => {}
+        _ = needed.changed() => {}
+    }
+    let _ = to.close().await;
+}
