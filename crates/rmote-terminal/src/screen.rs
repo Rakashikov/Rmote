@@ -1,0 +1,553 @@
+//! Bytes become a screen.
+
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
+
+use alacritty_terminal::{
+    event::{Event, EventListener},
+    grid::{Dimensions, Scroll},
+    index::Line,
+    selection::SelectionRange,
+    term::{
+        ClipboardType, Config, Osc52, Term, TermMode,
+        cell::{Cell, Flags},
+        color::Colors as Changed,
+    },
+    vte::ansi::{self, Color, NamedColor, Processor, Rgb},
+};
+
+use crate::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
+
+/// Lines that are kept above the screen.
+const HISTORY: usize = 10_000;
+
+/// What programs are told when they ask for the colours of the terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Colors {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub palette: [[u8; 3]; 16],
+}
+
+impl Colors {
+    fn of(&self, ix: usize) -> [u8; 3] {
+        match ix {
+            0..=15 => self.palette[ix],
+            // A cube of six shades each.
+            16..=231 => {
+                let shade = |part: usize| match u8::try_from(part % 6) {
+                    Ok(part @ 1..) => 55 + part * 40,
+                    _ => 0,
+                };
+                [shade((ix - 16) / 36), shade((ix - 16) / 6), shade(ix - 16)]
+            }
+            232..=255 => [u8::try_from(8 + (ix - 232) * 10).unwrap_or(u8::MAX); 3],
+            257 => self.background,
+            _ => self.foreground,
+        }
+    }
+}
+
+/// What a program wants from outside of its screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenEvent {
+    /// Goes back to the program as if it had been typed.
+    Reply(Vec<u8>),
+    /// `None` is the usual one again.
+    Title(Option<String>),
+    Copy(String),
+    Bell,
+}
+
+/// Keeps what the terminal says until the bytes are read.
+#[derive(Clone, Default)]
+struct Ear(Arc<Mutex<Vec<Event>>>);
+
+impl EventListener for Ear {
+    fn send_event(&self, event: Event) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    }
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.lines.into()
+    }
+
+    fn columns(&self) -> usize {
+        self.columns.into()
+    }
+}
+
+pub struct Screen {
+    term: Term<Ear>,
+    ear: Ear,
+    parser: Processor,
+    size: Size,
+    colors: Colors,
+}
+
+impl Screen {
+    pub fn new(size: Size, colors: Colors) -> Self {
+        let ear = Ear::default();
+        let config = Config {
+            scrolling_history: HISTORY,
+            // Who reads the clipboard could read passwords.
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        Self {
+            term: Term::new(config, &size, ear.clone()),
+            ear,
+            parser: Processor::new(),
+            size,
+            colors,
+        }
+    }
+
+    /// The bytes may end anywhere, also inside a letter.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<ScreenEvent> {
+        self.parser.advance(&mut self.term, bytes);
+        self.heard()
+    }
+
+    /// A program can ask to show its picture only when it is finished. Until when at most.
+    pub fn holds_back_until(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// The picture was not finished in time: shows what there is.
+    pub fn show_held_back(&mut self) -> Vec<ScreenEvent> {
+        self.parser.stop_sync(&mut self.term);
+        self.heard()
+    }
+
+    fn heard(&mut self) -> Vec<ScreenEvent> {
+        let events =
+            std::mem::take(&mut *self.ear.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let known = |event| {
+            Some(match event {
+                Event::PtyWrite(text) => ScreenEvent::Reply(text.into_bytes()),
+                Event::ColorRequest(ix, answer) => {
+                    let changed = (ix < ansi_colors())
+                        .then(|| self.term.colors()[ix])
+                        .flatten();
+                    let color = changed.unwrap_or_else(|| {
+                        let [r, g, b] = self.colors.of(ix);
+                        Rgb { r, g, b }
+                    });
+                    ScreenEvent::Reply(answer(color).into_bytes())
+                }
+                Event::Title(title) => ScreenEvent::Title(Some(title)),
+                Event::ResetTitle => ScreenEvent::Title(None),
+                Event::ClipboardStore(ClipboardType::Clipboard, text) => ScreenEvent::Copy(text),
+                Event::Bell => ScreenEvent::Bell,
+                _ => return None,
+            })
+        };
+        events.into_iter().filter_map(known).collect()
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        if size != self.size {
+            self.size = size;
+            self.term.resize(size);
+        }
+    }
+
+    /// Positive goes back in time.
+    pub fn scroll(&mut self, lines: i32) {
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn scroll_to_end(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    pub fn modes(&self) -> Modes {
+        let mode = *self.term.mode();
+        Modes {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            app_keypad: mode.contains(TermMode::APP_KEYPAD),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            mouse: if mode.contains(TermMode::MOUSE_MOTION) {
+                Mouse::Motion
+            } else if mode.contains(TermMode::MOUSE_DRAG) {
+                Mouse::Drag
+            } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+                Mouse::Click
+            } else {
+                Mouse::Off
+            },
+            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+            reports_focus: mode.contains(TermMode::FOCUS_IN_OUT),
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let content = self.term.renderable_content();
+        let offset = content.display_offset;
+        let mut rows = vec![Row::default(); self.size.lines.into()];
+        let mut line = None;
+        let mut place = 0;
+        for cell in content.display_iter {
+            if line != Some(cell.point.line) {
+                place = line.map_or(0, |_| place + 1);
+                line = Some(cell.point.line);
+            }
+            if let Some(row) = rows.get_mut(place) {
+                add(row, narrow(cell.point.column.0), cell.cell, content.colors);
+            }
+        }
+        rows.iter_mut().for_each(trim);
+        let shape = match content.cursor.shape {
+            ansi::CursorShape::Hidden => None,
+            ansi::CursorShape::Beam => Some(CursorShape::Beam),
+            ansi::CursorShape::Underline => Some(CursorShape::Underline),
+            ansi::CursorShape::Block | ansi::CursorShape::HollowBlock => Some(CursorShape::Block),
+        };
+        let point = content.cursor.point;
+        let is_wide = self.term.grid()[point].flags.contains(Flags::WIDE_CHAR);
+        let cursor = shape
+            .zip(self.on_screen(point.line, offset))
+            .map(|(shape, line)| Cursor {
+                line,
+                column: narrow(point.column.0),
+                width: if is_wide { 2 } else { 1 },
+                shape,
+            });
+        Snapshot {
+            size: self.size,
+            rows,
+            cursor,
+            selection: content
+                .selection
+                .map_or_else(Vec::new, |range| self.selected(range, offset)),
+            offset,
+            history: self.term.grid().history_size(),
+            modes: self.modes(),
+        }
+    }
+
+    /// Where a line of the terminal is on the screen, if it is there.
+    fn on_screen(&self, line: Line, offset: usize) -> Option<u16> {
+        let line = i64::from(line.0) + i64::try_from(offset).ok()?;
+        u16::try_from(line)
+            .ok()
+            .filter(|line| *line < self.size.lines)
+    }
+
+    fn selected(&self, range: SelectionRange, offset: usize) -> Vec<(u16, Range<u16>)> {
+        let lines = range.start.line.0..=range.end.line.0;
+        lines
+            .filter_map(|line| {
+                let place = self.on_screen(Line(line), offset)?;
+                let is_edge = |edge: Line| range.is_block || edge.0 == line;
+                let first = is_edge(range.start.line).then_some(narrow(range.start.column.0));
+                let last = is_edge(range.end.line).then_some(narrow(range.end.column.0) + 1);
+                Some((place, first.unwrap_or(0)..last.unwrap_or(self.size.columns)))
+            })
+            .collect()
+    }
+}
+
+/// How many colours a program can change.
+const fn ansi_colors() -> usize {
+    alacritty_terminal::term::color::COUNT
+}
+
+/// Columns come from a `Size`, so they always fit.
+fn narrow(column: usize) -> u16 {
+    u16::try_from(column).unwrap_or(u16::MAX)
+}
+
+fn ink(color: Color, changed: &Changed) -> Ink {
+    let (ix, usual) = match color {
+        Color::Spec(Rgb { r, g, b }) => return Ink::Rgb(r, g, b),
+        Color::Indexed(ix) => (ix.into(), Ink::Palette(ix)),
+        Color::Named(name) => match name {
+            NamedColor::Background => (name as usize, Ink::Background),
+            NamedColor::Foreground
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground
+            | NamedColor::Cursor => (NamedColor::Foreground as usize, Ink::Foreground),
+            _ => {
+                let ix = match name as usize {
+                    ix @ 0..=15 => ix,
+                    // The faint ones. How faint they are is told by the style.
+                    ix => ix - NamedColor::DimBlack as usize,
+                };
+                (ix, Ink::Palette(u8::try_from(ix).unwrap_or(0)))
+            }
+        },
+    };
+    changed[ix].map_or(usual, |Rgb { r, g, b }| Ink::Rgb(r, g, b))
+}
+
+fn style(cell: &Cell, changed: &Changed) -> Style {
+    let (mut front, mut back) = (ink(cell.fg, changed), ink(cell.bg, changed));
+    if cell.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut front, &mut back);
+    }
+    Style {
+        ink: front,
+        paper: back,
+        is_bold: cell.flags.contains(Flags::BOLD),
+        is_dim: cell.flags.contains(Flags::DIM),
+        is_italic: cell.flags.contains(Flags::ITALIC),
+        is_underlined: cell.flags.intersects(Flags::ALL_UNDERLINES),
+        is_struck: cell.flags.contains(Flags::STRIKEOUT),
+    }
+}
+
+/// Adds a cell to its row: to the run before it, or as a new one.
+fn add(row: &mut Row, column: u16, cell: &Cell, changed: &Changed) {
+    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+        return;
+    }
+    let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+    let more = cell.zerowidth().unwrap_or_default();
+    let letter = if cell.flags.contains(Flags::HIDDEN) || cell.c.is_control() {
+        ' '
+    } else {
+        cell.c
+    };
+    let style = style(cell, changed);
+    // A letter of several signs or of two cells would push the ones after it out of their places.
+    let is_alone = is_wide || !more.is_empty();
+    let last = row.runs.last_mut().filter(|run| {
+        let is_plain = usize::from(run.width) == run.text.chars().count();
+        !is_alone && is_plain && run.style == style
+    });
+    if let Some(run) = last {
+        run.width += 1;
+        run.text.push(letter);
+        return;
+    }
+    let mut text = String::from(letter);
+    text.extend(more);
+    row.runs.push(Run {
+        column,
+        width: if is_wide { 2 } else { 1 },
+        text,
+        style,
+    });
+}
+
+/// Takes away what is empty at the end.
+fn trim(row: &mut Row) {
+    while let Some(run) = row.runs.last_mut() {
+        let style = run.style;
+        if style.paper != Ink::Background || style.is_underlined || style.is_struck {
+            break;
+        }
+        let kept = run.text.trim_end_matches(' ').len();
+        if kept > 0 {
+            // Spaces are one byte and one cell each.
+            run.width -= narrow(run.text.len() - kept);
+            run.text.truncate(kept);
+            break;
+        }
+        row.runs.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{Ink, Row};
+
+    fn screen() -> Screen {
+        Screen::new(Size::new(20, 4), Colors::default())
+    }
+
+    fn rows(screen: &Screen) -> Vec<String> {
+        screen.snapshot().rows.iter().map(Row::text).collect()
+    }
+
+    #[test]
+    fn text_and_colours_become_runs() {
+        let mut screen = screen();
+        screen.feed(b"a\x1b[31mb\x1b[0mc");
+        let snapshot = screen.snapshot();
+        let runs = &snapshot.rows[0].runs;
+        let seen: Vec<_> = runs.iter().map(|run| (&*run.text, run.style.ink)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", Ink::Foreground),
+                ("b", Ink::Palette(1)),
+                ("c", Ink::Foreground)
+            ]
+        );
+    }
+
+    #[test]
+    fn reverse_video_swaps_ink_and_paper() {
+        let mut screen = screen();
+        screen.feed(b"\x1b[31;7mx");
+        let style = screen.snapshot().rows[0].runs[0].style;
+        assert_eq!((style.ink, style.paper), (Ink::Background, Ink::Palette(1)));
+    }
+
+    #[test]
+    fn a_coloured_end_of_a_line_is_kept() {
+        let mut screen = screen();
+        screen.feed(b"a\x1b[44m\x1b[K");
+        let snapshot = screen.snapshot();
+        let last = snapshot.rows[0].runs.last().unwrap();
+        assert_eq!(last.style.paper, Ink::Palette(4));
+        assert_eq!(last.column + last.width, 20);
+    }
+
+    #[test]
+    fn a_letter_cut_between_two_pieces_is_whole() {
+        let mut screen = screen();
+        for byte in "привет".as_bytes() {
+            screen.feed(&[*byte]);
+        }
+        assert_eq!(rows(&screen)[0], "привет");
+    }
+
+    #[test]
+    fn a_wide_letter_is_a_run_of_its_own() {
+        let mut screen = screen();
+        screen.feed("a漢b".as_bytes());
+        let snapshot = screen.snapshot();
+        let runs = snapshot.rows[0].runs.iter();
+        let seen: Vec<_> = runs.map(|run| (run.column, run.width)).collect();
+        assert_eq!(seen, [(0, 1), (1, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn questions_are_answered() {
+        let events = screen().feed(b"\x1b[6n");
+        assert_eq!(events, [ScreenEvent::Reply(b"\x1b[1;1R".to_vec())]);
+    }
+
+    #[test]
+    fn the_background_colour_is_told() {
+        let colors = Colors {
+            background: [0x07, 0x08, 0x0a],
+            ..Colors::default()
+        };
+        let events = Screen::new(Size::new(20, 4), colors).feed(b"\x1b]11;?\x07");
+        assert_eq!(
+            events,
+            [ScreenEvent::Reply(
+                b"\x1b]11;rgb:0707/0808/0a0a\x07".to_vec()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_program_can_copy_but_not_read_the_clipboard() {
+        let mut screen = screen();
+        assert_eq!(
+            screen.feed(b"\x1b]52;c;aGk=\x07"),
+            [ScreenEvent::Copy("hi".to_owned())]
+        );
+        assert_eq!(screen.feed(b"\x1b]52;c;?\x07"), []);
+    }
+
+    #[test]
+    fn the_title_comes_and_goes() {
+        let mut screen = screen();
+        // As vim does it: keeps the title there was, and gives it back at the end.
+        screen.feed(b"\x1b[22;0t");
+        assert_eq!(
+            screen.feed(b"\x1b]0;vim\x07"),
+            [ScreenEvent::Title(Some("vim".to_owned()))]
+        );
+        assert_eq!(screen.feed(b"\x1b[23;0t"), [ScreenEvent::Title(None)]);
+    }
+
+    #[test]
+    fn ten_thousand_lines_are_kept() {
+        let mut screen = screen();
+        screen.feed(&b"line\r\n".repeat(12_000));
+        assert_eq!(screen.snapshot().history, 10_000);
+    }
+
+    #[test]
+    fn new_output_does_not_move_someone_who_scrolled_back() {
+        let mut screen = screen();
+        for line in 0..20 {
+            screen.feed(format!("line {line}\r\n").as_bytes());
+        }
+        screen.scroll(5);
+        let before = rows(&screen);
+        screen.feed(b"more\r\nand more\r\n");
+        assert_eq!(rows(&screen), before);
+        screen.scroll_to_end();
+        assert_eq!(rows(&screen)[2], "and more");
+    }
+
+    #[test]
+    fn a_window_of_no_size_survives() {
+        let mut screen = screen();
+        screen.feed(b"hello");
+        screen.resize(Size::new(0, 0));
+        assert_eq!(
+            screen.snapshot().size,
+            Size {
+                columns: 2,
+                lines: 1
+            }
+        );
+        screen.feed(b"!");
+        screen.resize(Size::new(20, 4));
+        assert!(
+            rows(&screen).contains(&"hello!".to_owned()),
+            "{:?}",
+            rows(&screen)
+        );
+    }
+
+    #[test]
+    fn a_full_screen_program_gives_the_old_screen_back() {
+        let mut screen = screen();
+        screen.feed(b"shell\x1b[?1049h\x1b[Hvim");
+        assert!(screen.modes().alt_screen);
+        assert_eq!(rows(&screen)[0], "vim");
+        screen.feed(b"\x1b[?1049l");
+        assert_eq!(rows(&screen)[0], "shell");
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_when_the_program_wants_it() {
+        let mut screen = screen();
+        screen.feed(b"ab");
+        let cursor = screen.snapshot().cursor.unwrap();
+        assert_eq!((cursor.line, cursor.column), (0, 2));
+        screen.feed(b"\x1b[?25l");
+        assert_eq!(screen.snapshot().cursor, None);
+    }
+
+    /// A program can ask to show nothing until it has drawn everything, and then die.
+    #[test]
+    fn an_unfinished_picture_is_shown_in_the_end() {
+        let mut screen = screen();
+        assert_eq!(screen.holds_back_until(), None);
+        screen.feed(b"\x1b[?2026hhalf");
+        assert!(screen.holds_back_until().unwrap() > Instant::now());
+        assert_eq!(rows(&screen)[0], "");
+        screen.show_held_back();
+        assert_eq!(rows(&screen)[0], "half");
+        assert_eq!(screen.holds_back_until(), None);
+    }
+}
