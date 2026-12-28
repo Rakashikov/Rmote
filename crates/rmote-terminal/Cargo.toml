@@ -1,0 +1,15 @@
+[package]
+name = "rmote-terminal"
+description = "What a program prints, as a screen, and what is typed, as bytes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+
+[lints]
+workspace = true

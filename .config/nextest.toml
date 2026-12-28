@@ -1,0 +1,4 @@
+[profile.default]
+fail-fast = false
+# A test that waits for a real shell is slow on a busy machine. One that hangs still ends.
+slow-timeout = { period = "20s", terminate-after = 9 }

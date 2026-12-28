@@ -1,0 +1,27 @@
+[package]
+name = "rmote"
+description = "A terminal for servers and this computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[features]
+# Lets a script click through the real window: see `just look`.
+driver = ["gpui-kit/driver"]
+
+[lints]
+workspace = true

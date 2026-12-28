@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rakashikov/Rmote"
+publish = false
+
+[workspace.dependencies]
+
+# The state of a terminal, as Alacritty keeps it: control sequences, scrolling, selection, search.
+alacritty_terminal = { version = "0.26.0", default-features = false }
+gpui-kit = "1.1.0"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The icon and the version inside the .exe. Only for the build, and in the tree already.
+embed-resource = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+expect_used = "warn"
+panic = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+# A silenced lint always carries `reason = "..."`.
+allow_attributes_without_reason = "warn"
+
+# Our code builds fast, dependencies are optimised: a debug build of the UI stays smooth.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+# `just profile`: release speed with symbols for a profiler.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
