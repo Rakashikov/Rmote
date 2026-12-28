@@ -8,6 +8,10 @@ use rmote_core::{Address, Answer, Error, Question, Said, Session, Settings, Shel
 
 pub struct Connection {
     address: Address,
+    /// Its number in the list of servers.
+    host: Option<u64>,
+    /// As the list calls it.
+    name: SharedString,
     session: Session,
     status: Status,
     /// How many times it has begun to work.
@@ -26,7 +30,13 @@ pub struct StatusChanged;
 impl EventEmitter<StatusChanged> for Connection {}
 
 impl Connection {
-    pub fn open(address: Address, settings: Settings, cx: &mut Context<Self>) -> Self {
+    /// `host` is its number and its name in the list, if it is there.
+    pub fn open(
+        address: Address,
+        host: Option<(u64, String)>,
+        settings: Settings,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (session, statuses) = Session::connect(address.clone(), settings);
         let hearing = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(status) = statuses.recv().await {
@@ -35,7 +45,10 @@ impl Connection {
                 }
             }
         });
+        let name = host.as_ref().map_or(&address.host, |(_, name)| name);
         Self {
+            name: name.clone().into(),
+            host: host.map(|(id, _)| id),
             address,
             session,
             status: Status::Connecting,
@@ -83,11 +96,22 @@ impl Connection {
     }
 
     pub fn name(&self) -> SharedString {
-        self.address.host.clone().into()
+        self.name.clone()
     }
 
-    pub fn address(&self) -> SharedString {
-        self.address.to_string().into()
+    pub fn rename(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.name != name {
+            self.name = name.to_owned().into();
+            cx.notify();
+        }
+    }
+
+    pub fn host(&self) -> Option<u64> {
+        self.host
+    }
+
+    pub fn address(&self) -> &Address {
+        &self.address
     }
 
     pub fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {

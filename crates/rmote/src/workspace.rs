@@ -1,5 +1,7 @@
 //! The window: its title bar, one tab for every shell, and the status bar.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
@@ -13,6 +15,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        notification::Notification,
         status_bar::StatusBar,
         tooltip::Tooltip,
         v_flex,
@@ -20,7 +23,9 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Address, Program, Question, Settings, Status};
+use rmote_core::{
+    Address, Change, Host, Program, Question, Recent, Secret, Settings, Status, Vault,
+};
 
 use crate::{
     actions::{
@@ -29,6 +34,7 @@ use crate::{
     },
     connection::{Connection, StatusChanged, seconds_until},
     controls,
+    library::{Kept, Library, NotWritten},
     logo::logo,
     questions,
     terminal::{Source, State, Terminal, TerminalEvent},
@@ -43,6 +49,7 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Where to find servers and keys. `None` on a computer without a home folder.
     settings: Option<Settings>,
+    library: Entity<Library>,
     address: Entity<InputState>,
     /// What Enter was pressed on last.
     typed: SharedString,
@@ -58,10 +65,11 @@ pub struct Workspace {
     scroll: ScrollHandle,
     /// What can be started here.
     programs: Vec<Program>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 struct Tab {
+    /// Of a program. A server has its own.
     name: SharedString,
     terminal: Entity<Terminal>,
     view: Entity<TerminalView>,
@@ -78,20 +86,27 @@ impl Tab {
 }
 
 impl Workspace {
+    /// Knows no servers and no keys.
     pub fn new(
         programs: impl IntoIterator<Item = Program>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_settings(programs, Settings::of_the_user(), window, cx)
+        let mut this = Self::with_settings(None, Kept::nowhere(), window, cx);
+        for program in programs {
+            this.open(program, window, cx);
+        }
+        this
     }
 
     pub fn with_settings(
-        programs: impl IntoIterator<Item = Program>,
         settings: Option<Settings>,
+        kept: Kept,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let vault = settings.as_ref().map(|settings| settings.vault.clone());
+        let library = cx.new(|cx| Library::new(kept, vault.unwrap_or_else(Vault::in_memory), cx));
         let focus = cx.focus_handle();
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("user@host"));
         let subscription =
@@ -104,10 +119,21 @@ impl Workspace {
                 InputEvent::PressEnter { .. } => this.connect_as_typed(window, cx),
                 _ => {}
             });
+        let subscriptions = vec![
+            subscription,
+            cx.observe(&library, |this, library, cx| {
+                this.rename_tabs(&library, cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(&library, window, |_, _, NotWritten(why), window, cx| {
+                window.push_notification(Notification::warning(why.clone()), cx);
+            }),
+        ];
         let mut this = Self {
             menu_bar: AppMenuBar::new(cx),
             focus,
             settings,
+            library,
             address,
             typed: SharedString::default(),
             complaint: None,
@@ -117,13 +143,28 @@ impl Workspace {
             active: 0,
             scroll: ScrollHandle::new(),
             programs: vec![Program::powershell()],
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.focus_active(window, cx);
-        for program in programs {
-            this.open(program, window, cx);
-        }
         this
+    }
+
+    pub fn library(&self) -> &Entity<Library> {
+        &self.library
+    }
+
+    /// A server was given another name in the list.
+    fn rename_tabs(&self, library: &Entity<Library>, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let Some(connection) = tab.connection(cx).cloned() else {
+                continue;
+            };
+            let id = connection.read(cx).host();
+            let host = id.and_then(|id| library.read(cx).hosts().host(id));
+            if let Some(name) = host.map(|host| host.name.clone()) {
+                connection.update(cx, |connection, cx| connection.rename(&name, cx));
+            }
+        }
     }
 
     /// Asks Windows what can be started. That takes a moment, so it happens beside everything else.
@@ -171,15 +212,80 @@ impl Workspace {
         }
     }
 
+    /// In a new tab, in the way that the list knows for this address.
     pub fn connect(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(settings) = self.settings.clone() else {
+        let hosts = self.library.read(cx).hosts();
+        let host = hosts.by_address(&address).cloned();
+        self.connect_to(address, host, None, window, cx);
+    }
+
+    /// To its tab, or in a new one when there is none.
+    pub fn open_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let is_it = |tab: &Tab| self.host_of(tab, cx) == Some(id);
+        // Rather stay where it is than go to another tab of the same server.
+        let there = self.tabs.get(self.active).filter(|tab| is_it(tab));
+        let there = match there {
+            Some(_) => Some(self.active),
+            None => self.tabs.iter().position(is_it),
+        };
+        match there {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.connect_host(id, None, window, cx),
+        }
+    }
+
+    /// `first` is a password that was typed already, and whether it shall be remembered.
+    pub fn connect_host(
+        &mut self,
+        id: u64,
+        first: Option<(Secret, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = self.library.read(cx).hosts().host(id).cloned() {
+            self.connect_to(host.address.clone(), Some(host), first, window, cx);
+        }
+    }
+
+    fn host_of(&self, tab: &Tab, cx: &App) -> Option<u64> {
+        tab.connection(cx)?.read(cx).host()
+    }
+
+    fn connect_to(
+        &mut self,
+        address: Address,
+        host: Option<Host>,
+        first: Option<(Secret, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut settings) = self.settings.clone() else {
             self.complaint = Some("Windows does not say where your home folder is".into());
             cx.notify();
             return;
         };
         self.address
             .update(cx, |address, cx| address.set_value("", window, cx));
-        let connection = cx.new(|cx| Connection::open(address, settings, cx));
+        settings.first = first;
+        if let Some(host) = &host {
+            settings.way = host.way.clone();
+        }
+        let host = host.map(|host| (host.id, host.name));
+        let connection = cx.new(|cx| Connection::open(address, host, settings, cx));
+        let library = self.library.clone();
+        let mut is_written = false;
+        cx.subscribe(&connection, move |_, connection, _: &StatusChanged, cx| {
+            let connection = connection.read(cx);
+            if connection.works() && !std::mem::replace(&mut is_written, true) {
+                let recent = Recent {
+                    address: connection.address().clone(),
+                    host: connection.host(),
+                    at: now(),
+                };
+                library.update(cx, |library, cx| library.change(Change::Used(recent), cx));
+            }
+        })
+        .detach();
         self.open_source(Source::Server(connection), window, cx);
     }
 
@@ -205,7 +311,7 @@ impl Workspace {
                         this.ask(window, cx);
                     },
                 ));
-                connection.read(cx).name()
+                SharedString::default()
             }
         };
         let terminal = cx.new(|cx| Terminal::start(source, cx));
@@ -347,10 +453,11 @@ impl Workspace {
         } else {
             colors.muted_foreground
         };
+        let name = connection.map_or_else(|| tab.name.clone(), Connection::name);
         let title = terminal
             .title()
-            .or_else(|| connection.map(Connection::address))
-            .unwrap_or_else(|| tab.name.clone());
+            .or_else(|| connection.map(|connection| connection.address().to_string().into()))
+            .unwrap_or_else(|| name.clone());
         let view = cx.entity();
         h_flex()
             .id(("tab", ix))
@@ -399,7 +506,7 @@ impl Workspace {
                     .border_color(dot_color)
                     .when(is_full, |dot| dot.bg(dot_color)),
             )
-            .child(div().flex_1().min_w_0().truncate().child(tab.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(name))
             .child(
                 controls::icon(SharedString::from(format!("close {ix}")))
                     .size(theme::SEGMENT_HEIGHT)
@@ -700,6 +807,12 @@ impl Workspace {
                 .children(said),
         )
     }
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
 }
 
 impl Focusable for Workspace {

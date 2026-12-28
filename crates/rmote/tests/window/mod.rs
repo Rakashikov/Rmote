@@ -1,0 +1,284 @@
+//! The window with a list of servers in a folder of its own, and a server to connect to.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "every test uses a part of it, and a failed setup must fail the test"
+)]
+
+use std::{
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use crate::server::{Rules, Server, new_key};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    PlatformInput, TestAppContext, Window, WindowOptions, test::TestWindowExt as _,
+};
+use rmote::{
+    actions,
+    library::Kept,
+    terminal::{State, Terminal},
+    theme,
+    workspace::Workspace,
+};
+use rmote_core::{Agent, Change, Host, Hosts, KnownHosts, Settings, Store, Times, Vault, Way};
+use rmote_terminal::Row;
+use russh::keys::{Algorithm, ssh_key::LineEnding};
+
+pub const PATIENCE: Duration = Duration::from_secs(15);
+
+pub struct Fixture {
+    pub window: AnyWindowHandle,
+    pub view: Entity<Workspace>,
+    pub folder: Rc<tempfile::TempDir>,
+    pub server: Rc<Server>,
+    pub vault: Vault,
+}
+
+/// What is there before the window opens, and stays when it closes.
+#[derive(Clone)]
+pub struct Before {
+    pub folder: Rc<tempfile::TempDir>,
+    pub server: Rc<Server>,
+    pub vault: Vault,
+    pub again: Vec<u64>,
+}
+
+impl Before {
+    pub fn new() -> Self {
+        Self {
+            folder: Rc::new(tempfile::tempdir().unwrap()),
+            server: Rc::new(Server::start(Rules::default())),
+            vault: Vault::in_memory(),
+            again: vec![100, 200, 400],
+        }
+    }
+
+    pub fn files(&self) -> PathBuf {
+        self.folder.path().join("RMote")
+    }
+
+    pub fn hosts(&self) -> Store<Hosts> {
+        Store::new(self.files().join("hosts.json"))
+    }
+
+    /// Written down before RMote starts.
+    pub fn host(&self, name: &str, folder: Option<&str>) -> Host {
+        let address = format!("me@127.0.0.1:{}", self.server.port);
+        let host = Host {
+            folder: folder.map(str::to_owned),
+            ..Host::new(name.to_owned(), address.parse().unwrap())
+        };
+        let put = Change::Put(host.clone());
+        self.hosts().change(|hosts| hosts.apply(put)).unwrap();
+        host
+    }
+
+    pub async fn open(&self, cx: &mut TestAppContext) -> Fixture {
+        let folder = self.folder.path();
+        let again = self.again.iter().copied();
+        let settings = Settings {
+            known_hosts: KnownHosts::new(folder.join("known_hosts")),
+            keys: vec![folder.join("id")],
+            agent: Agent::None,
+            times: Times {
+                connect: Duration::from_secs(5),
+                alive: Duration::from_millis(100),
+                again: again.map(Duration::from_millis).collect(),
+            },
+            vault: self.vault.clone(),
+            way: Way::Any,
+            first: None,
+        };
+        let kept = Kept::read(&self.files());
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Workspace::with_settings(Some(settings), kept, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        Fixture {
+            window,
+            view,
+            folder: self.folder.clone(),
+            server: self.server.clone(),
+            vault: self.vault.clone(),
+        }
+    }
+}
+
+pub fn prepare(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::init(cx);
+        actions::init(cx);
+    });
+}
+
+impl Fixture {
+    pub async fn open(cx: &mut TestAppContext) -> Self {
+        prepare(cx);
+        Before::new().open(cx).await
+    }
+
+    /// With pauses of so many milliseconds after a loss.
+    pub async fn with(again: &[u64], cx: &mut TestAppContext) -> Self {
+        prepare(cx);
+        let before = Before {
+            again: again.to_vec(),
+            ..Before::new()
+        };
+        before.open(cx).await
+    }
+
+    /// The server knows a key of ours, and we know the server.
+    pub fn befriend(&self) {
+        let key = new_key(Algorithm::Ed25519);
+        let text = key.to_openssh(LineEnding::LF).unwrap();
+        fs::write(self.folder.path().join("id"), text.as_bytes()).unwrap();
+        self.server
+            .rule(|rules| rules.keys = vec![key.public_key().clone()]);
+        self.meet();
+    }
+
+    pub fn meet(&self) {
+        KnownHosts::new(self.folder.path().join("known_hosts"))
+            .remember("127.0.0.1", self.server.port, &self.server.key())
+            .unwrap();
+    }
+
+    pub fn in_window<T>(
+        &self,
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut Window, &mut App) -> T,
+    ) -> T {
+        let result = cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    pub fn keys(&self, keys: &str, cx: &mut TestAppContext) {
+        cx.simulate_keystrokes(self.window, keys);
+    }
+
+    /// Down and up again: only then a button takes it for a click.
+    pub fn presses(&self, key: &'static str, cx: &mut TestAppContext) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        self.in_window(cx, |window, cx| {
+            let down = KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            window.dispatch_event(PlatformInput::KeyDown(down), cx);
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+    }
+
+    pub fn types(&self, text: &str, cx: &mut TestAppContext) {
+        cx.simulate_input(self.window, text);
+    }
+
+    pub fn click(&self, id: &'static str, cx: &mut TestAppContext) {
+        self.until_seen(id, cx);
+        self.in_window(cx, |window, cx| window.click(id, cx));
+    }
+
+    pub fn sees(&self, id: &'static str, cx: &mut TestAppContext) -> bool {
+        self.in_window(cx, |window, _| window.try_find(id).is_some())
+    }
+
+    pub fn until(
+        &self,
+        what: &str,
+        cx: &mut TestAppContext,
+        is_so: impl Fn(&mut TestAppContext) -> bool,
+    ) {
+        let start = Instant::now();
+        while !is_so(cx) {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "{what} did not come: {:#?}",
+                self.view.read_with(cx, |view, cx| view.status(cx))
+            );
+            self.in_window(cx, |_, _| {});
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn until_seen(&self, id: &'static str, cx: &mut TestAppContext) {
+        self.until(id, cx, |cx| self.sees(id, cx));
+    }
+
+    /// Dialogs fade away on the clock of the test.
+    pub fn let_time_pass(&self, cx: &mut TestAppContext) {
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            self.in_window(cx, |_, _| {});
+        }
+    }
+
+    pub fn connect(&self, cx: &mut TestAppContext) {
+        self.types(&format!("me@127.0.0.1:{}", self.server.port), cx);
+        self.keys("enter", cx);
+    }
+
+    pub fn terminal(&self, cx: &mut TestAppContext) -> Entity<Terminal> {
+        self.view
+            .read_with(cx, |view, _| view.terminal().unwrap().clone())
+    }
+
+    pub fn state(&self, cx: &mut TestAppContext) -> State {
+        self.terminal(cx)
+            .read_with(cx, |terminal, _| terminal.state().clone())
+    }
+
+    pub fn rows(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let snapshot = self
+            .terminal(cx)
+            .read_with(cx, |terminal, _| terminal.snapshot());
+        snapshot.rows.iter().map(Row::text).collect()
+    }
+
+    pub fn until_row(&self, wanted: &str, cx: &mut TestAppContext) {
+        self.until(wanted, cx, |cx| {
+            self.rows(cx).iter().any(|row| row.trim_end() == wanted)
+        });
+    }
+
+    pub fn prompt(&self, cx: &mut TestAppContext) {
+        self.until("the shell", cx, |cx| self.state(cx) == State::Runs);
+        self.until("the prompt", cx, |cx| {
+            let rows = self.rows(cx);
+            let last = rows.iter().rev().find(|row| !row.is_empty());
+            last.is_some_and(|row| row.trim_end() == "$")
+        });
+    }
+
+    pub fn command(&self, text: &str, cx: &mut TestAppContext) {
+        self.types(text, cx);
+        self.keys("enter", cx);
+    }
+
+    pub fn count(&self, cx: &mut TestAppContext) -> usize {
+        self.view.read_with(cx, |view, _| view.count())
+    }
+
+    /// What stands at the end of the wire.
+    pub fn note(&self, cx: &mut TestAppContext) -> String {
+        self.view
+            .read_with(cx, |view, cx| view.note(cx).unwrap_or_default().to_string())
+    }
+}

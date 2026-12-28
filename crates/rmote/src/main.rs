@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
-use rmote::{actions, theme, workspace::Workspace};
-use rmote_core::Program;
+use rmote::{actions, library::Kept, theme, workspace::Workspace};
+use rmote_core::{Program, Settings};
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -26,13 +26,26 @@ fn main() {
                 window_min_size: Some(theme::window_least()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                window.set_window_title("RMote");
-                cx.new(|cx| {
-                    let mut workspace = Workspace::new([Program::powershell()], window, cx);
-                    workspace.read_programs(cx);
-                    workspace
-                })
+            let reading = cx.background_executor().spawn(async {
+                let folder = Kept::folder_of_the_user();
+                folder.map_or_else(Kept::nowhere, |folder| Kept::read(&folder))
+            });
+            cx.spawn(async move |cx| {
+                let kept = reading.await;
+                let opening = cx.update(|cx| {
+                    gpui_kit::open_window(options, cx, |window, cx| {
+                        window.set_window_title("RMote");
+                        cx.new(|cx| {
+                            let settings = Settings::of_the_user();
+                            let mut workspace =
+                                Workspace::with_settings(settings, kept, window, cx);
+                            workspace.read_programs(cx);
+                            workspace.open(Program::powershell(), window, cx);
+                            workspace
+                        })
+                    })
+                });
+                opening.await.map(drop)
             })
             .detach_and_log_err(cx);
         });

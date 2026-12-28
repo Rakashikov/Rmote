@@ -75,7 +75,7 @@ pub fn wire(connection: &Connection, cx: &App) -> impl IntoElement + use<> {
                 .min_w_0()
                 .truncate()
                 .text_color(colors.muted_foreground)
-                .child(connection.address()),
+                .child(connection.address().to_string()),
         )
         .child(
             div()

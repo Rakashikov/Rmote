@@ -1,0 +1,156 @@
+//! The list of servers, as the window sees it. What the user changes is there at once, and is
+//! written beside everything else.
+
+use std::path::{Path, PathBuf};
+
+use async_channel::Sender;
+use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
+use rmote_core::{Address, Change, Entry, Hosts, Store, StoreError, Vault};
+
+/// What was read before the window opened.
+pub struct Kept {
+    store: Option<Store<Hosts>>,
+    hosts: Result<Hosts, StoreError>,
+}
+
+impl Kept {
+    /// Reads the files of RMote in this folder. Waits for the disk.
+    pub fn read(folder: &Path) -> Self {
+        let store = Store::new(folder.join("hosts.json"));
+        Self {
+            hosts: store.read(),
+            store: Some(store),
+        }
+    }
+
+    /// Nothing is there, and nothing will stay.
+    pub fn nowhere() -> Self {
+        Self {
+            store: None,
+            hosts: Ok(Hosts::default()),
+        }
+    }
+
+    /// Where Windows wants the files of programs to be.
+    pub fn folder_of_the_user() -> Option<PathBuf> {
+        Some(PathBuf::from(std::env::var_os("APPDATA")?).join("RMote"))
+    }
+}
+
+pub struct Library {
+    hosts: Hosts,
+    /// Why the list cannot be used.
+    problem: Option<SharedString>,
+    vault: Vault,
+    /// `None` when nothing is written.
+    changes: Option<Sender<Change>>,
+    _writing: Task<()>,
+}
+
+/// A change could not be written, and why.
+pub struct NotWritten(pub SharedString);
+
+impl EventEmitter<NotWritten> for Library {}
+
+impl Library {
+    pub fn new(kept: Kept, vault: Vault, cx: &mut Context<Self>) -> Self {
+        let Kept { store, hosts } = kept;
+        let problem = hosts.as_ref().err().map(|error| {
+            let what = format!(
+                "The list of servers cannot be read: {error}. RMote leaves the file as it is."
+            );
+            what.into()
+        });
+        let hosts = hosts.unwrap_or_default();
+        let (changes, changed) = async_channel::unbounded::<Change>();
+        let store = store.filter(|_| problem.is_none());
+        let is_written = store.is_some();
+        let writing = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Some(store) = store else {
+                return;
+            };
+            while let Ok(change) = changed.recv().await {
+                let store = store.clone();
+                let written = cx.background_executor().spawn(async move {
+                    let written = store.change(|hosts| hosts.apply(change));
+                    // What is there counts, and not what the window wishes.
+                    written.map_err(|error| (error, store.read().ok()))
+                });
+                let written = written.await;
+                let is_last = changed.is_empty();
+                let told = this.update(cx, |this, cx| this.hear(written, is_last, cx));
+                if told.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            hosts,
+            problem,
+            vault,
+            changes: is_written.then_some(changes),
+            _writing: writing,
+        }
+    }
+
+    pub fn hosts(&self) -> &Hosts {
+        &self.hosts
+    }
+
+    pub fn problem(&self) -> Option<&SharedString> {
+        self.problem.as_ref()
+    }
+
+    pub fn change(&mut self, change: Change, cx: &mut Context<Self>) {
+        if let Some(problem) = &self.problem {
+            // Nobody has to hear that a visit was not written down.
+            if !matches!(change, Change::Used(_)) {
+                cx.emit(NotWritten(problem.clone()));
+            }
+            return;
+        }
+        self.hosts.apply(change.clone());
+        if let Some(changes) = &self.changes {
+            let _ = changes.try_send(change);
+        }
+        cx.notify();
+    }
+
+    fn hear(
+        &mut self,
+        written: Result<Hosts, (StoreError, Option<Hosts>)>,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let there = match written {
+            Ok(hosts) => Some(hosts),
+            Err((error, there)) => {
+                let why = format!("The list of servers was not saved: {error}");
+                cx.emit(NotWritten(why.into()));
+                there
+            }
+        };
+        // Otherwise a change that still waits would vanish for a moment.
+        if let Some(there) = there.filter(|there| is_last && *there != self.hosts) {
+            self.hosts = there;
+            cx.notify();
+        }
+    }
+
+    /// The password for this address, unless a server of the list still uses it.
+    pub fn forget(&self, address: &Address, cx: &Context<Self>) {
+        let entry = Entry::password(address);
+        let is_used = |host: &rmote_core::Host| Entry::password(&host.address) == entry;
+        if self.hosts.hosts().iter().any(is_used) {
+            return;
+        }
+        let vault = self.vault.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = vault.forget(&entry) {
+                    tracing::warn!(%error, "a password was not forgotten");
+                }
+            })
+            .detach();
+    }
+}

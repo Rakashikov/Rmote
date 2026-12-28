@@ -5,6 +5,7 @@ mod boxes;
 pub mod connection;
 mod controls;
 mod find_bar;
+pub mod library;
 mod logo;
 mod past;
 mod questions;
