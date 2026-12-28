@@ -10,6 +10,9 @@ pub const TERMINAL: &str = "Terminal";
 /// The key context of the bar that looks for text.
 pub const FIND: &str = "FindBar";
 
+/// The key context of the page where something new begins.
+pub const START: &str = "Start";
+
 actions!(
     rmote,
     [
@@ -21,6 +24,9 @@ actions!(
         Find,
         CloseFind,
         NewTab,
+        NewConnection,
+        CloseStart,
+        Duplicate,
         CloseTab,
         NextTab,
         PreviousTab
@@ -49,6 +55,9 @@ pub fn init(cx: &mut App) {
     let window = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", NewTab, window),
+        KeyBinding::new("ctrl-shift-n", NewConnection, window),
+        KeyBinding::new("escape", CloseStart, Some(START)),
+        KeyBinding::new("ctrl-shift-d", Duplicate, window),
         KeyBinding::new("ctrl-shift-w", CloseTab, window),
         KeyBinding::new("ctrl-tab", NextTab, window),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
@@ -62,6 +71,8 @@ pub fn init(cx: &mut App) {
 fn menus() -> [Menu; 1] {
     [Menu::new("File").items([
         MenuItem::action("New Tab", NewTab),
+        MenuItem::action("New Connection", NewConnection),
+        MenuItem::action("Duplicate Tab", Duplicate),
         MenuItem::action("Close Tab", CloseTab),
         MenuItem::separator(),
         MenuItem::action("Quit", Quit),

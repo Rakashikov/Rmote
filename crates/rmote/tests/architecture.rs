@@ -71,6 +71,19 @@ fn raw_colours_and_pixels_live_in_the_theme() {
 }
 
 #[test]
+fn only_the_engine_talks_to_servers() {
+    for part in ["rmote", "rmote-terminal"] {
+        let known = dependencies(part);
+        assert!(
+            !known.contains("russh") && !known.contains("tokio"),
+            "{part}"
+        );
+    }
+    // Who is trusted is decided and written down in one place.
+    assert_eq!(offenders("rmote/src", &[], &["known_hosts"]), [""; 0]);
+}
+
+#[test]
 fn programs_are_started_in_one_place() {
     for source in ["rmote/src", "rmote-terminal/src", "rmote-core/src"] {
         assert_eq!(

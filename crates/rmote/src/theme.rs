@@ -31,6 +31,16 @@ pub const MARK_WIDTH: Pixels = px(2.);
 pub const DOT_SIZE: Pixels = px(8.);
 /// A small button in something bigger.
 pub const SEGMENT_HEIGHT: Pixels = px(22.);
+/// Between the title bar and a terminal on a server.
+pub const WIRE_HEIGHT: Pixels = px(36.);
+pub const WIRE_WIDTH: Pixels = px(132.);
+/// A broken line has so many parts, and so much between them.
+pub const WIRE_DASHES: usize = 12;
+pub const WIRE_GAP: Pixels = px(5.);
+/// Says that there is no connection.
+pub const LOST_HEIGHT: Pixels = px(46.);
+/// Fits a fingerprint in one line.
+pub const QUESTION_WIDTH: Pixels = px(520.);
 pub const START_WIDTH: Pixels = px(440.);
 pub const START_ROW_HEIGHT: Pixels = px(40.);
 /// Between the text of a terminal and the edges beside it.
@@ -50,6 +60,8 @@ pub const FAINT: f32 = 0.6;
 
 const BACKGROUND: u32 = 0x07080a;
 const RAISED: u32 = 0x14161b;
+/// Somebody waits for the user.
+const AMBER: u32 = 0xf0c274;
 const FIELD: u32 = 0x0e1014;
 const TEXT: u32 = 0xeceff4;
 const TEXT_DIM: u32 = 0x939aa8;
@@ -67,7 +79,7 @@ const CODE_SIZE: Pixels = px(13.);
 /// The colours of a terminal, in the shades of the design: black, red, green, yellow, blue,
 /// magenta, cyan and white, and the same once more, brighter.
 const INKS: [u32; 16] = [
-    0x6b7280, REMOVED, ADDED, 0xf0c274, 0x7f9dff, ROSE, ACCENT, 0xc5cbd6, 0x8a93a3, 0xffaba0,
+    0x6b7280, REMOVED, ADDED, AMBER, 0x7f9dff, ROSE, ACCENT, 0xc5cbd6, 0x8a93a3, 0xffaba0,
     0xa4f0c4, 0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
 ];
 
@@ -234,6 +246,7 @@ pub fn init(cx: &mut App) {
         colors.drag_border = accent;
         colors.danger = rgb(REMOVED).into();
         colors.success = rgb(ADDED).into();
+        colors.warning = rgb(AMBER).into();
     });
 }
 

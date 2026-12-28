@@ -23,9 +23,10 @@ use rmote_terminal::{
 use crate::{
     actions::{Copy, Find, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
     boxes,
+    connection::Connection,
     find_bar::{Closed, FindBar},
     past::Past,
-    terminal::{State, Terminal, TerminalEvent},
+    terminal::{Source, State, Terminal, TerminalEvent},
     theme,
 };
 
@@ -99,7 +100,7 @@ impl TerminalView {
         if *self.terminal.read(cx).state() != State::Runs {
             if keystroke.key == "enter" {
                 cx.stop_propagation();
-                self.terminal.update(cx, Terminal::restart);
+                self.start_again(cx);
             }
             return;
         }
@@ -123,11 +124,25 @@ impl TerminalView {
         }
     }
 
+    /// A lost connection comes back by itself, or with its button: what is typed blindly must not
+    /// do anything then.
+    fn start_again(&mut self, cx: &mut Context<Self>) {
+        let source = self.terminal.read(cx).source().clone();
+        match source {
+            Source::Server(connection) if connection.read(cx).is_over() => {
+                connection.update(cx, Connection::reconnect);
+                self.terminal.update(cx, Terminal::restart);
+            }
+            _ => self.terminal.update(cx, Terminal::restart),
+        }
+    }
+
     /// Why there is no program any more, and what can be done about it.
     fn render_end(&self, cx: &App) -> Option<impl IntoElement + use<>> {
         let colors = cx.theme();
         let (id, said, color) = match self.terminal.read(cx).state() {
-            State::Runs => return None,
+            // The window says it above the terminal.
+            State::Runs | State::Waits | State::Lost => return None,
             State::Ended {
                 code: Some(code @ 1..),
             } => {
@@ -823,6 +838,10 @@ impl Render for TerminalView {
             .test_support()
             .relative()
             .size_full()
+            // Text of a shell that is gone.
+            .when(*self.terminal.read(cx).state() == State::Lost, |view| {
+                view.opacity(theme::FAINT)
+            })
             .key_context(TERMINAL)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))

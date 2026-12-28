@@ -2,11 +2,14 @@
 
 pub mod actions;
 mod boxes;
+pub mod connection;
 mod controls;
 mod find_bar;
 mod logo;
 mod past;
+mod questions;
 pub mod terminal;
 mod terminal_view;
 pub mod theme;
+mod wire;
 pub mod workspace;

@@ -1,13 +1,18 @@
 //! The window: its title bar, one tab for every shell, and the status bar.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _, TitleBar, h_flex,
-        menu::{AppMenuBar, DropdownMenu as _, PopupMenuItem},
+        ActiveTheme as _, StyledExt as _, TitleBar, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        dialog::DialogId,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         status_bar::StatusBar,
         tooltip::Tooltip,
         v_flex,
@@ -15,34 +20,61 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::Program;
+use rmote_core::{Address, Program, Settings, Status};
 
 use crate::{
-    actions::{CONTEXT, CloseTab, NewTab, NextTab, PreviousTab},
+    actions::{
+        CONTEXT, CloseStart, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab,
+        START,
+    },
+    connection::{Connection, StatusChanged, seconds_until},
     controls,
     logo::logo,
-    terminal::{State, Terminal, TerminalEvent},
+    questions,
+    terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
+    wire::wire,
 };
 
 pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
-    /// Has the keys while there is no tab.
+    /// Has the keys beside the field of the start page.
     focus: FocusHandle,
+    /// Where to find servers and keys. `None` on a computer without a home folder.
+    settings: Option<Settings>,
+    address: Entity<InputState>,
+    /// What Enter was pressed on last.
+    typed: SharedString,
+    /// Why the address cannot be used.
+    complaint: Option<SharedString>,
+    /// The start page is in sight although there are tabs.
+    is_start: bool,
+    /// The question that is in sight.
+    asking: Option<(Entity<Connection>, DialogId)>,
     tabs: Vec<Tab>,
     active: usize,
     /// With many tabs only some are in sight.
     scroll: ScrollHandle,
     /// What can be started here.
     programs: Vec<Program>,
+    _subscription: Subscription,
 }
 
 struct Tab {
     name: SharedString,
     terminal: Entity<Terminal>,
     view: Entity<TerminalView>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Tab {
+    fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
+        match self.terminal.read(cx).source() {
+            Source::Program(_) => None,
+            Source::Server(connection) => Some(connection),
+        }
+    }
 }
 
 impl Workspace {
@@ -51,16 +83,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_settings(programs, Settings::of_the_user(), window, cx)
+    }
+
+    pub fn with_settings(
+        programs: impl IntoIterator<Item = Program>,
+        settings: Option<Settings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder("user@host"));
+        let subscription =
+            cx.subscribe_in(&address, window, |this, _, event, window, cx| match event {
+                // Enter says so, too, without a change.
+                InputEvent::Change if this.address.read(cx).value() != this.typed => {
+                    this.complaint = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.connect_as_typed(window, cx),
+                _ => {}
+            });
         let mut this = Self {
             menu_bar: AppMenuBar::new(cx),
             focus,
+            settings,
+            address,
+            typed: SharedString::default(),
+            complaint: None,
+            is_start: false,
+            asking: None,
             tabs: Vec::new(),
             active: 0,
             scroll: ScrollHandle::new(),
             programs: vec![Program::powershell()],
+            _subscription: subscription,
         };
+        this.focus_active(window, cx);
         for program in programs {
             this.open(program, window, cx);
         }
@@ -93,20 +152,138 @@ impl Workspace {
     }
 
     pub fn open(&mut self, program: Program, window: &mut Window, cx: &mut Context<Self>) {
-        let name = program.name.clone().into();
-        let terminal = cx.new(|cx| Terminal::start(program, cx));
+        self.open_source(Source::Program(program), window, cx);
+    }
+
+    fn connect_as_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.address.read(cx).value();
+        if typed.trim().is_empty() {
+            return;
+        }
+        self.typed = typed.clone();
+        match typed.parse() {
+            Ok(address) => self.connect(address, window, cx),
+            Err(error) => {
+                let error: rmote_core::AddressError = error;
+                self.complaint = Some(error.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn connect(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings.clone() else {
+            self.complaint = Some("Windows does not say where your home folder is".into());
+            cx.notify();
+            return;
+        };
+        self.address
+            .update(cx, |address, cx| address.set_value("", window, cx));
+        let connection = cx.new(|cx| Connection::open(address, settings, cx));
+        self.open_source(Source::Server(connection), window, cx);
+    }
+
+    /// One more tab like this one. On a server it needs no second sign-in.
+    fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(ix) {
+            let source = tab.terminal.read(cx).source().clone();
+            self.open_source(source, window, cx);
+        }
+    }
+
+    fn open_source(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let mut subscriptions = Vec::new();
+        let name = match &source {
+            Source::Program(program) => program.name.clone().into(),
+            Source::Server(connection) => {
+                subscriptions.push(cx.observe(connection, |_, _, cx| cx.notify()));
+                subscriptions.push(cx.subscribe_in(
+                    connection,
+                    window,
+                    |this, connection, _: &StatusChanged, window, cx| {
+                        this.withdraw(connection, window, cx);
+                        this.ask(window, cx);
+                    },
+                ));
+                connection.read(cx).name()
+            }
+        };
+        let terminal = cx.new(|cx| Terminal::start(source, cx));
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
-        let subscription = cx.subscribe(&terminal, |_, _, event, cx| match event {
+        subscriptions.push(cx.subscribe(&terminal, |_, _, event, cx| match event {
             TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
             TerminalEvent::Copy(_) => {}
-        });
+        }));
         self.tabs.push(Tab {
             name,
             terminal,
             view,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         });
         self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// The question that waits in the tab in sight. Those of other tabs wait until they are.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_start || self.asking.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(connection) = tab.connection(cx).cloned() else {
+            return;
+        };
+        let Some(question) = connection.read(cx).question().cloned() else {
+            return;
+        };
+        let back = tab.view.focus_handle(cx);
+        let dialog = questions::ask(&connection, &question, back, window, cx);
+        self.asking = Some((connection, dialog));
+    }
+
+    /// Its question was answered, or is another one now.
+    fn withdraw(
+        &mut self,
+        connection: &Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, dialog)) = self.asking.take_if(|(asking, _)| asking == connection) {
+            window.close_dialog_by_id(dialog, cx);
+        }
+    }
+
+    pub fn waits_for_the_user(&self, ix: usize, cx: &App) -> bool {
+        self.tabs
+            .get(ix)
+            .and_then(|tab| tab.connection(cx))
+            .is_some_and(|connection| connection.read(cx).question().is_some())
+    }
+
+    fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
+        self.tabs.get(self.active)?.connection(cx)
+    }
+
+    /// How the server of the tab in sight is.
+    pub fn status(&self, cx: &App) -> Option<Status> {
+        Some(self.connection(cx)?.read(cx).status().clone())
+    }
+
+    /// The same in a few words.
+    pub fn note(&self, cx: &App) -> Option<SharedString> {
+        Some(self.connection(cx)?.read(cx).note())
+    }
+
+    fn is_on_start(&self) -> bool {
+        self.is_start || self.tabs.is_empty()
+    }
+
+    fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_start = true;
+        self.focus_active(window, cx);
+        cx.defer_in(window, Self::focus_active);
+        cx.notify();
     }
 
     /// Ends the program in it, too.
@@ -123,18 +300,24 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix;
+        self.is_start = false;
         self.scroll.scroll_to_item(ix);
         self.focus_active(window, cx);
         // A menu gives the focus back to where it was opened, after it has done what it was asked
         // for. That tab may be out of sight by now, or gone.
         cx.defer_in(window, Self::focus_active);
+        self.ask(window, cx);
         cx.notify();
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A question keeps the keys.
+        if self.asking.is_some() {
+            return;
+        }
         let focus = match self.tabs.get(self.active) {
-            Some(tab) => tab.view.focus_handle(cx),
-            None => self.focus.clone(),
+            Some(tab) if !self.is_start => tab.view.focus_handle(cx),
+            _ => self.address.focus_handle(cx),
         };
         if !focus.contains_focused(window, cx) {
             focus.focus(window, cx);
@@ -150,9 +333,22 @@ impl Workspace {
 
     fn render_tab(&self, ix: usize, tab: &Tab, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
-        let is_active = ix == self.active;
-        let runs = *tab.terminal.read(cx).state() == State::Runs;
-        let title = tab.terminal.read(cx).title();
+        let is_active = ix == self.active && !self.is_on_start();
+        let terminal = tab.terminal.read(cx);
+        let connection = tab.connection(cx).map(|connection| connection.read(cx));
+        let is_full = *terminal.state() == State::Runs && connection.is_none_or(Connection::works);
+        let dot_color = if self.waits_for_the_user(ix, cx) {
+            colors.warning
+        } else if is_full {
+            colors.primary
+        } else {
+            colors.muted_foreground
+        };
+        let title = terminal
+            .title()
+            .or_else(|| connection.map(Connection::address))
+            .unwrap_or_else(|| tab.name.clone());
+        let view = cx.entity();
         h_flex()
             .id(("tab", ix))
             .test_support()
@@ -197,13 +393,8 @@ impl Workspace {
                     .size(theme::DOT_SIZE)
                     .rounded_full()
                     .border_1()
-                    .map(|dot| {
-                        if runs {
-                            dot.border_color(colors.primary).bg(colors.primary)
-                        } else {
-                            dot.border_color(colors.muted_foreground)
-                        }
-                    }),
+                    .border_color(dot_color)
+                    .when(is_full, |dot| dot.bg(dot_color)),
             )
             .child(div().flex_1().min_w_0().truncate().child(tab.name.clone()))
             .child(
@@ -216,6 +407,19 @@ impl Workspace {
                         this.close(ix, window, cx);
                     })),
             )
+            .context_menu(move |menu, _, _| {
+                let (one, other) = (view.clone(), view.clone());
+                menu.item(
+                    PopupMenuItem::new("Duplicate Tab").on_click(move |_, window, cx| {
+                        one.update(cx, |this, cx| this.duplicate(ix, window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Close Tab").on_click(move |_, window, cx| {
+                        other.update(cx, |this, cx| this.close(ix, window, cx));
+                    }),
+                )
+            })
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -260,6 +464,9 @@ impl Workspace {
                             .icon(IconName::ChevronDown)
                             .tooltip("Other shells")
                             .dropdown_menu(move |menu, _, _| {
+                                let menu = menu
+                                    .menu("New Connection", Box::new(NewConnection))
+                                    .separator();
                                 programs.iter().fold(menu, |menu, program| {
                                     let (view, program) = (view.clone(), program.clone());
                                     menu.item(PopupMenuItem::new(program.name.clone()).on_click(
@@ -275,7 +482,7 @@ impl Workspace {
             )
     }
 
-    /// Without a tab there is the choice of what to start.
+    /// Where something new begins.
     fn render_start(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let programs = self.programs.iter().map(|program| {
@@ -297,33 +504,147 @@ impl Workspace {
                 )
                 .child(program.name.clone())
         });
-        v_flex().size_full().items_center().justify_center().child(
-            v_flex()
-                .w(theme::START_WIDTH)
-                .gap_1()
+        v_flex()
+            .key_context(START)
+            .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
+                if !this.tabs.is_empty() {
+                    this.activate(this.active, window, cx);
+                }
+            }))
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(theme::START_WIDTH)
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_base()
+                            .font_semibold()
+                            .child("Connect to a server"),
+                    )
+                    .child(
+                        div()
+                            .id("address")
+                            .test_support()
+                            .px_3()
+                            .child(Input::new(&self.address)),
+                    )
+                    .children(self.complaint.clone().map(|complaint| {
+                        div()
+                            .id("wrong address")
+                            .test_support()
+                            .px_3()
+                            .text_color(colors.danger)
+                            .child(complaint)
+                    }))
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_6()
+                            .pb_2()
+                            .text_base()
+                            .font_semibold()
+                            .child("Start a shell"),
+                    )
+                    .children(programs),
+            )
+    }
+
+    /// What happened to the connection, and what can be done about it.
+    fn render_lost(&self, tab: &Tab, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let colors = cx.theme();
+        let connection = tab.connection(cx)?;
+        let was_there = *tab.terminal.read(cx).state() == State::Lost;
+        let (id, title, said, again) = match connection.read(cx).status() {
+            Status::Lost { reason, next } => {
+                let seconds = seconds_until(*next);
+                let said = format!("{reason}. Trying again in {seconds} s.");
+                ("connection lost", "Connection lost", said, "Reconnect now")
+            }
+            Status::Refused { reason } => {
+                let said = format!("{reason}.");
+                ("not connected", "Not connected", said, "Try again")
+            }
+            Status::Closed => ("not connected", "Not connected", String::new(), "Try again"),
+            Status::Connecting | Status::SigningIn | Status::Asks(_) if was_there => {
+                let said = "Trying again…".to_owned();
+                ("connection lost", "Connection lost", said, "")
+            }
+            _ => return None,
+        };
+        let (connection, ix) = (connection.clone(), self.active);
+        Some(
+            h_flex()
+                .id(id)
+                .test_support()
+                .flex_none()
+                .h(theme::LOST_HEIGHT)
+                .pl(theme::TERMINAL_EDGE)
+                .pr(theme::TERMINAL_EDGE)
+                .gap_3()
+                .bg(colors.muted)
+                .border_b_1()
+                .border_color(colors.border)
                 .child(
                     div()
-                        .px_3()
-                        .pb_2()
-                        .text_base()
+                        .flex_none()
                         .font_semibold()
-                        .child("Start a shell"),
+                        .text_color(colors.danger)
+                        .child(title),
                 )
-                .children(programs),
+                .child(div().flex_1().min_w_0().truncate().child(said))
+                .child(
+                    Button::new("close lost")
+                        .ghost()
+                        .label("Close tab")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.close(ix, window, cx)),
+                        ),
+                )
+                .when(!again.is_empty(), |strip| {
+                    strip.child(
+                        Button::new("again")
+                            .primary()
+                            .label(again)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                connection.update(cx, Connection::reconnect);
+                                this.focus_active(window, cx);
+                            })),
+                    )
+                }),
         )
+    }
+
+    fn render_active(&self, tab: &Tab, cx: &Context<Self>) -> AnyElement {
+        let Some(connection) = tab.connection(cx) else {
+            return tab.view.clone().into_any_element();
+        };
+        v_flex()
+            .size_full()
+            .child(wire(connection.read(cx), cx))
+            .children(self.render_lost(tab, cx))
+            .child(div().flex_1().min_h_0().child(tab.view.clone()))
+            .into_any_element()
     }
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let said = match self.tabs.get(self.active) {
-            Some(tab) => {
+            Some(tab) if !self.is_start => {
                 let size = tab.terminal.read(cx).size();
                 vec![
-                    tab.name.clone(),
+                    match tab.connection(cx) {
+                        Some(_) => "SSH".into(),
+                        None => tab.name.clone(),
+                    },
                     "UTF-8".into(),
                     format!("{} × {}", size.columns, size.lines).into(),
                 ]
             }
-            None => vec![concat!("RMote ", env!("CARGO_PKG_VERSION")).into()],
+            _ => vec![concat!("RMote ", env!("CARGO_PKG_VERSION")).into()],
         };
         StatusBar::new().right(
             h_flex()
@@ -347,19 +668,32 @@ impl Render for Workspace {
         // The bar would grow with its tabs and push the buttons of the window out of it.
         let bar = window.viewport_size().width - theme::TITLE_BAR_SIDES;
         let middle = match self.tabs.get(self.active) {
-            Some(tab) => tab.view.clone().into_any_element(),
-            None => self.render_start(cx).into_any_element(),
+            Some(tab) if !self.is_start => self.render_active(tab, cx),
+            _ => self.render_start(cx).into_any_element(),
         };
         v_flex()
             .size_full()
             .key_context(CONTEXT)
             // Beside a tab it would take the keys with every click on the bars around it.
-            .when(self.tabs.is_empty(), |this| this.track_focus(&self.focus))
+            .when(self.is_on_start(), |this| this.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open(Program::powershell(), window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.show_start(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
+                if !this.is_start {
+                    this.duplicate(this.active, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                this.close(this.active, window, cx);
+                // On the start page no tab is in sight.
+                if this.is_start {
+                    this.activate(this.active, window, cx);
+                } else {
+                    this.close(this.active, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {

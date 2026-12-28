@@ -6829,8 +6829,12 @@ dependencies = [
  "embed-resource",
  "futures-lite",
  "gpui-kit",
+ "rand 0.10.5",
  "rmote-core",
  "rmote-terminal",
+ "russh",
+ "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

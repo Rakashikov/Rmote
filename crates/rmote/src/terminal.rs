@@ -7,17 +7,37 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use futures_lite::future::or;
-use gpui_kit::{BackgroundExecutor, Context, EventEmitter, SharedString, Task};
-use rmote_core::{Program, Said, Shell};
+use gpui_kit::{
+    BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
+};
+use rmote_core::{Error, Program, Said, Shell};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
-use crate::theme;
+use crate::{
+    connection::{Connection, StatusChanged},
+    theme,
+};
+
+/// Where the shell of a terminal comes from.
+#[derive(Clone)]
+pub enum Source {
+    Program(Program),
+    Server(Entity<Connection>),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
+    /// For its server.
+    Waits,
     Runs,
-    Ended { code: Option<u32> },
-    NotStarted { reason: String },
+    Ended {
+        code: Option<u32>,
+    },
+    NotStarted {
+        reason: String,
+    },
+    /// Together with the connection. A new shell comes with the next one.
+    Lost,
 }
 
 pub enum TerminalEvent {
@@ -35,7 +55,7 @@ pub enum TerminalEvent {
 struct News {
     title: Option<Option<String>>,
     copy: Option<String>,
-    ended: Option<Option<u32>>,
+    ended: Option<State>,
 }
 
 /// So many bytes at once go to the screen. Few of them can already keep it busy for a while.
@@ -55,7 +75,9 @@ const CALM: &[u8] =
 \x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07";
 
 pub struct Terminal {
-    program: Program,
+    source: Source,
+    /// The round of the connection in which it had its last shell.
+    round: usize,
     screen: Arc<FairMutex<Screen>>,
     /// Unknown until the window has drawn it once. The program starts then.
     size: Option<Size>,
@@ -65,22 +87,33 @@ pub struct Terminal {
     state: State,
     title: Option<SharedString>,
     running: Option<Task<()>>,
+    _subscription: Option<Subscription>,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
 
 impl Terminal {
-    pub fn start(program: Program, _: &mut Context<Self>) -> Self {
+    pub fn start(source: Source, cx: &mut Context<Self>) -> Self {
+        let (state, subscription) = match &source {
+            Source::Program(_) => (State::Runs, None),
+            Source::Server(connection) => {
+                let subscription =
+                    cx.subscribe(connection, |this, _, _: &StatusChanged, cx| this.go_on(cx));
+                (State::Waits, Some(subscription))
+            }
+        };
         let screen = Screen::new(FIRST_SIZE, theme::terminal_colors());
         Self {
-            program,
+            source,
+            round: 0,
             screen: Arc::new(FairMutex::new(screen)),
             size: None,
             shell: None,
             waiting: Vec::new(),
-            state: State::Runs,
+            state,
             title: None,
             running: None,
+            _subscription: subscription,
         }
     }
 
@@ -88,11 +121,13 @@ impl Terminal {
         &self.state
     }
 
-    /// What the program calls itself, or else its own name.
-    pub fn title(&self) -> SharedString {
-        self.title
-            .clone()
-            .unwrap_or_else(|| self.program.name.clone().into())
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// What the program calls itself.
+    pub fn title(&self) -> Option<SharedString> {
+        self.title.clone()
     }
 
     /// Its number in Windows, while it runs.
@@ -102,9 +137,40 @@ impl Terminal {
 
     /// Starts the program once more after its end. What it has said stays above.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.state == State::Runs {
+        if !matches!(self.state, State::Ended { .. } | State::NotStarted { .. }) {
             return;
         }
+        match self.source.clone() {
+            Source::Program(_) => self.begin(cx),
+            Source::Server(connection) => {
+                self.state = State::Waits;
+                cx.emit(TerminalEvent::State);
+                cx.notify();
+                connection.update(cx, Connection::reconnect);
+                self.go_on(cx);
+            }
+        }
+    }
+
+    /// Asks the server for a shell as soon as it can give one.
+    fn go_on(&mut self, cx: &mut Context<Self>) {
+        let Source::Server(connection) = &self.source else {
+            return;
+        };
+        let connection = connection.read(cx);
+        let is_time = match self.state {
+            State::Waits => true,
+            // What took the shell away may not have reached the connection yet.
+            State::Lost => connection.round() > self.round,
+            _ => false,
+        };
+        if is_time && connection.works() && self.size.is_some() {
+            self.round = connection.round();
+            self.begin(cx);
+        }
+    }
+
+    fn begin(&mut self, cx: &mut Context<Self>) {
         self.state = State::Runs;
         self.title = None;
         if let Some(size) = self.size {
@@ -178,7 +244,10 @@ impl Terminal {
         self.screen.lock().resize(size);
         cx.emit(TerminalEvent::Size);
         if before.is_none() {
-            self.running = Some(self.run(size, cx));
+            match self.source {
+                Source::Program(_) => self.running = Some(self.run(size, cx)),
+                Source::Server(_) => self.go_on(cx),
+            }
         } else if let Some(shell) = &self.shell {
             // An ended program does not care.
             let _ = shell.resize(size.columns, size.lines);
@@ -186,15 +255,23 @@ impl Terminal {
     }
 
     fn run(&self, size: Size, cx: &mut Context<Self>) -> Task<()> {
-        let program = self.program.clone();
         let screen = self.screen.clone();
         // Windows takes its time to start a program, more so with a virus scanner.
-        let starting = cx
-            .background_executor()
-            .spawn(async move { Shell::start(&program, size.columns, size.lines) });
+        let starting = match self.source.clone() {
+            Source::Program(program) => cx
+                .background_executor()
+                .spawn(async move { Shell::start(&program, size.columns, size.lines) }),
+            Source::Server(connection) => cx
+                .background_executor()
+                .spawn(connection.read(cx).shell(size.columns, size.lines)),
+        };
         cx.spawn(async move |this, cx| {
             let (shell, said) = match starting.await {
                 Ok(started) => started,
+                Err(Error::Lost) => {
+                    let _ = this.update(cx, |this, cx| this.end(State::Lost, cx));
+                    return;
+                }
                 Err(error) => {
                     let state = State::NotStarted {
                         reason: error.to_string(),
@@ -248,8 +325,8 @@ impl Terminal {
         if let Some(text) = news.copy {
             cx.emit(TerminalEvent::Copy(text));
         }
-        if let Some(code) = news.ended {
-            self.end(State::Ended { code }, cx);
+        if let Some(state) = news.ended {
+            self.end(state, cx);
         }
         cx.notify();
     }
@@ -261,11 +338,16 @@ impl Terminal {
             // It may have ended in the middle of a picture. Its last words often say why.
             screen.show_held_back();
             screen.feed(CALM);
+            if self.state == State::Lost {
+                // The next shell begins below.
+                screen.feed(b"\r\n");
+            }
         }
         self.shell = None;
         self.waiting.clear();
         cx.emit(TerminalEvent::State);
         cx.notify();
+        self.go_on(cx);
     }
 }
 
@@ -315,7 +397,11 @@ impl Reader {
                 Some(events)
             }
             Some(Ok(Said::Ended { code })) => {
-                self.news().ended = Some(code);
+                self.news().ended = Some(State::Ended { code });
+                None
+            }
+            Some(Ok(Said::Lost)) => {
+                self.news().ended = Some(State::Lost);
                 None
             }
             Some(Err(_)) => None,

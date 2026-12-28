@@ -1,0 +1,158 @@
+//! A connection to a server, as the window sees it. The tabs on one server share it, and it ends
+//! with the last of them.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
+use rmote_core::{Address, Answer, Error, Question, Said, Session, Settings, Shell, Status};
+
+pub struct Connection {
+    address: Address,
+    session: Session,
+    status: Status,
+    /// How many times it has begun to work.
+    round: usize,
+    /// Counts the seconds until the next attempt.
+    counting: Option<Task<()>>,
+    _hearing: Task<()>,
+}
+
+/// It has another status.
+pub struct StatusChanged;
+
+impl EventEmitter<StatusChanged> for Connection {}
+
+impl Connection {
+    pub fn open(address: Address, settings: Settings, cx: &mut Context<Self>) -> Self {
+        let (session, statuses) = Session::connect(address.clone(), settings);
+        let hearing = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(status) = statuses.recv().await {
+                if this.update(cx, |this, cx| this.hear(status, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            address,
+            session,
+            status: Status::Connecting,
+            round: 0,
+            counting: None,
+            _hearing: hearing,
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn works(&self) -> bool {
+        matches!(self.status, Status::Works { .. })
+    }
+
+    /// It has ended, and only the user can begin it again.
+    pub fn is_over(&self) -> bool {
+        matches!(self.status, Status::Refused { .. } | Status::Closed)
+    }
+
+    pub fn question(&self) -> Option<&Question> {
+        match &self.status {
+            Status::Asks(question) => Some(question),
+            _ => None,
+        }
+    }
+
+    pub fn round(&self) -> usize {
+        self.round
+    }
+
+    pub fn name(&self) -> SharedString {
+        self.address.host.clone().into()
+    }
+
+    pub fn address(&self) -> SharedString {
+        self.address.to_string().into()
+    }
+
+    pub fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
+        if self.question().is_some() {
+            self.session.answer(answer);
+            // The question is gone at once, before the session says so.
+            self.hear(Status::SigningIn, cx);
+        }
+    }
+
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.is_over() || matches!(self.status, Status::Lost { .. }) {
+            self.session.reconnect();
+            self.hear(Status::Connecting, cx);
+        }
+    }
+
+    pub fn shell(
+        &self,
+        columns: u16,
+        lines: u16,
+    ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
+    {
+        self.session.shell(columns, lines)
+    }
+
+    fn hear(&mut self, status: Status, cx: &mut Context<Self>) {
+        let worked = self.works();
+        self.status = status;
+        self.round += usize::from(!worked && self.works());
+        self.counting = matches!(self.status, Status::Lost { .. }).then(|| {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+        cx.emit(StatusChanged);
+        cx.notify();
+    }
+
+    /// In a few words, for the end of the wire.
+    pub fn note(&self) -> SharedString {
+        match &self.status {
+            Status::Connecting => "Connecting…".into(),
+            Status::SigningIn => "Signing in…".into(),
+            Status::Works { answers_in: None } => "Connected".into(),
+            Status::Works {
+                answers_in: Some(time),
+            } => match time.as_millis() {
+                0 => "<1 ms".into(),
+                time => format!("{time} ms").into(),
+            },
+            Status::Asks(_) => "Waiting for you".into(),
+            Status::Lost { .. } => "No answer".into(),
+            Status::Refused { .. } | Status::Closed => "Not connected".into(),
+        }
+    }
+}
+
+/// Never "in 0 s", which would look as if it hung.
+pub fn seconds_until(next: Instant) -> u64 {
+    let rest = next.saturating_duration_since(Instant::now());
+    rest.as_millis()
+        .div_ceil(1000)
+        .max(1)
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_down_to_one() {
+        let now = Instant::now();
+        assert_eq!(seconds_until(now), 1);
+        assert_eq!(seconds_until(now + Duration::from_millis(4500)), 5);
+    }
+}
