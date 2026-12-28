@@ -136,7 +136,11 @@ pub fn ask(
         Question::Passphrase { file, is_again } => {
             let form = Form {
                 title: "Passphrase for your key".into(),
-                text: file.display().to_string().into(),
+                text: format!(
+                    "{}\nLeave it empty to go on without this key.",
+                    file.display()
+                )
+                .into(),
                 fields: vec![("password".into(), SharedString::default(), false)],
                 is_again: *is_again,
             };

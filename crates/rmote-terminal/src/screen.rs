@@ -155,7 +155,9 @@ impl Screen {
         } = self;
         for piece in bytes.chunks(PIECE) {
             commands.filter(piece, |piece| {
-                parser.advance(&mut Limited::new(term, piece.len()), piece);
+                // This may be the end of a picture that was held back, and show all of it.
+                let bytes = piece.len() + parser.sync_bytes_count();
+                parser.advance(&mut Limited::new(term, bytes), piece);
             });
         }
         self.heard()
@@ -709,6 +711,22 @@ mod tests {
         assert_eq!((cursor.line, cursor.column), (0, 2));
         screen.feed(b"\x1b[?25l");
         assert_eq!(screen.snapshot().cursor, None);
+    }
+
+    #[test]
+    fn a_long_picture_that_is_held_back_comes_whole() {
+        let mut screen = screen();
+        let mut text = "\x1b[?2026h".to_owned();
+        for line in 0..2000 {
+            text += &format!("{line:>96}\r\n");
+        }
+        text += "the end\x1b[?2026l";
+        // In pieces, as it arrives.
+        for piece in text.as_bytes().chunks(1024) {
+            screen.feed(piece);
+        }
+        let rows = rows(&screen);
+        assert_eq!(rows.last().unwrap(), "the end", "{rows:#?}");
     }
 
     /// A program can ask to show nothing until it has drawn everything, and then die.

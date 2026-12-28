@@ -538,6 +538,124 @@ fn a_late_answer_is_still_used() {
 }
 
 #[test]
+fn a_late_answer_to_the_server_is_still_used() {
+    let server = Server::start(Rules::default());
+    server.rule(|rules| {
+        rules.password = None;
+        rules.prompts = vec![("Code: ", true, "123")];
+    });
+    let mut talk = Client::friend_of(&server).connect();
+    talk.question();
+    server.hang_up();
+    std::thread::sleep(ms(200));
+    talk.session
+        .answer(Answer::Secrets(vec!["123".to_owned().into()]));
+    talk.works();
+}
+
+#[test]
+fn a_late_answer_after_a_wrong_one_is_still_used() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    talk.question();
+    talk.says("wrong");
+    assert_eq!(talk.question(), password(true));
+    server.hang_up();
+    std::thread::sleep(ms(200));
+    talk.says("right");
+    talk.works();
+}
+
+#[test]
+fn an_answer_is_kept_for_the_same_server_only() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    talk.question();
+    server.hang_up();
+    server.change_key();
+    std::thread::sleep(ms(200));
+    talk.says("right");
+    assert!(matches!(talk.question(), Question::ChangedKey { .. }));
+    talk.session.answer(Answer::Trust);
+    // It has another key, so the password is asked for once more.
+    assert_eq!(talk.question(), password(false));
+    assert_eq!(server.offers(), [""; 0]);
+}
+
+#[test]
+fn a_forgotten_passphrase_leaves_the_password() {
+    let server = Server::start(Rules::default());
+    for wrong in [&["", "right"][..], &["one", "two", "three", "right"]] {
+        let mut client = Client::friend_of(&server);
+        let key = client.add_key(Algorithm::Ed25519, Some("forgotten"));
+        server.rule(|rules| rules.keys = vec![key]);
+        let mut talk = client.connect();
+        for answer in wrong {
+            let question = talk.question();
+            let is_password = matches!(question, Question::Password { .. });
+            assert_eq!(is_password, *answer == "right", "{question:?}");
+            talk.says(answer);
+        }
+        talk.works();
+    }
+}
+
+#[test]
+fn every_key_of_the_agent_is_tried_when_only_keys_help() {
+    let server = Server::start(Rules::default());
+    let mut client = Client::friend_of(&server);
+    client.add_key(Algorithm::Ed25519, None);
+    client.add_key(Algorithm::Ed25519, None);
+    let pipe = format!(r"\\.\pipe\rmote-test-many-{}", server.port);
+    let keys = server::agent_with(&pipe, 9);
+    server.rule(|rules| {
+        rules.password = None;
+        rules.keys = vec![keys[8].clone()];
+    });
+    client.settings.agent = Agent::Pipe(pipe);
+    client.connect().works();
+}
+
+#[test]
+fn a_loss_while_signing_in_again_is_no_refusal() {
+    let server = Server::start(Rules::default());
+    let (_client, mut talk) = with_key(&server);
+    server.rule(|rules| rules.holds_keys = true);
+    let signed = || {
+        let offers = server.offers();
+        offers
+            .iter()
+            .filter(|one| one.starts_with("signed"))
+            .count()
+    };
+    let before = signed();
+    server.hang_up();
+    talk.lost();
+    wait_for("the key", || signed() > before);
+    server.rule(|rules| rules.holds_keys = false);
+    server.hang_up();
+    talk.lost();
+    talk.works();
+}
+
+#[test]
+fn a_shell_that_was_just_opening_is_lost_and_not_refused() {
+    let server = Server::start(Rules::default());
+    let (_client, mut talk) = with_key(&server);
+    server.rule(|rules| rules.holds_shells = true);
+    server.hang_up();
+    talk.lost();
+    talk.works();
+    let shell = talk.session.shell(80, 24);
+    wait_for("the shell", || {
+        server.offers().contains(&"shell".to_owned())
+    });
+    server.hang_up();
+    let end = futures_lite::future::block_on(shell).map(|_| ());
+    assert!(matches!(end, Err(rmote_core::Error::Lost)), "{end:?}");
+}
+
+#[test]
 fn cancel_closes() {
     let server = Server::start(Rules::default());
     let mut talk = Client::friend_of(&server).connect();

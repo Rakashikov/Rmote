@@ -50,10 +50,12 @@ pub async fn open(
         name: name.clone(),
         reason,
     };
-    let mut channel = server
-        .channel_open_session()
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    // Without the connection it is no refusal: the next one brings a shell.
+    let mut channel = match server.channel_open_session().await {
+        Ok(channel) => channel,
+        Err(error @ russh::Error::ChannelOpenFailure(_)) => return Err(failed(error.to_string())),
+        Err(_) => return Err(Error::Lost),
+    };
     let (columns, lines) = (columns.into(), lines.into());
     let asked = async {
         channel
@@ -61,10 +63,10 @@ pub async fn open(
             .await?;
         channel.request_shell(true).await
     };
-    asked.await.map_err(|error| failed(error.to_string()))?;
+    asked.await.map_err(|_| Error::Lost)?;
     // Somebody may be greeted before the shell is confirmed.
     let early = confirmed(&mut channel)
-        .await
+        .await?
         .ok_or_else(|| failed("the server gives no shell to this user".to_owned()))?;
 
     let (output, said) = async_channel::bounded(PIECES);
@@ -80,12 +82,13 @@ pub async fn open(
     Ok((remote, said))
 }
 
-async fn confirmed(channel: &mut Channel<Msg>) -> Option<Vec<Vec<u8>>> {
+/// What came before the shell, or `None` when there will be none.
+async fn confirmed(channel: &mut Channel<Msg>) -> Result<Option<Vec<Vec<u8>>>, Error> {
     let mut early = Vec::new();
     loop {
-        match channel.wait().await? {
-            ChannelMsg::Success => return Some(early),
-            ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof => return None,
+        match channel.wait().await.ok_or(Error::Lost)? {
+            ChannelMsg::Success => return Ok(Some(early)),
+            ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof => return Ok(None),
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                 early.push(data.to_vec());
             }

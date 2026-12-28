@@ -36,6 +36,10 @@ pub struct Rules {
     /// A key alone is not enough.
     pub needs_both: bool,
     pub tries: usize,
+    /// Never says whether a key is right.
+    pub holds_keys: bool,
+    /// Never says whether there is a shell.
+    pub holds_shells: bool,
 }
 
 impl Default for Rules {
@@ -46,6 +50,8 @@ impl Default for Rules {
             prompts: Vec::new(),
             needs_both: false,
             tries: 6,
+            holds_keys: false,
+            holds_shells: false,
         }
     }
 }
@@ -294,6 +300,9 @@ impl server::Handler for Guest {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.offered(format!("signed {}", key.algorithm));
+        if self.rules.holds_keys {
+            std::future::pending::<()>().await;
+        }
         let known = |one: &PublicKey| one.key_data() == key.public_key.key_data();
         if !self.rules.keys.iter().any(known) {
             return Ok(no());
@@ -384,6 +393,10 @@ impl server::Handler for Guest {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.rules.holds_shells {
+            self.offered("shell".to_owned());
+            return Ok(());
+        }
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
             tokio::spawn(shell(channel, self.shared.clone()));
@@ -437,11 +450,15 @@ impl russh::keys::agent::server::Agent for Willing {}
 
 /// An agent like that of Windows, with one key. It lives as long as the test.
 pub fn agent(pipe: &str) -> PublicKey {
+    agent_with(pipe, 1).remove(0)
+}
+
+/// The same with several keys, in the order in which it shows them.
+pub fn agent_with(pipe: &str, count: usize) -> Vec<PublicKey> {
     use russh::keys::agent::{client::AgentClient, server::serve};
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    let key = new_key(Algorithm::Ed25519);
-    let public = key.public_key().clone();
+    let keys: Vec<_> = (0..count).map(|_| new_key(Algorithm::Ed25519)).collect();
     let (ready_in, ready_out) = std::sync::mpsc::channel();
     let pipe = pipe.to_owned();
     std::thread::spawn(move || {
@@ -461,11 +478,14 @@ pub fn agent(pipe: &str) -> PublicKey {
             });
             tokio::spawn(serve(Box::pin(guests), Willing));
             let mut client = AgentClient::connect_named_pipe(&pipe).await.unwrap();
-            client.add_identity(&key, &[]).await.unwrap();
-            ready_in.send(()).unwrap();
+            for key in &keys {
+                client.add_identity(key, &[]).await.unwrap();
+            }
+            let held = client.request_identities().await.unwrap();
+            let held = held.iter().map(|one| one.public_key().into_owned());
+            ready_in.send(held.collect()).unwrap();
             std::future::pending::<()>().await;
         });
     });
-    ready_out.recv().unwrap();
-    public
+    ready_out.recv().unwrap()
 }

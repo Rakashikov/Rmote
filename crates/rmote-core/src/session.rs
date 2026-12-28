@@ -30,6 +30,8 @@ use crate::{Address, Error, Known, KnownHosts, Said, Secret, Shell, remote};
 
 /// Signs of life that may stay without an answer.
 const UNANSWERED: usize = 3;
+/// Until the end of a connection is known, once it shows.
+const GONE: Duration = Duration::from_millis(200);
 /// Bytes that a server may send to one terminal before it has to wait.
 const WINDOW: u32 = 1024 * 1024;
 
@@ -123,6 +125,7 @@ pub enum Question {
         user: String,
         is_again: bool,
     },
+    /// An empty answer passes over the key.
     Passphrase {
         file: PathBuf,
         is_again: bool,
@@ -134,6 +137,23 @@ pub enum Question {
         prompts: Vec<Prompt>,
         is_again: bool,
     },
+}
+
+impl Question {
+    /// Whether the same answer fits, first try or not.
+    fn is_like(&self, other: &Self) -> bool {
+        let first = |question: &Self| {
+            let mut question = question.clone();
+            match &mut question {
+                Self::Password { is_again, .. }
+                | Self::Passphrase { is_again, .. }
+                | Self::Server { is_again, .. } => *is_again = false,
+                Self::NewKey { .. } | Self::ChangedKey { .. } => {}
+            }
+            question
+        };
+        first(self) == first(other)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +207,8 @@ impl Session {
                     orders: ordered,
                     told,
                     late: None,
+                    given: None,
+                    passed: 0,
                 };
                 net.spawn(worker.run());
             }
@@ -267,6 +289,10 @@ pub(crate) struct Worker {
     told: Sender<Status>,
     /// Given when the server had already hung up. The next connection uses it.
     late: Option<(Question, Answer)>,
+    /// The last answer, until the server has said something to it.
+    pub(crate) given: Option<(Question, Answer)>,
+    /// How many keys earlier connections have tried. A server takes only a few in each.
+    pub(crate) passed: usize,
 }
 
 impl Worker {
@@ -283,6 +309,10 @@ impl Worker {
                 }
                 Err(stop) => stop,
             };
+            if !matches!(stop, Stop::Again) {
+                self.late = None;
+                self.passed = 0;
+            }
             let next = match stop {
                 Stop::Again => continue,
                 Stop::Failed(reason) if has_worked => {
@@ -375,7 +405,8 @@ impl Worker {
         server: &Server,
         question: Question,
     ) -> Result<Answer, Stop> {
-        if let Some((_, answer)) = self.late.take_if(|(asked, _)| *asked == question) {
+        self.given = None;
+        if let Some((_, answer)) = self.late.take_if(|(asked, _)| asked.is_like(&question)) {
             return Ok(answer);
         }
         let answer = self.ask(&question).await?;
@@ -384,20 +415,50 @@ impl Worker {
             return Err(Stop::Again);
         }
         self.tell(Status::SigningIn);
+        self.given = Some((question, answer.clone()));
         Ok(answer)
     }
 
-    async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<String>), Stop> {
+    async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
         self.tell(Status::Connecting);
-        let (mut server, lost) = self.open().await?;
+        let (mut server, mut lost) = self.open().await?;
         self.tell(Status::SigningIn);
-        self.sign_in(&mut server).await?;
+        let result = self.sign_in(&mut server).await;
+        let given = self.given.take();
+        if let Err(stop) = result {
+            return Err(self.why(stop, given, &mut lost).await);
+        }
         self.late = None;
+        self.passed = 0;
         Ok((server, lost))
     }
 
+    /// The library calls it a refusal, too, when the connection breaks while the server thinks.
+    async fn why(
+        &mut self,
+        stop: Stop,
+        given: Option<(Question, Answer)>,
+        lost: &mut oneshot::Receiver<Loss>,
+    ) -> Stop {
+        if matches!(stop, Stop::Closed | Stop::Again) {
+            return stop;
+        }
+        match timeout(GONE, lost).await {
+            // The connection is still there, or the server has ended it in due form.
+            Err(_) | Ok(Ok(Loss { is_said: true, .. })) => stop,
+            // It may have been gone before the answer came. An answer that was kept already has
+            // had its second chance.
+            Ok(_) if given.is_some() => {
+                self.late = given;
+                Stop::Again
+            }
+            Ok(Ok(Loss { reason, .. })) => Stop::Failed(reason),
+            Ok(Err(_)) => stop,
+        }
+    }
+
     /// Gets as far as the key of the server, and no further if it is not the right one.
-    async fn open(&mut self) -> Result<(Server, oneshot::Receiver<String>), Stop> {
+    async fn open(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
         let Address { host, port, .. } = self.address.clone();
         let known_hosts = self.settings.known_hosts.clone();
         let kinds = {
@@ -463,6 +524,8 @@ impl Worker {
             Ok(Known::Yes) => return Stop::Again,
             Err(reason) => return Stop::Refused(reason),
         };
+        // It was meant for the server with the other key.
+        self.late = None;
         match self.ask(&question).await {
             Ok(Answer::Trust) => {}
             Ok(_) => return Stop::Closed,
@@ -485,7 +548,7 @@ impl Worker {
         }
     }
 
-    async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<String>) -> Stop {
+    async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<Loss>) -> Stop {
         let server = Arc::new(server);
         self.tell(Status::Works { answers_in: None });
         let (timed, mut times) = mpsc::unbounded_channel();
@@ -498,7 +561,7 @@ impl Worker {
             tokio::select! {
                 reason = &mut lost => {
                     let gone = || format!("{} closed the connection", self.address.host);
-                    return Stop::Failed(reason.unwrap_or_else(|_| gone()));
+                    return Stop::Failed(reason.map_or_else(|_| gone(), |loss| loss.reason));
                 }
                 Some(time) = times.recv() => {
                     self.tell(Status::Works { answers_in: Some(time) });
@@ -625,6 +688,13 @@ fn words(error: &russh::Error, host: &str, port: u16) -> String {
     }
 }
 
+/// The end of a connection.
+pub(crate) struct Loss {
+    reason: String,
+    /// The server took its leave. Otherwise the network failed, or the server did.
+    is_said: bool,
+}
+
 /// The key of the server, when it is not simply the right one.
 struct Shown {
     key: PublicKey,
@@ -637,7 +707,7 @@ pub(crate) struct Ears {
     port: u16,
     known_hosts: KnownHosts,
     shown: Arc<Mutex<Option<Shown>>>,
-    lost: Option<oneshot::Sender<String>>,
+    lost: Option<oneshot::Sender<Loss>>,
 }
 
 impl client::Handler for Ears {
@@ -668,14 +738,15 @@ impl client::Handler for Ears {
         &mut self,
         reason: DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
-        let (said, result) = match reason {
+        let is_said = matches!(reason, DisconnectReason::ReceivedDisconnect(_));
+        let (reason, result) = match reason {
             DisconnectReason::ReceivedDisconnect(_) => {
                 (format!("{} closed the connection", self.host), Ok(()))
             }
             DisconnectReason::Error(error) => (words(&error, &self.host, self.port), Err(error)),
         };
         if let Some(lost) = self.lost.take() {
-            let _ = lost.send(said);
+            let _ = lost.send(Loss { reason, is_said });
         }
         result
     }

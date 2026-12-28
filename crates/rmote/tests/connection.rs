@@ -447,6 +447,25 @@ async fn every_tab_of_a_lost_connection_gets_a_new_shell(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+async fn a_tab_that_was_just_opening_comes_back_too(cx: &mut TestAppContext) {
+    let window = Fixture::open(cx).await;
+    window.befriend();
+    window.connect(cx);
+    window.prompt(cx);
+    window.server.hang_up();
+    window.server.rule(|rules| rules.holds_shells = true);
+    window.until("a shell that hangs", cx, |_| {
+        window.server.offers().contains(&"shell".to_owned())
+    });
+    window.server.rule(|rules| rules.holds_shells = false);
+    window.server.hang_up();
+    window.until("a shell", cx, |_| window.server.open_shells() == 1);
+    window.prompt(cx);
+    window.command("echo here", cx);
+    window.until_row("here", cx);
+}
+
+#[gpui_kit::test]
 async fn a_shell_that_ended_starts_again_without_a_new_sign_in(cx: &mut TestAppContext) {
     let window = Fixture::open(cx).await;
     window.befriend();

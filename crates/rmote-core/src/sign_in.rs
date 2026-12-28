@@ -29,6 +29,8 @@ use crate::{
 const KEYS: usize = 4;
 /// So many of them are left for the files, however many keys the agent has.
 const FILES: usize = 3;
+/// Wrong passphrases before a key is passed over, as with ssh.
+const PASSPHRASES: usize = 3;
 const AGENT: Duration = Duration::from_secs(3);
 const WINDOWS_AGENT: &str = r"\\.\pipe\openssh-ssh-agent";
 /// Letters of a text of the server that are shown.
@@ -53,10 +55,11 @@ impl Worker {
                 remaining_methods, ..
             } => remaining_methods,
         };
-        let (mut agent, mut keys) = if accepted.contains(&MethodKind::PublicKey) {
-            self.candidates().await?
+        let only_keys = accepted.len() == 1;
+        let (mut agent, mut keys, has_more) = if accepted.contains(&MethodKind::PublicKey) {
+            self.candidates(only_keys).await?
         } else {
-            (None, Vec::new().into_iter())
+            (None, Vec::new().into_iter(), false)
         };
         let mut has_prompts = true;
         let (mut answers, mut passwords) = (0, 0);
@@ -85,6 +88,10 @@ impl Worker {
                 let trying = server.authenticate_password(&user, password.text());
                 let tried = self.unless_closed(trying).await?;
                 tried.map_err(|error| Stop::Refused(self.words(&error)))?
+            } else if has_more && !server.is_closed() {
+                // This server has seen enough of them for one connection.
+                self.passed += KEYS;
+                return Err(Stop::Again);
             } else {
                 return Err(self.no_way_in(server, &accepted));
             };
@@ -97,6 +104,7 @@ impl Worker {
                     if server.is_closed() || remaining_methods.is_empty() {
                         return Err(self.no_way_in(server, &remaining_methods));
                     }
+                    self.given = None;
                     if partial_success {
                         // The next step is a new question, not a wrong answer.
                         (answers, passwords, has_prompts) = (0, 0, true);
@@ -121,10 +129,12 @@ impl Worker {
         })
     }
 
-    /// The keys to try, those that need no passphrase first.
+    /// The keys to try in this connection, those that need no passphrase first, and whether there
+    /// are more. With `only_keys` nothing else can help, so all of them get their turn.
     async fn candidates(
         &mut self,
-    ) -> Result<(Option<AnyAgent>, std::vec::IntoIter<Candidate>), Stop> {
+        only_keys: bool,
+    ) -> Result<(Option<AnyAgent>, std::vec::IntoIter<Candidate>, bool), Stop> {
         let agent = self.settings.agent.clone();
         let agent = self.unless_closed(open_agent(agent)).await?;
         let (agent, held) = match agent {
@@ -148,8 +158,12 @@ impl Worker {
                 .is_some_and(|key| held.iter().any(|one| is_same(one, key)))
         };
         let files: Vec<_> = files.into_iter().filter(|(_, key)| !is_held(key)).collect();
-        let room = KEYS - files.len().min(FILES);
-        let keys: Vec<_> = held
+        let room = if only_keys {
+            usize::MAX
+        } else {
+            KEYS - files.len().min(FILES)
+        };
+        let mut keys: Vec<_> = held
             .into_iter()
             .take(room)
             .map(Candidate::InAgent)
@@ -158,9 +172,11 @@ impl Worker {
                     .into_iter()
                     .map(|(path, key)| Candidate::File(path, key)),
             )
-            .take(KEYS)
+            .skip(self.passed)
             .collect();
-        Ok((agent, keys.into_iter()))
+        let has_more = only_keys && keys.len() > KEYS;
+        keys.truncate(KEYS);
+        Ok((agent, keys.into_iter(), has_more))
     }
 
     /// `None` when there was nothing to show to the server.
@@ -218,20 +234,24 @@ impl Worker {
                 return Ok(None);
             }
         }
-        let mut is_again = false;
-        loop {
+        for tried in 0..PASSPHRASES {
             let question = Question::Passphrase {
                 file: path.clone(),
-                is_again,
+                is_again: tried > 0,
             };
             let Answer::Secret(passphrase) = self.ask_beside(server, question).await? else {
                 return Err(Stop::Closed);
             };
+            if passphrase.text().is_empty() {
+                break;
+            }
             if let Ok(key) = self.unless_closed(load(&path, Some(passphrase))).await? {
                 return Ok(Some(key));
             }
-            is_again = true;
         }
+        // Forgotten. There may be another way in.
+        self.given = None;
+        Ok(None)
     }
 
     /// What an RSA key signs with. SHA-1 is not safe any more.
@@ -256,6 +276,9 @@ impl Worker {
         let mut reply = self.unless_closed(starting).await?;
         let mut was_asked = false;
         loop {
+            if reply.is_ok() && !server.is_closed() {
+                self.given = None;
+            }
             let (name, text, prompts) =
                 match reply.map_err(|error| Stop::Refused(self.words(&error)))? {
                     Reply::Success => return Ok((AuthResult::Success, was_asked)),
