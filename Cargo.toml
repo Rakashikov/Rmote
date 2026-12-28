@@ -34,6 +34,9 @@ portable-pty = "0.9.0"
 rand = "0.10"
 # Folders for tests that vanish afterwards.
 tempfile = "3"
+# Servers and settings in small files. Both are in the tree already.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2.0.21"
 # The network of SSH: one thread for all servers.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }

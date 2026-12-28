@@ -1,10 +1,13 @@
 //! Who and where: `user@host:port`, as people write it.
 
-use std::{fmt, net::Ipv6Addr, str::FromStr};
+use std::{env, fmt, net::Ipv6Addr, str::FromStr};
+
+use serde::{Deserialize, Serialize};
 
 const PORT: u16 = 22;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Address {
     pub user: Option<String>,
     pub host: String,
@@ -23,6 +26,29 @@ pub enum AddressError {
     Port,
     #[error("Of the options of ssh only -p and -l are understood")]
     Option,
+}
+
+impl TryFrom<String> for Address {
+    type Error = AddressError;
+
+    fn try_from(text: String) -> Result<Self, AddressError> {
+        text.parse()
+    }
+}
+
+impl From<Address> for String {
+    fn from(address: Address) -> Self {
+        address.to_string()
+    }
+}
+
+impl Address {
+    /// Without a name it is the one of Windows, as with ssh.
+    pub(crate) fn user_name(&self) -> String {
+        self.user
+            .clone()
+            .unwrap_or_else(|| env::var("USERNAME").unwrap_or_default().to_lowercase())
+    }
 }
 
 impl FromStr for Address {

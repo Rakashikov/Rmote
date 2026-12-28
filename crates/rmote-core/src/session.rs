@@ -194,10 +194,7 @@ impl Session {
     pub fn connect(address: Address, settings: Settings) -> (Self, Receiver<Status>) {
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
-        let user = address.user.clone().unwrap_or_else(|| {
-            // As ssh does it.
-            env::var("USERNAME").unwrap_or_default().to_lowercase()
-        });
+        let user = address.user_name();
         match net() {
             Some(net) => {
                 let worker = Worker {
