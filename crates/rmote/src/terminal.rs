@@ -38,6 +38,9 @@ struct News {
     ended: Option<Option<u32>>,
 }
 
+/// So many bytes at once go to the screen. Few of them can already keep it busy for a while.
+const PIECE: usize = 1024;
+
 /// Until the window has drawn it.
 const FIRST_SIZE: Size = Size {
     columns: 80,
@@ -48,7 +51,8 @@ const FIRST_SIZE: Size = Size {
 /// arrows, the paste and the cursor, and forgets its colours.
 const CALM: &[u8] =
     b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\
-\x1b[?1l\x1b>\x1b[?25h\x1b7\x1b[r\x1b8\x1b[0m";
+\x1b[?1l\x1b>\x1b[?25h\x1b7\x1b[?6l\x1b[r\x1b8\x1b[4l\x1b[?7h\x1b(B\x0f\x1b[0m\
+\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07";
 
 pub struct Terminal {
     program: Program,
@@ -252,7 +256,12 @@ impl Terminal {
 
     fn end(&mut self, state: State, cx: &mut Context<Self>) {
         self.state = state;
-        self.screen.lock().feed(CALM);
+        {
+            let mut screen = self.screen.lock();
+            // It may have ended in the middle of a picture. Its last words often say why.
+            screen.show_held_back();
+            screen.feed(CALM);
+        }
         self.shell = None;
         self.waiting.clear();
         cx.emit(TerminalEvent::State);
@@ -282,7 +291,7 @@ impl Reader {
         let _ = self.wake.try_send(());
     }
 
-    /// The lock is held for one piece only: the window needs it, too.
+    /// The lock is held for a small piece only: the window needs it, too.
     async fn next(&self) -> Option<Vec<ScreenEvent>> {
         let held_back = self.screen.lock().holds_back_until();
         let said = match held_back {
@@ -298,7 +307,13 @@ impl Reader {
         };
         match said {
             None => Some(self.screen.lock().show_held_back()),
-            Some(Ok(Said::Bytes(bytes))) => Some(self.screen.lock().feed(&bytes)),
+            Some(Ok(Said::Bytes(bytes))) => {
+                let mut events = Vec::new();
+                for piece in bytes.chunks(PIECE) {
+                    events.extend(self.screen.lock().feed(piece));
+                }
+                Some(events)
+            }
             Some(Ok(Said::Ended { code })) => {
                 self.news().ended = Some(code);
                 None

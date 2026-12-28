@@ -446,3 +446,171 @@ fn runs(process: u32) -> bool {
         .unwrap();
     String::from_utf8_lossy(&list.stdout).contains(&process.to_string())
 }
+
+/// Clicks into the middle of the window, so far from its top or bottom.
+fn click_at(window: &Fixture, x: f32, y: f32, cx: &mut TestAppContext) {
+    window.in_window(cx, |window, cx| {
+        let height = window.viewport_size().height;
+        let y = if y < 0. { height + px(y) } else { px(y) };
+        for event in [
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                position: point(px(x), y),
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                position: point(px(x), y),
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            window.dispatch_event(event, cx);
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn the_menu_leaves_the_keys_to_the_tab_in_sight(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    // Down once is New Tab.
+    window.in_window(cx, |window, cx| window.click("menu", cx));
+    cx.simulate_keystrokes(window.window, "down enter");
+    assert_eq!(window.view.read_with(cx, |view, _| view.count()), 2);
+    window.prompt(cx);
+    window.command("'he' + 're'", cx);
+    window.until(cx, "the answer", |rows| {
+        rows.iter().any(|row| row == "here")
+    });
+    // And twice is Close Tab.
+    window.in_window(cx, |window, cx| window.click("menu", cx));
+    cx.simulate_keystrokes(window.window, "down down enter");
+    assert_eq!(window.view.read_with(cx, |view, _| view.count()), 1);
+    window.command("echo again", cx);
+    window.until(cx, "the first tab", |rows| {
+        rows.iter().any(|row| row == "again")
+    });
+}
+
+#[gpui_kit::test]
+async fn a_click_beside_the_terminal_does_not_take_the_keys(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    // The status bar.
+    click_at(&window, 300., -8., cx);
+    window.command("echo here", cx);
+    window.until(cx, "the answer", |rows| {
+        rows.iter().any(|row| row == "here")
+    });
+    window.command("exit 3", cx);
+    window.until_state(cx, &State::Ended { code: Some(3) });
+    window.in_window(cx, |window, cx| window.click("Ended with code 3", cx));
+    cx.simulate_keystrokes(window.window, "enter");
+    assert_eq!(window.state(cx), State::Runs);
+}
+
+#[gpui_kit::test]
+async fn many_tabs_leave_room_for_the_window_controls(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    for _ in 0..19 {
+        window.in_window(cx, |window, cx| {
+            window.dispatch_action(Box::new(actions::NewTab), cx);
+        });
+    }
+    window.in_window(cx, |window, _| {
+        let width = window.viewport_size().width;
+        let controls = window.find("window-controls").bounds();
+        assert!(controls.right() <= width, "{controls:?} in {width:?}");
+        let more = window.find("shells").bounds();
+        assert!(more.right() <= controls.left(), "{more:?}");
+        // The new one is in sight.
+        let last = window.find(("tab", 19_usize)).bounds();
+        assert!(last.left() < more.left(), "{last:?}");
+    });
+}
+
+#[gpui_kit::test]
+async fn alt_f4_and_alt_space_belong_to_windows(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    for (keys, is_taken) in [("alt-f4", false), ("alt-space", false), ("alt-x", true)] {
+        let keystroke = gpui_kit::Keystroke::parse(keys).unwrap();
+        let taken = window.in_window(cx, |window, cx| {
+            let event = gpui_kit::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            };
+            let result = window.dispatch_event(gpui_kit::PlatformInput::KeyDown(event), cx);
+            !result.propagate
+        });
+        assert_eq!(taken, is_taken, "{keys}");
+    }
+}
+
+#[gpui_kit::test]
+async fn selecting_ends_with_the_button(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("echo one two three", cx);
+    window.until(cx, "the answer", |rows| {
+        rows.iter().any(|row| row == "one two three")
+    });
+    let line = window
+        .rows(cx)
+        .iter()
+        .position(|row| row == "one two three");
+    let y = theme::TITLE_BAR_HEIGHT
+        + theme::TERMINAL_TOP
+        + theme::terminal_row_height() * (line.unwrap() as f32 + 0.5);
+    let place = |x: f32| point(px(x), y);
+    window.in_window(cx, |window, cx| {
+        let down = gpui_kit::MouseDownEvent {
+            position: place(20.),
+            button: gpui_kit::MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+        // The button went up elsewhere, for example over another tab.
+        let moved = gpui_kit::MouseMoveEvent {
+            position: place(80.),
+            pressed_button: None,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui_kit::PlatformInput::MouseMove(moved), cx);
+    });
+    let selected = window.terminal(cx).update(cx, |terminal, cx| {
+        terminal.look(|screen| screen.selected_text(), cx)
+    });
+    assert_eq!(selected, None);
+}
+
+#[gpui_kit::test]
+async fn an_ended_program_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let window = Fixture::open(cmd(&[]), cx).await;
+    window.prompt(cx);
+    window.command("exit", cx);
+    // As if it had said this last: frame signs, insert mode, another colour, and half a picture.
+    window.terminal(cx).update(cx, |terminal, cx| {
+        terminal.look(
+            |screen| {
+                screen.feed(b"\x1b(0\x1b[4h\x1b]4;1;#00ff00\x07\x1b[?2026h\x1b[?1003hpanic: boom")
+            },
+            cx,
+        );
+    });
+    window.until_state(cx, &State::Ended { code: Some(0) });
+    let modes = window
+        .terminal(cx)
+        .read_with(cx, |terminal, _| terminal.modes());
+    assert_eq!(modes.mouse, Mouse::Off);
+    cx.simulate_keystrokes(window.window, "enter");
+    window.prompt(cx);
+    window.command("echo hello", cx);
+    window.until(cx, "plain letters", |rows| {
+        rows.iter().any(|row| row == "hello")
+    });
+}

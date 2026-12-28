@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     assets::IconName,
     component::{
@@ -32,6 +32,8 @@ pub struct Workspace {
     focus: FocusHandle,
     tabs: Vec<Tab>,
     active: usize,
+    /// With many tabs only some are in sight.
+    scroll: ScrollHandle,
     /// What can be started here.
     programs: Vec<Program>,
 }
@@ -56,6 +58,7 @@ impl Workspace {
             focus,
             tabs: Vec::new(),
             active: 0,
+            scroll: ScrollHandle::new(),
             programs: vec![Program::powershell()],
         };
         for program in programs {
@@ -120,11 +123,22 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix;
-        match self.tabs.get(ix) {
-            Some(tab) => tab.view.focus_handle(cx).focus(window, cx),
-            None => self.focus.focus(window, cx),
-        }
+        self.scroll.scroll_to_item(ix);
+        self.focus_active(window, cx);
+        // A menu gives the focus back to where it was opened, after it has done what it was asked
+        // for. That tab may be out of sight by now, or gone.
+        cx.defer_in(window, Self::focus_active);
         cx.notify();
+    }
+
+    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match self.tabs.get(self.active) {
+            Some(tab) => tab.view.focus_handle(cx),
+            None => self.focus.clone(),
+        };
+        if !focus.contains_focused(window, cx) {
+            focus.focus(window, cx);
+        }
     }
 
     /// To the tab so many places further, and around at the end.
@@ -215,10 +229,19 @@ impl Workspace {
             .collect();
         h_flex()
             .h_full()
+            .flex_1()
             .min_w_0()
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .children(tabs)
+            .child(
+                h_flex()
+                    .id("tabs")
+                    .h_full()
+                    .min_w_0()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(tabs),
+            )
             .child(
                 h_flex()
                     .flex_none()
@@ -319,8 +342,10 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme();
+        // The bar would grow with its tabs and push the buttons of the window out of it.
+        let bar = window.viewport_size().width - theme::TITLE_BAR_SIDES;
         let middle = match self.tabs.get(self.active) {
             Some(tab) => tab.view.clone().into_any_element(),
             None => self.render_start(cx).into_any_element(),
@@ -328,7 +353,8 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .key_context(CONTEXT)
-            .track_focus(&self.focus)
+            // Beside a tab it would take the keys with every click on the bars around it.
+            .when(self.tabs.is_empty(), |this| this.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open(Program::powershell(), window, cx);
             }))
@@ -346,8 +372,8 @@ impl Render for Workspace {
                 TitleBar::new().h(theme::TITLE_BAR_HEIGHT).child(
                     h_flex()
                         .h_full()
-                        .min_w_0()
-                        .flex_1()
+                        .flex_none()
+                        .w(bar)
                         .gap_2()
                         .child(
                             div()

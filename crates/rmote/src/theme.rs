@@ -5,7 +5,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, FontFeatures, Hsla, Pixels, WindowBounds,
+    Anchor, App, FontFeatures, Hsla, Pixels, Size, WindowBounds,
     component::{Theme, ThemeMode},
     px, rgb, rgba, size,
 };
@@ -15,6 +15,8 @@ const FONT: &str = "Geist";
 const FONT_MONO: &str = "Geist Mono";
 
 pub const TITLE_BAR_HEIGHT: Pixels = px(38.);
+/// What the title bar itself takes: its edge, also of a full screen, and the buttons of the window.
+pub const TITLE_BAR_SIDES: Pixels = px(126.);
 pub const STATUS_BAR_HEIGHT: Pixels = px(26.);
 pub const LOGO_SIZE: Pixels = px(18.);
 /// Notes beside the text. The text itself is `text_sm`.
@@ -138,6 +140,11 @@ pub fn plain_letters() -> FontFeatures {
 /// The two lines of the sign.
 pub fn sign() -> [Hsla; 2] {
     [rgb(ACCENT).into(), rgb(ROSE).into()]
+}
+
+/// A long history does not survive a very narrow window: its lines become too many.
+pub fn window_least() -> Size<Pixels> {
+    size(px(640.), px(400.))
 }
 
 /// Where the window opens.

@@ -35,6 +35,8 @@ tempfile = "3"
 thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# How many cells a letter takes. The same version as in alacritty_terminal.
+unicode-width = "0.2"
 
 # The icon and the version inside the .exe. Only for the build, and in the tree already.
 embed-resource = "3"

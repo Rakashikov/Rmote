@@ -20,10 +20,14 @@ use alacritty_terminal::{
     vte::ansi::{self, Color, NamedColor, Processor, Rgb},
 };
 
+use crate::limits::{Commands, Limited};
 use crate::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
 
 /// Lines that are kept above the screen.
 const HISTORY: usize = 10_000;
+
+/// What the limits are counted for.
+const PIECE: usize = 1024;
 
 /// What programs are told when they ask for the colours of the terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +121,7 @@ pub struct Screen {
     term: Term<Ear>,
     ear: Ear,
     parser: Processor,
+    commands: Commands,
     size: Size,
     colors: Colors,
 }
@@ -134,6 +139,7 @@ impl Screen {
             term: Term::new(config, &size, ear.clone()),
             ear,
             parser: Processor::new(),
+            commands: Commands::default(),
             size,
             colors,
         }
@@ -141,7 +147,17 @@ impl Screen {
 
     /// The bytes may end anywhere, also inside a letter.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ScreenEvent> {
-        self.parser.advance(&mut self.term, bytes);
+        let Self {
+            term,
+            parser,
+            commands,
+            ..
+        } = self;
+        for piece in bytes.chunks(PIECE) {
+            commands.filter(piece, |piece| {
+                parser.advance(&mut Limited::new(term, piece.len()), piece);
+            });
+        }
         self.heard()
     }
 
@@ -152,7 +168,9 @@ impl Screen {
 
     /// The picture was not finished in time: shows what there is.
     pub fn show_held_back(&mut self) -> Vec<ScreenEvent> {
-        self.parser.stop_sync(&mut self.term);
+        let held_back = self.parser.sync_bytes_count();
+        self.parser
+            .stop_sync(&mut Limited::new(&mut self.term, held_back));
         self.heard()
     }
 
@@ -516,6 +534,39 @@ mod tests {
                 ("c", Ink::Foreground)
             ]
         );
+    }
+
+    #[test]
+    fn marks_do_not_pile_up_on_one_letter() {
+        let mut screen = screen();
+        let marks = "\u{301}".repeat(100_000);
+        screen.feed(format!("e{marks}か{marks}\x1b[2;20Hz{marks}").as_bytes());
+        let length = |line: usize| screen.snapshot().rows[line].text().trim().chars().count();
+        assert_eq!((length(0), length(1)), (2 * 17, 17));
+        // Families of emoji stay whole.
+        let family = "👩\u{200d}👩\u{200d}👧";
+        screen.feed(format!("\x1b[3;1H{family}").as_bytes());
+        assert!(rows(&screen)[2].contains("👩\u{200d}"));
+    }
+
+    #[test]
+    fn repeating_without_end_does_not_keep_the_screen_busy() {
+        let mut screen = screen();
+        // Without a limit this is enough for the whole past.
+        screen.feed(&[b"x".as_slice(), &b"\x1b[65535b".repeat(5)].concat());
+        let lines = screen.snapshot().history;
+        assert!(lines < 5_000, "{lines}");
+        // One that a program may well ask for.
+        screen.feed(b"\x1b[2J\x1b[Hab\x1b[5b");
+        assert_eq!(rows(&screen)[0], "abbbbbb");
+    }
+
+    #[test]
+    fn long_titles_are_cut() {
+        let mut screen = screen();
+        let title = "x".repeat(100_000);
+        let events = screen.feed(format!("\x1b]0;{title}\x07").as_bytes());
+        assert_eq!(events, [ScreenEvent::Title(Some("x".repeat(256)))]);
     }
 
     #[test]

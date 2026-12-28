@@ -103,6 +103,13 @@ impl TerminalView {
             }
             return;
         }
+        // Closing the window, and its menu.
+        if keystroke.modifiers.alt
+            && !keystroke.modifiers.control
+            && matches!(&*keystroke.key, "f4" | "space")
+        {
+            return;
+        }
         let key = Key {
             name: &keystroke.key,
             text: keystroke.key_char.as_deref(),
@@ -319,6 +326,10 @@ impl TerminalView {
         let Some(spot) = self.spot(event.position, cx) else {
             return;
         };
+        // It went up where the terminal could not see it.
+        if event.pressed_button.is_none() {
+            self.pressed = None;
+        }
         let button = match self.pressed {
             Some(Pressed::Selects) => {
                 let beyond = if event.position.y < bounds.top() {
