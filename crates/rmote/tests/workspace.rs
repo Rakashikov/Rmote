@@ -475,21 +475,18 @@ fn click_at(window: &Fixture, x: f32, y: f32, cx: &mut TestAppContext) {
 async fn the_menu_leaves_the_keys_to_the_tab_in_sight(cx: &mut TestAppContext) {
     let window = Fixture::open(cmd(&[]), cx).await;
     window.prompt(cx);
-    // Down once is New Tab.
-    window.in_window(cx, |window, cx| window.click("menu", cx));
-    cx.simulate_keystrokes(window.window, "down enter");
+    // Down twice is New Terminal Here.
+    window.in_window(cx, |window, cx| window.within(0_usize).click("menu", cx));
+    cx.simulate_keystrokes(window.window, "down down enter");
     assert_eq!(window.view.read_with(cx, |view, _| view.count()), 2);
     window.prompt(cx);
     window.command("'he' + 're'", cx);
     window.until(cx, "the answer", |rows| {
         rows.iter().any(|row| row == "here")
     });
-    // And eight times is Close Tab.
-    window.in_window(cx, |window, cx| window.click("menu", cx));
-    cx.simulate_keystrokes(
-        window.window,
-        "down down down down down down down down enter",
-    );
+    // And six times is Close Tab.
+    window.in_window(cx, |window, cx| window.within(0_usize).click("menu", cx));
+    cx.simulate_keystrokes(window.window, "down down down down down down enter");
     assert_eq!(window.view.read_with(cx, |view, _| view.count()), 1);
     window.command("echo again", cx);
     window.until(cx, "the first tab", |rows| {

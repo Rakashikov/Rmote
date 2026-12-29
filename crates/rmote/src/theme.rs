@@ -27,7 +27,7 @@ pub const LOGO_SIZE: Pixels = px(18.);
 /// Notes beside the text. The text itself is `text_sm`.
 pub const SMALL_TEXT: Pixels = px(12.);
 /// Fits the menus of `actions::init`. The menu bar scrolls, so it has no width of its own.
-pub const MENU_BAR_WIDTH: Pixels = px(52.);
+pub const MENU_BAR_WIDTH: Pixels = px(300.);
 pub const TAB_WIDTH: Pixels = px(164.);
 /// With many tabs in a small window.
 pub const TAB_LEAST: Pixels = px(72.);
@@ -42,6 +42,8 @@ pub const CONTROL_HEIGHT: Pixels = px(32.);
 pub const SEARCH_WIDTH: Pixels = px(308.);
 /// Buttons in a narrower window have no words.
 pub const WORDS_WIDTH: Pixels = px(860.);
+/// From here on the buttons below the title have words.
+pub const TOOLBAR_WORDS: Pixels = px(1180.);
 pub const SIDEBAR_WIDTH: Pixels = px(232.);
 pub const SIDEBAR_LEAST: Pixels = px(160.);
 pub const SIDEBAR_MOST: Pixels = px(420.);

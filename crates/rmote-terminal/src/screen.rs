@@ -286,6 +286,19 @@ impl Screen {
         }
     }
 
+    /// Also what has left the screen at the top.
+    pub fn select_all(&mut self) {
+        let grid = self.term.grid();
+        let (first, last) = (grid.topmost_line(), grid.bottommost_line());
+        let mut all = Selection::new(
+            SelectionType::Simple,
+            Point::new(first, Column(0)),
+            Side::Left,
+        );
+        all.update(Point::new(last, grid.last_column()), Side::Right);
+        self.term.selection = Some(all);
+    }
+
     pub fn clear_selection(&mut self) {
         self.term.selection = None;
     }

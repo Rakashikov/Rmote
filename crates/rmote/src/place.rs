@@ -13,6 +13,7 @@ pub struct Place {
     /// The width of the list of servers.
     pub sidebar: Option<f32>,
     pub files_hidden: bool,
+    pub servers_hidden: bool,
     /// The width of the files of a server.
     pub files_width: Option<f32>,
     /// Where downloads go.

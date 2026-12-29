@@ -9,7 +9,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme as _, StyledExt as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         tooltip::Tooltip,
     },
@@ -29,6 +29,33 @@ pub fn icon(id: impl Into<ElementId>) -> Button {
 /// A quiet button in a bar: only its icon and word, until the mouse is over it.
 pub fn tool(id: impl Into<ElementId>) -> Button {
     Button::new(id).ghost().h(theme::CONTROL_HEIGHT).px_2p5()
+}
+
+/// A button that does something, but is not what most people want next.
+pub fn action(id: impl Into<ElementId>) -> Button {
+    Button::new(id).secondary().h(theme::CONTROL_HEIGHT).px_3()
+}
+
+/// The next step. One at a time on the screen.
+pub fn main_action(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .primary()
+        .h(theme::CONTROL_HEIGHT)
+        .px_3()
+        .font_semibold()
+}
+
+/// Lights a button up: it is switched on.
+pub fn lit(button: Button, cx: &App) -> Button {
+    // A variant of its own: the mouse makes it brighter, and does not turn it grey.
+    let (color, words) = (cx.theme().primary, cx.theme().link);
+    let look = ButtonCustomVariant::new(cx)
+        // The variant shows a fifth of this one, and the other two as they are.
+        .color(color)
+        .hover(color.opacity(0.28))
+        .active(color.opacity(0.32))
+        .foreground(words);
+    button.custom(look)
 }
 
 /// What is behind a name, when it is not the usual terminal on a server.

@@ -177,6 +177,11 @@ impl FilePanel {
         picked.filter_map(|ix| self.items.get(*ix)).collect()
     }
 
+    /// Something can be done with them now.
+    pub(crate) fn is_ready(&self, cx: &App) -> bool {
+        self.files.is_some() && self.works(cx)
+    }
+
     fn works(&self, cx: &App) -> bool {
         self.connection.read(cx).works()
     }
@@ -475,7 +480,7 @@ impl FilePanel {
         file_questions::name("Rename", "Rename", &before, &view, then, window, cx);
     }
 
-    fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = self.path.clone() else {
             return;
         };

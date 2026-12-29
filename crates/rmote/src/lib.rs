@@ -9,6 +9,7 @@ mod file_kind;
 pub mod file_panel;
 mod file_questions;
 mod find_bar;
+mod help;
 mod intro;
 pub mod keeper;
 pub mod library;

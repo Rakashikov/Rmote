@@ -1,6 +1,8 @@
 //! What the user can ask for, shared by menu, button and shortcut.
 
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, NoAction, actions, component::GlobalState};
+use gpui_kit::{
+    Action, App, KeyBinding, Menu, MenuItem, NoAction, actions, component::GlobalState,
+};
 
 /// The key context of the whole window.
 pub const CONTEXT: &str = "RMote";
@@ -63,14 +65,33 @@ actions!(
         Duplicate,
         CloseTab,
         NextTab,
-        PreviousTab
+        PreviousTab,
+        SelectAll,
+        ToggleServers,
+        LargerText,
+        SmallerText,
+        ToggleFullScreen,
+        Connect,
+        Reconnect,
+        Disconnect,
+        OpenFiles,
+        EditServer,
+        CopyAddress,
+        MakeShortcut,
+        UploadFiles,
+        UploadFolder,
+        DownloadFiles,
+        NewFolder,
+        ShowShortcuts,
+        OpenSettingsFolder,
+        About
     ]
 );
 
 pub fn init(cx: &mut App) {
     // The window would move the focus with these, copy, or search.
     cx.bind_keys(
-        ["tab", "shift-tab", "ctrl-c", "ctrl-k"]
+        ["tab", "shift-tab", "ctrl-c", "ctrl-k", "ctrl-n"]
             .map(|keys| KeyBinding::new(keys, NoAction, Some(TERMINAL))),
     );
     let here = Some(TERMINAL);
@@ -90,6 +111,12 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", ShowPalette, window),
         KeyBinding::new("ctrl-shift-k", ShowPalette, window),
+        KeyBinding::new("ctrl-n", NewConnection, window),
+        KeyBinding::new("ctrl-shift-b", ToggleServers, window),
+        KeyBinding::new("ctrl-=", LargerText, window),
+        KeyBinding::new("ctrl-+", LargerText, window),
+        KeyBinding::new("ctrl--", SmallerText, window),
+        KeyBinding::new("f11", ToggleFullScreen, window),
         KeyBinding::new("ctrl-shift-p", ShowPasswords, window),
         KeyBinding::new("ctrl-,", ShowSettings, window),
         KeyBinding::new("ctrl-shift-t", NewTab, window),
@@ -130,24 +157,118 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f5", FileRefresh, Some("FilePath > Input")),
         KeyBinding::new("escape", FilesLeave, Some("FilePath > Input")),
     ]);
-    // The menu bar inside the window reads the first list, a system menu bar the second.
-    let owned = menus().into_iter().map(Menu::owned).collect();
-    GlobalState::global_mut(cx).set_app_menus(owned);
-    cx.set_menus(menus());
+    set_menus(&Reach::default(), cx);
 }
 
-fn menus() -> [Menu; 1] {
-    [Menu::new("File").items([
-        MenuItem::action("New Tab", NewTab),
-        MenuItem::action("Quick Connect", QuickConnect),
-        MenuItem::action("New Connection…", NewConnection),
-        MenuItem::action("Find Host or Command", ShowPalette),
-        MenuItem::action("Passwords…", ShowPasswords),
-        MenuItem::action("Settings…", ShowSettings),
-        MenuItem::separator(),
-        MenuItem::action("Duplicate Tab", Duplicate),
-        MenuItem::action("Close Tab", CloseTab),
-        MenuItem::separator(),
-        MenuItem::action("Quit", Quit),
-    ])]
+/// What there is to do something with. The entries of menus that would do nothing are grey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    pub has_tab: bool,
+    /// Files alone have none.
+    pub has_terminal: bool,
+    pub is_remote: bool,
+    /// Nobody is connected, and nobody tries.
+    pub is_over: bool,
+    /// The server is in the list.
+    pub is_listed: bool,
+    /// The files of the server can be used now.
+    pub has_files: bool,
+    pub has_picked: bool,
+    pub shows_servers: bool,
+    pub can_hide_files: bool,
+    pub shows_files: bool,
+    pub is_full: bool,
+}
+
+impl Default for Reach {
+    /// The start page.
+    fn default() -> Self {
+        Self {
+            has_tab: false,
+            has_terminal: false,
+            is_remote: false,
+            is_over: false,
+            is_listed: false,
+            has_files: false,
+            has_picked: false,
+            shows_servers: true,
+            can_hide_files: false,
+            shows_files: true,
+            is_full: false,
+        }
+    }
+}
+
+pub fn set_menus(reach: &Reach, cx: &mut App) {
+    // The menu bar inside the window reads the first list, a system menu bar the second.
+    let owned = menus(reach).into_iter().map(Menu::owned).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned);
+    cx.set_menus(menus(reach));
+}
+
+pub fn menus(reach: &Reach) -> [Menu; 6] {
+    fn when(is_possible: bool, name: &'static str, action: impl Action) -> MenuItem {
+        MenuItem::action(name, action).disabled(!is_possible)
+    }
+    let line = MenuItem::separator;
+    let (tab, terminal, remote) = (reach.has_tab, reach.has_terminal, reach.is_remote);
+    [
+        Menu::new("File").items([
+            MenuItem::action("New Connection…", NewConnection),
+            MenuItem::action("New Terminal Here", NewTab),
+            MenuItem::action("Start Page", QuickConnect),
+            line(),
+            MenuItem::action("Passwords…", ShowPasswords),
+            MenuItem::action("Settings…", ShowSettings),
+            line(),
+            when(tab, "Close Tab", CloseTab),
+            MenuItem::action("Quit", Quit),
+        ]),
+        Menu::new("Edit").items([
+            when(terminal, "Copy", Copy),
+            when(terminal, "Paste", Paste),
+            when(terminal, "Select All", SelectAll),
+            line(),
+            when(terminal, "Find in Terminal", Find),
+            MenuItem::action("Find Host or Command", ShowPalette),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Servers", ToggleServers).checked(reach.shows_servers),
+            when(reach.can_hide_files, "Files", ToggleFiles)
+                .checked(reach.can_hide_files && reach.shows_files),
+            line(),
+            MenuItem::action("Larger Text", LargerText),
+            MenuItem::action("Smaller Text", SmallerText),
+            MenuItem::action("Full Screen", ToggleFullScreen).checked(reach.is_full),
+            line(),
+            when(tab, "Next Tab", NextTab),
+            when(tab, "Previous Tab", PreviousTab),
+        ]),
+        Menu::new("Server").items([
+            when(remote && reach.is_over, "Connect", Connect),
+            when(remote, "Reconnect", Reconnect),
+            when(remote && !reach.is_over, "Disconnect", Disconnect),
+            line(),
+            when(tab, "Duplicate Tab", Duplicate),
+            when(remote && terminal, "Open Its Files Only (SFTP)", OpenFiles),
+            line(),
+            when(reach.is_listed, "Edit…", EditServer),
+            when(remote, "Copy Address", CopyAddress),
+            when(reach.is_listed, "Create Desktop Shortcut", MakeShortcut),
+        ]),
+        Menu::new("Files").items([
+            when(reach.has_files, "Upload Files…", UploadFiles),
+            when(reach.has_files, "Upload Folder…", UploadFolder),
+            when(reach.has_picked, "Download", DownloadFiles),
+            line(),
+            when(reach.has_files, "New Folder…", NewFolder),
+            when(reach.has_files, "Refresh", FileRefresh),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+            MenuItem::action("Open the Settings Folder", OpenSettingsFolder),
+            line(),
+            MenuItem::action("About RMote", About),
+        ]),
+    ]
 }

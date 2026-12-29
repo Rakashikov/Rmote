@@ -297,6 +297,15 @@ impl Connection {
         }
     }
 
+    /// Until the user wants it again.
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {
+            session.close();
+            self.is_expected = true;
+            self.hear(Status::Closed, cx);
+        }
+    }
+
     /// Also when it still works, or seems to.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {

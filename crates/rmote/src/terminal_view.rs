@@ -17,8 +17,8 @@ use gpui_kit::{
 };
 use rmote_core::Scheme;
 use rmote_terminal::{
-    Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Size, Snapshot, Spot,
-    Style, paste, paste_starts_commands, point as mouse, press,
+    Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Screen, Size, Snapshot,
+    Spot, Style, paste, paste_starts_commands, point as mouse, press,
 };
 
 use crate::{
@@ -184,7 +184,14 @@ impl TerminalView {
         )
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.look(Screen::select_all, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.terminal.update(cx, |terminal, cx| {
             terminal.look(|screen| screen.selected_text(), cx)
         });
@@ -193,7 +200,7 @@ impl TerminalView {
         }
     }
 
-    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         let (bar, _) = self.find.get_or_insert_with(|| {
             let bar = cx.new(|cx| FindBar::new(self.terminal.clone(), window, cx));
             let closed = cx.subscribe_in(&bar, window, |this, _, _: &Closed, window, cx| {
@@ -207,7 +214,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return;

@@ -21,6 +21,8 @@ pub struct Kept {
     pub place: Place,
     pub(crate) choices_store: Option<Store<Choices>>,
     pub choices: Choices,
+    /// Where all of it is.
+    pub(crate) folder: Option<PathBuf>,
     /// Where shortcuts go. `None` when nobody knows.
     pub desktop: Option<PathBuf>,
 }
@@ -39,6 +41,7 @@ impl Kept {
             places: Some(places),
             hosts: store.read(),
             store: Some(store),
+            folder: Some(folder.to_owned()),
             desktop: None,
         }
     }
@@ -60,6 +63,7 @@ impl Kept {
             place: Place::default(),
             choices_store: None,
             choices: Choices::default(),
+            folder: None,
             desktop: None,
         }
     }

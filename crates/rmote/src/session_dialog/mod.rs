@@ -42,7 +42,7 @@ pub(crate) use terminal::FONTS;
 use who::Fresh;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Ssh,
     Sftp,
     Wsl,
@@ -182,6 +182,14 @@ pub fn add(
     open(None, address, workspace.clone(), window, cx);
 }
 
+/// Something of this kind, without an address yet.
+pub(crate) fn add_as(kind: Kind, workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let workspace = workspace.clone();
+    window.defer(cx, move |window, cx| {
+        show(None, None, kind, &workspace, window, cx);
+    });
+}
+
 pub fn edit(host: Host, workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     let address = host.is_server().then(|| host.address.clone());
     open(Some(host), address, workspace.clone(), window, cx);
@@ -196,19 +204,26 @@ fn open(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        show(before, address, &workspace, window, cx)
+        show(before, address, Kind::Ssh, &workspace, window, cx)
     });
 }
 
 fn show(
     before: Option<Host>,
     address: Option<Address>,
+    kind: Kind,
     workspace: &Entity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let is_new = before.is_none();
-    let form = cx.new(|cx| SessionForm::new(before, address, workspace, window, cx));
+    let form = cx.new(|cx| {
+        let mut form = SessionForm::new(before, address, workspace, window, cx);
+        if is_new {
+            form.become_a(kind);
+        }
+        form
+    });
     let first = form.read(cx).fields.host.clone();
     let workspace = workspace.clone();
     window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -400,6 +415,13 @@ impl SessionForm {
             wrong: None,
             entrance: Entrance::default(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn become_a(&mut self, kind: Kind) {
+        self.kind = kind;
+        if !kind.parts().contains(&self.part) {
+            self.part = kind.parts()[0];
         }
     }
 
@@ -641,18 +663,18 @@ impl Render for SessionForm {
             Part::Network => self.render_network(cx),
             Part::Bookmark => self.render_bookmark(cx),
         };
-        let set = |this: &mut Self, kind: Kind| {
-            this.kind = kind;
-            if !kind.parts().contains(&this.part) {
-                this.part = kind.parts()[0];
-            }
-        };
         v_flex()
             .id("session form")
             .test_support()
             .gap_4()
             .text_sm()
-            .child(Self::choose("kind", Kind::ALL, self.kind, set, cx))
+            .child(Self::choose(
+                "kind",
+                Kind::ALL,
+                self.kind,
+                Self::become_a,
+                cx,
+            ))
             .child(self.render_main(cx))
             .child(self.render_road(cx))
             .child(self.render_parts(cx))

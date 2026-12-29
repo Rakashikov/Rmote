@@ -38,7 +38,7 @@ use rmote_core::{
 use crate::{
     actions::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        Quit, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
+        Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
@@ -65,8 +65,16 @@ use crate::{
     wire::wire,
 };
 
+mod commands;
+
 pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
+    reach: Reach,
+    /// Where RMote keeps its files.
+    folder: Option<PathBuf>,
+    /// The last tabs that were closed.
+    closed: Vec<TabPlace>,
+    servers_hidden: bool,
     /// Has the keys beside the field of the start page.
     focus: FocusHandle,
     /// Where to find servers and keys. `None` on a computer without a home folder.
@@ -130,6 +138,8 @@ pub struct Workspace {
 #[derive(Clone)]
 enum End {
     Tab(Entity<Terminal>),
+    /// The tabs on it stay.
+    Connection(Entity<Connection>),
     Window,
     Program,
 }
@@ -196,6 +206,7 @@ impl Workspace {
         let (places, place) = (kept.places.clone(), kept.place.clone());
         settings::begin(kept.choices.clone(), kept.choices_store.clone(), cx);
         let kept_desktop = kept.desktop.clone();
+        let kept_folder = kept.folder.clone();
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let keys = settings.as_ref().map(|settings| settings.keys.clone());
         let vault = vault.unwrap_or_else(Vault::in_memory);
@@ -306,6 +317,10 @@ impl Workspace {
         });
         let mut this = Self {
             menu_bar: AppMenuBar::new(cx),
+            reach: Reach::default(),
+            folder: kept_folder,
+            closed: Vec::new(),
+            servers_hidden: place.servers_hidden,
             focus,
             settings,
             library,
@@ -348,6 +363,8 @@ impl Workspace {
         });
         if settings::get(cx).reopens {
             this.restore(place, window, cx);
+        } else {
+            this.closed = place.tabs;
         }
         motion::touch(cx);
         this.focus_active(window, cx);
@@ -387,9 +404,9 @@ impl Workspace {
         Some((Source::Server(connection), None))
     }
 
-    /// Where the user is now.
-    fn place(&self, cx: &App) -> Place {
-        let tab = |tab: &Tab| match tab.terminal.read(cx).source() {
+    /// What opens it again.
+    fn place_of(&self, tab: &Tab, cx: &App) -> TabPlace {
+        match tab.terminal.read(cx).source() {
             Source::Program(program) => {
                 let hosts = self.library.read(cx).hosts();
                 let system = tab.system.filter(|id| hosts.host(*id).is_some());
@@ -404,7 +421,11 @@ impl Workspace {
                     TabPlace::Host,
                 )
             }
-        };
+        }
+    }
+
+    /// Where the user is now.
+    fn place(&self, cx: &App) -> Place {
         // Nothing before the first drawing.
         let sidebar = self.columns.read(cx).sizes().first().copied();
         let files = self.file_columns.read(cx).sizes().get(1).copied();
@@ -412,10 +433,11 @@ impl Workspace {
             window: self.window_place,
             sidebar: sidebar.map(f32::from).or(self.place.sidebar),
             files_hidden: self.files_hidden,
+            servers_hidden: self.servers_hidden,
             downloads: self.downloads.read(cx).0.clone(),
             files_width: files.map(f32::from).or(self.place.files_width),
             closed_folders: self.sidebar.read(cx).closed().clone(),
-            tabs: self.tabs.iter().map(tab).collect(),
+            tabs: self.tabs.iter().map(|tab| self.place_of(tab, cx)).collect(),
             active: self.active,
         }
     }
@@ -626,7 +648,7 @@ impl Workspace {
         }
     }
 
-    fn make_shortcut(&self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn make_shortcut(&self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
         let (folder, name, id) = (self.desktop.clone(), host.name.clone(), host.id);
         let making = cx.background_executor().spawn(async move {
             let unknown = || io::Error::other("Windows does not say where the desktop is");
@@ -830,7 +852,7 @@ impl Workspace {
     }
 
     /// The colour of the folder that the server is in.
-    fn color_of(&self, connection: &Connection, cx: &App) -> Hsla {
+    pub(crate) fn color_of(&self, connection: &Connection, cx: &App) -> Hsla {
         let hosts = self.library.read(cx).hosts();
         let host = connection.host().and_then(|id| self.host(id, cx));
         theme::folder(host.and_then(|host| hosts.color(host)))
@@ -1353,6 +1375,7 @@ impl Workspace {
     fn ended_by(&self, end: &End, cx: &App) -> Vec<Entity<Connection>> {
         let is_ended = |tab: &&Tab| match end {
             End::Tab(terminal) => tab.terminal == *terminal,
+            End::Connection(connection) => tab.connection(cx) == Some(connection),
             End::Window | End::Program => true,
         };
         let connections = self.tabs.iter().filter(is_ended);
@@ -1429,6 +1452,9 @@ impl Workspace {
                 drop(connections);
                 match end {
                     End::Tab(_) => {}
+                    End::Connection(connection) => {
+                        connection.update(cx, Connection::disconnect);
+                    }
                     End::Window => window.remove_window(),
                     End::Program => cx.quit(),
                 }
@@ -1438,7 +1464,11 @@ impl Workspace {
     }
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self.tabs.get(ix).map(|tab| self.place_of(tab, cx));
         self.tabs.remove(ix);
+        if let Some(closed) = closed {
+            self.keep_closed(closed);
+        }
         // The neighbour comes into sight, or the same tab stays there.
         let is_before = ix < self.active;
         let active = self.active - usize::from(is_before);
@@ -2064,6 +2094,7 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         effects::forget_places();
+        self.follow_reach(window, cx);
         self.arriving.update(self.is_on_start(), window, cx);
         let colors = cx.theme();
         // The bar would grow with its tabs and push the buttons of the window out of it.
@@ -2094,7 +2125,7 @@ impl Render for Workspace {
                 .into_any_element(),
             None => middle,
         };
-        v_flex()
+        self.listen(v_flex(), cx)
             .size_full()
             .key_context(CONTEXT)
             // Beside a tab it would take the keys with every click on the bars around it.
@@ -2110,9 +2141,6 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 this.show_settings(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
-                this.add_host(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
                 this.show_palette(window, cx);
@@ -2167,8 +2195,11 @@ impl Render for Workspace {
                 ),
             )
             .child(self.render_toolbar(window, cx))
-            .child(
-                div().flex_1().min_h_0().child(
+            .child(div().flex_1().min_h_0().map(|place| {
+                if self.servers_hidden {
+                    return place.child(middle);
+                }
+                place.child(
                     h_resizable("columns")
                         .with_state(&self.columns)
                         .child(
@@ -2179,8 +2210,8 @@ impl Render for Workspace {
                                 .child(self.sidebar.clone()),
                         )
                         .child(resizable_panel().child(middle)),
-                ),
-            )
+                )
+            }))
             .child(self.render_status(cx))
             .child(self.effects.clone())
             .child(self.intro.clone())

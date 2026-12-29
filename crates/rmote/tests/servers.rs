@@ -13,6 +13,7 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rmote::{
+    actions::NewConnection,
     place::{Place, TabPlace, WindowPlace},
     theme,
 };
@@ -806,7 +807,8 @@ async fn a_question_does_not_come_between_a_dialog_and_its_keys(cx: &mut TestApp
     let (view, id) = (window.view.clone(), web.id);
     window.in_window(cx, |window, cx| {
         view.update(cx, |view, cx| view.open_host(id, window, cx));
-        window.click("new connection", cx);
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(NewConnection), cx);
     });
     window.until_seen("host", cx);
     window.until("the question", cx, |cx| {
