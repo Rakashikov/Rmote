@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     sync::{Arc, Weak},
     time::Duration,
@@ -13,10 +13,12 @@ use russh_sftp::{
     protocol::{FileAttributes, FileType, StatusCode},
 };
 use thiserror::Error;
-use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
+use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 
 use crate::{
-    RemotePath, remote,
+    RemotePath,
+    file_work::answer,
+    remote,
     session::{Aborted, Server, aside, net},
     shown,
 };
@@ -27,6 +29,11 @@ const AT_ONCE: usize = 32;
 const COUNTED: u64 = 100_000;
 /// A longer list of users is not read.
 const PEOPLE: u64 = 1024 * 1024;
+/// A group of a company may name thousands of members.
+const TOLD: usize = 256 * 1024;
+/// So many numbers are asked about at once, and so long. Then they stay numbers.
+const STRANGERS: usize = 100;
+const ASKING: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FileError {
@@ -115,7 +122,8 @@ pub struct Files {
     pub(crate) sftp: Arc<SftpSession>,
     /// It must be able to end while somebody still looks.
     pub(crate) server: Weak<Server>,
-    people: Arc<OnceCell<People>>,
+    /// `None` until the first folder.
+    people: Arc<Mutex<Option<People>>>,
 }
 
 /// The names behind the numbers of users and groups.
@@ -126,10 +134,47 @@ struct People {
 }
 
 impl People {
+    /// A company keeps its people elsewhere, and only the server itself can ask there.
+    async fn ask(&mut self, items: &[Item], server: &Weak<Server>) {
+        let users = items.iter().map(|item| &item.owner);
+        let groups = items.iter().map(|item| &item.group);
+        tokio::join!(
+            learn(&mut self.users, users, "passwd", server),
+            learn(&mut self.groups, groups, "group", server),
+        );
+    }
+
     async fn read(sftp: &SftpSession) -> Self {
         let (users, groups) =
             tokio::join!(names_in(sftp, "/etc/passwd"), names_in(sftp, "/etc/group"));
         Self { users, groups }
+    }
+}
+
+async fn learn<'a>(
+    known: &mut HashMap<u32, String>,
+    seen: impl Iterator<Item = &'a Option<String>>,
+    list: &str,
+    server: &Weak<Server>,
+) {
+    let numbers = seen.filter_map(|number| number.as_ref()?.parse().ok());
+    let strangers: BTreeSet<u32> = numbers.filter(|it| !known.contains_key(it)).collect();
+    let strangers: Vec<_> = strangers.into_iter().take(STRANGERS).collect();
+    if strangers.is_empty() {
+        return;
+    }
+    let numbers: Vec<_> = strangers.iter().map(ToString::to_string).collect();
+    let command = format!("getent {list} {}", numbers.join(" "));
+    // It also ends badly when only one of them is unknown.
+    let asking = answer(server, command.into_bytes(), TOLD);
+    let told = match timeout(ASKING, asking).await {
+        Ok(Ok((_, said))) => named(&said),
+        _ => HashMap::new(),
+    };
+    for number in strangers {
+        let name = told.get(&number).cloned();
+        // Nobody is asked about twice.
+        known.insert(number, name.unwrap_or_else(|| number.to_string()));
     }
 }
 
@@ -149,6 +194,8 @@ fn named(text: &[u8]) -> HashMap<u32, String> {
         let mut parts = line.split(|byte| *byte == b':');
         let (name, number) = (parts.next()?, parts.nth(1)?);
         let number = std::str::from_utf8(number).ok()?.parse().ok()?;
+        // Without what follows, the number may be cut off.
+        parts.next()?;
         Some((number, shown(name)))
     });
     // The first one counts, as on the server.
@@ -188,8 +235,12 @@ impl Files {
         {
             return;
         }
-        let read = || People::read(&self.sftp);
-        let people = self.people.get_or_init(read).await;
+        let mut people = self.people.lock().await;
+        if people.is_none() {
+            *people = Some(People::read(&self.sftp).await);
+        }
+        let Some(people) = &mut *people else { return };
+        people.ask(items, &self.server).await;
         let name = |known: &HashMap<u32, String>, who: &mut Option<String>| {
             let number = who.as_ref().and_then(|number| number.parse().ok());
             if let Some(name) = number.and_then(|number| known.get(&number)) {

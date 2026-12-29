@@ -65,6 +65,8 @@ struct Inner {
     quirks: Quirks,
     sessions: usize,
     written: usize,
+    /// People that no file names: `passwd`, and the line about one.
+    directory: Vec<(&'static str, String)>,
 }
 
 /// The same files for everyone who has a clone.
@@ -113,6 +115,11 @@ impl Tree {
         inner.nodes.get_mut(path.as_ref()).unwrap().owner = Some((user, group));
     }
 
+    /// As a company keeps its people: only `getent` finds them.
+    pub fn know(&self, list: &'static str, line: &str) {
+        self.lock().directory.push((list, line.to_owned()));
+    }
+
     /// Like somebody else who works there.
     pub fn rewrite(&self, path: impl AsRef<[u8]>, content: &[u8]) {
         let mut inner = self.lock();
@@ -123,6 +130,9 @@ impl Tree {
 
     /// What `cp`, `mv` and `tar` would do. Tells how it ended, and what it says.
     pub fn run(&self, command: &[u8]) -> Option<(u32, Vec<u8>)> {
+        if let Some(asked) = command.strip_prefix(b"getent ") {
+            return Some(self.lock().tell(&String::from_utf8_lossy(asked)));
+        }
         let is_known = [&b"cp "[..], b"mv ", b"tar "];
         if !is_known.iter().any(|it| command.starts_with(it)) {
             return None;
@@ -210,6 +220,22 @@ impl Tree {
 }
 
 /// As a shell takes a line apart, with single quotes only.
+impl Inner {
+    /// Those it knows, and 2 when one is missing.
+    fn tell(&self, asked: &str) -> (u32, Vec<u8>) {
+        let mut words = asked.split(' ');
+        let list = words.next().unwrap();
+        let numbers: Vec<_> = words.collect();
+        let lines = self.directory.iter().filter(|(of, line)| {
+            let number = line.split(':').nth(2).unwrap();
+            *of == list && numbers.contains(&number)
+        });
+        let lines: Vec<_> = lines.map(|(_, line)| format!("{line}\n")).collect();
+        let code = if lines.len() < numbers.len() { 2 } else { 0 };
+        (code, lines.concat().into_bytes())
+    }
+}
+
 fn words(line: &[u8]) -> Vec<Vec<u8>> {
     let (mut words, mut word, mut is_quoted) = (Vec::new(), Vec::new(), false);
     let mut bytes = line.iter();

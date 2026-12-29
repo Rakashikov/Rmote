@@ -148,6 +148,11 @@ impl Connection {
         self.user = user;
     }
 
+    /// Who is signed in, as far as it is known.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_deref().or(self.address.user.as_deref())
+    }
+
     /// For the greeting of a terminal, before the server has said how it is.
     pub(crate) fn facts(&self, record: Option<String>) -> Facts {
         Facts {

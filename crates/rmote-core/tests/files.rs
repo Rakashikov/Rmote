@@ -1300,6 +1300,32 @@ fn owners_have_names() {
 }
 
 #[test]
+fn people_of_a_company_have_names() {
+    let tree = Tree::default();
+    tree.file("/etc/passwd", "root:x:0:0::/root:/bin/sh\n");
+    tree.know(
+        "passwd",
+        "ann.lee:*:1204614808:1204600513:Ann Lee:/home/ann.lee:/bin/bash",
+    );
+    tree.know("group", "domain users:*:1204600513:ann.lee,bob");
+    for (name, user) in [("/srv/a", 1_204_614_808), ("/srv/b", 77), ("/srv/c", 0)] {
+        tree.file(name, "1");
+        tree.set_owner(name, user, 1_204_600_513);
+    }
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let items = block_on(files.list(&path("/srv"))).unwrap();
+    let who = |ix: usize| (items[ix].owner.as_deref(), items[ix].group.as_deref());
+    assert_eq!(who(0), (Some("ann.lee"), Some("domain users")));
+    assert_eq!(who(1).0, Some("77"), "nobody knows this one");
+    assert_eq!(who(2).0, Some("root"));
+    // Whoever is known, or known by nobody, is not asked about again.
+    let asked = guest.server.commands().len();
+    block_on(files.list(&path("/srv"))).unwrap();
+    assert_eq!(guest.server.commands().len(), asked);
+}
+
+#[test]
 fn a_new_file_never_replaces() {
     let tree = Tree::default();
     tree.file("/home/me/old", "1");

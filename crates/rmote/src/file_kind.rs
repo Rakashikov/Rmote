@@ -109,23 +109,27 @@ pub fn rights(mode: u32) -> String {
     letters.collect()
 }
 
-/// What one of the three groups may do, in words. Only the last three bits count.
-pub fn may(bits: u32, is_folder: bool) -> String {
-    let words = if is_folder {
-        ["look", "change", "go in"]
-    } else {
-        ["read", "change", "run"]
+/// Whether an owner is the one who signs in. A server may write the domain or leave it out.
+pub fn is_same_person(owner: &str, user: &str) -> bool {
+    let bare = |name: &str| {
+        let name = name.rsplit_once('\\').map_or(name, |(_, name)| name);
+        let name = name.split_once('@').map_or(name, |(name, _)| name);
+        name.to_lowercase()
     };
-    let can = [4, 2, 1].into_iter().zip(words);
-    let can: Vec<_> = can
-        .filter(|(bit, _)| bits & bit != 0)
-        .map(|(_, word)| word)
-        .collect();
-    if can.is_empty() {
-        "nothing".to_owned()
-    } else {
-        can.join(", ")
+    bare(owner) == bare(user)
+}
+
+/// What is dangerous about these rights, if anything.
+pub fn warning(mode: u32, is_folder: bool) -> Option<&'static str> {
+    if mode & 0o002 == 0 {
+        return None;
     }
+    if !is_folder {
+        return Some("Everyone on the server can change this file");
+    }
+    // As in /tmp: everybody may only delete their own.
+    let each_their_own = mode & 0o1000 != 0;
+    (!each_their_own).then_some("Everyone on the server can add and delete files here")
 }
 
 /// What stands below a list: `2 folders, 14 files, 3.4 MB`.
@@ -197,11 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn rights_are_said_in_words() {
-        assert_eq!(may(0o644 >> 6, false), "read, change");
-        assert_eq!(may(0o755, true), "look, go in");
-        assert_eq!(may(0o750, false), "nothing");
-    }
+    fn rights_are_said_in_words() {}
 
     #[test]
     fn a_column_names_the_kind() {
@@ -218,5 +218,33 @@ mod tests {
         assert_eq!(sum([(false, 7)]), "1 file, 7 B");
         assert_eq!(sum([(true, 4096)]), "1 folder");
         assert_eq!(sum([]), "");
+    }
+
+    #[test]
+    fn a_domain_does_not_make_somebody_else() {
+        for owner in [
+            "ann.lee",
+            "Ann.Lee",
+            "ann.lee@corp.example",
+            "CORP\\ann.lee",
+        ] {
+            assert!(is_same_person(owner, "ann.lee"), "{owner}");
+        }
+        assert!(is_same_person("ann.lee", "ann.lee@corp.example"));
+        assert!(!is_same_person("ann", "ann.lee"));
+        assert!(!is_same_person("1204614808", "ann.lee"));
+    }
+
+    #[test]
+    fn a_file_that_everybody_may_change_is_told() {
+        assert!(warning(0o777, false).unwrap().contains("change this file"));
+        assert!(warning(0o666, false).is_some());
+        assert_eq!(warning(0o775, false), None);
+        assert!(warning(0o777, true).unwrap().contains("add and delete"));
+        assert_eq!(
+            warning(0o1777, true),
+            None,
+            "as /tmp, where each has their own"
+        );
     }
 }

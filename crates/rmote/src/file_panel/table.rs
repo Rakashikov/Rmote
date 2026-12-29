@@ -2,10 +2,13 @@
 
 use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
-use gpui_kit::{Div, Pixels, StatefulInteractiveElement as _, canvas, component::StyledExt as _};
+use gpui_kit::{
+    Div, Pixels, StatefulInteractiveElement as _, canvas,
+    component::{Sizable as _, StyledExt as _, tooltip::Tooltip},
+};
 
 use super::*;
-use crate::file_kind::{kind_name, may, rights};
+use crate::file_kind::{is_same_person, kind_name, rights, warning};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Column {
@@ -295,67 +298,56 @@ impl FilePanel {
             return None;
         };
         let colors = cx.theme();
-        let name = shown(&item.name);
+        let name = SharedString::from(shown(&item.name));
+        let kind = if item.opens() {
+            FileKind::Folder
+        } else {
+            FileKind::of(&name)
+        };
         let mut facts = vec![kind_of(item)];
         if item.kind == Kind::File {
             facts.push(bytes(item.size));
         }
-        facts.extend(
-            item.modified
-                .map(|at| format!("changed {}", minute(at.into()))),
-        );
-        let who = |who: &str, name: &Option<String>, bits: u32| {
-            let name = name.as_ref().map(|name| format!(" {name}"));
-            format!(
-                "{who}{}: {}",
-                name.unwrap_or_default(),
-                may(bits, item.opens())
-            )
-        };
-        let words = item.mode.map(|mode| {
-            [
-                who("Owner", &item.owner, mode >> 6),
-                who("Group", &item.group, mode >> 3),
-                who("Others", &None, mode),
-            ]
-            .join(".  ")
-        });
-        let is_file = !item.opens();
-        let button = |id: &'static str, label: &'static str| {
-            controls::tool(id)
-                .h(theme::SIDEBAR_FIELD)
-                .px_2()
-                .text_color(colors.link)
-                .label(label)
-        };
-        let strip = h_flex()
-            .id("picked file")
-            .test_support()
-            .flex_none()
-            .px_3()
-            .py_2()
+        facts.extend(item.modified.map(|at| minute(at.into())));
+        let whole = name.clone();
+        let head = h_flex()
             .gap_2()
-            .border_t_1()
-            .border_color(colors.border)
+            .child(
+                Icon::new(kind.icon())
+                    .flex_none()
+                    .text_color(kind.color(cx)),
+            )
             .child(
                 v_flex()
+                    .id("picked file name")
                     .flex_1()
                     .min_w_0()
-                    .text_size(theme::SMALL_TEXT)
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
                     .child(div().truncate().text_sm().font_semibold().child(name))
                     .child(
                         div()
                             .truncate()
+                            .text_size(theme::SMALL_TEXT)
                             .text_color(colors.muted_foreground)
-                            .child(facts.join(", ")),
-                    )
-                    .children(
-                        words.map(|words| div().text_color(colors.muted_foreground).child(words)),
+                            .child(facts.join("  ·  ")),
                     ),
-            )
-            .when(is_file, |strip| {
-                strip.child(
-                    button("picked file edit", "Edit")
+            );
+        // The rights of a link mean nothing: those of its target count.
+        let mode = item.mode.filter(|_| item.kind != Kind::Link);
+        let button = |id: &'static str, icon: IconName, label: &'static str| {
+            controls::action(id)
+                .flex_1()
+                .min_w_0()
+                .h(theme::SIDEBAR_FIELD)
+                .small()
+                .icon(icon)
+                .label(label)
+        };
+        let buttons = h_flex()
+            .gap_2()
+            .when(!item.opens(), |row| {
+                row.child(
+                    button("picked file edit", IconName::Pencil, "Edit")
                         .tooltip("Opens here, and what you save goes back to the server (F4)")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_picked(How::Edit, window, cx);
@@ -363,11 +355,124 @@ impl FilePanel {
                 )
             })
             .child(
-                button("picked file rights", "Rights")
-                    .tooltip("Who may do what with it (Alt+Enter)")
+                button("picked file download", IconName::Download, "Download")
+                    .tooltip("To this computer (Ctrl+D)")
+                    .on_click(cx.listener(|this, _, window, cx| this.download(false, window, cx))),
+            )
+            .child(
+                button("picked file rights", IconName::Shield, "Rights")
+                    .tooltip("Change who may do what with it (Alt+Enter)")
                     .on_click(cx.listener(|this, _, window, cx| this.properties(window, cx))),
             );
+        let strip = v_flex()
+            .id("picked file")
+            .test_support()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(head)
+            .children(mode.map(|mode| self.render_access(item, mode, cx)))
+            .child(buttons);
         Some(strip.into_any_element())
+    }
+
+    /// Who may do what, with a tick for every yes.
+    fn render_access(
+        &self,
+        item: &Item,
+        mode: u32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let place = || h_flex().flex_none().w(theme::MAY_COLUMN).justify_center();
+        let words = if item.opens() {
+            ["Look", "Change", "Go in"]
+        } else {
+            ["Read", "Change", "Run"]
+        };
+        let head = h_flex()
+            .h(theme::MAY_ROW)
+            .text_color(colors.muted_foreground)
+            .child(div().flex_1().child("Who may"))
+            .children(words.map(|word| place().child(word)));
+        let user = self.connection.read(cx).user();
+        let is_mine = item.owner.as_deref().zip(user);
+        let is_mine = is_mine.is_some_and(|(owner, user)| is_same_person(owner, user));
+        let rows = [
+            ("Owner", item.owner.clone(), 6),
+            ("Group", item.group.clone(), 3),
+            ("Everyone else", None, 0),
+        ];
+        let danger = warning(mode, item.opens());
+        let rows = rows.map(|(who, name, shift)| {
+            let may = [4, 2, 1].map(|bit| mode >> shift & bit != 0);
+            let signs = may.into_iter().enumerate().map(|(ix, may)| {
+                // Strangers who may change it are worth a look.
+                let color = if shift == 0 && ix == 1 && danger.is_some() {
+                    colors.warning
+                } else {
+                    colors.success
+                };
+                place().child(if may {
+                    Icon::new(IconName::Check)
+                        .small()
+                        .text_color(color)
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_color(colors.muted_foreground.opacity(theme::FAINT))
+                        .child("–")
+                        .into_any_element()
+                })
+            });
+            let digits = may.map(|may| if may { '1' } else { '0' });
+            let digits: String = digits.into_iter().collect();
+            let name = name.map(|name| {
+                let is_you = shift == 6 && is_mine;
+                if is_you {
+                    format!("{name} (you)")
+                } else {
+                    name
+                }
+            });
+            h_flex()
+                .id(SharedString::from(format!("{who} may {digits}")))
+                .test_support()
+                .h(theme::MAY_ROW)
+                .border_t_1()
+                .border_color(colors.border)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().flex_none().child(who))
+                        .children(name.map(|name| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.muted_foreground)
+                                .child(name)
+                        }))
+                        .children(danger.filter(|_| shift == 0).map(|danger| {
+                            h_flex()
+                                .id("picked file warning")
+                                .test_support()
+                                .flex_none()
+                                .text_color(colors.warning)
+                                .tooltip(move |window, cx| Tooltip::new(danger).build(window, cx))
+                                .child(Icon::new(IconName::TriangleAlert).small())
+                        })),
+                )
+                .children(signs)
+        });
+        v_flex()
+            .text_size(theme::SMALL_TEXT)
+            .child(head)
+            .children(rows)
     }
 }
 

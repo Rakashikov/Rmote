@@ -81,6 +81,9 @@ pub const OWNER_COLUMN: Pixels = px(80.);
 pub const COLUMN_GAP: Pixels = px(8.);
 pub const PROPERTIES_WIDTH: Pixels = px(480.);
 pub const RIGHT_COLUMN: Pixels = px(88.);
+/// One of three: read, change, run.
+pub const MAY_COLUMN: Pixels = px(56.);
+pub const MAY_ROW: Pixels = px(19.);
 pub const FACT_LABEL: Pixels = px(76.);
 pub const CARD_WIDTH: Pixels = px(201.);
 /// A saved password: its row, and the room for the secret.

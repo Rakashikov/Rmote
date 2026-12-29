@@ -43,6 +43,24 @@ fn command(start: &str, words: &[&[u8]]) -> Vec<u8> {
 }
 
 async fn run(server: &Weak<Server>, command: Vec<u8>) -> Result<(), FileError> {
+    let (code, said) = answer(server, command, SAID).await?;
+    if code == Some(0) {
+        return Ok(());
+    }
+    let mut lines = said.split(|byte| *byte == b'\n').map(shown);
+    let why = lines.find(|line| !line.trim().is_empty());
+    let why = why.unwrap_or_else(|| "the command failed".to_owned());
+    Err(FileError::Refused(
+        why.trim().trim_end_matches('.').to_owned(),
+    ))
+}
+
+/// How a command ended, and the beginning of what it said.
+pub(crate) async fn answer(
+    server: &Weak<Server>,
+    command: Vec<u8>,
+    most: usize,
+) -> Result<(Option<u32>, Vec<u8>), FileError> {
     let server = server.upgrade().ok_or(FileError::Lost)?;
     let mut channel = match server.channel_open_session().await {
         Ok(channel) => channel,
@@ -59,7 +77,7 @@ async fn run(server: &Weak<Server>, command: Vec<u8>) -> Result<(), FileError> {
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                let room = SAID.saturating_sub(said.len()).min(data.len());
+                let room = most.saturating_sub(said.len()).min(data.len());
                 said.extend_from_slice(&data[..room]);
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
@@ -67,20 +85,11 @@ async fn run(server: &Weak<Server>, command: Vec<u8>) -> Result<(), FileError> {
                 let why = "it runs no commands for this user".to_owned();
                 return Err(FileError::Refused(why));
             }
-            Some(ChannelMsg::Close) => break,
+            Some(ChannelMsg::Close) => return Ok((code, said)),
             Some(_) => {}
             None => return Err(FileError::Lost),
         }
     }
-    if code == Some(0) {
-        return Ok(());
-    }
-    let mut lines = said.split(|byte| *byte == b'\n').map(shown);
-    let why = lines.find(|line| !line.trim().is_empty());
-    let why = why.unwrap_or_else(|| "the command failed".to_owned());
-    Err(FileError::Refused(
-        why.trim().trim_end_matches('.').to_owned(),
-    ))
 }
 
 impl RemotePath {

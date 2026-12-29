@@ -1004,8 +1004,31 @@ async fn a_picked_file_is_told_in_words(cx: &mut TestAppContext) {
     let (_before, window) = wide(&tree, cx).await;
     window.pick("notes.txt", Modifiers::default(), cx);
     window.until_seen("picked file", cx);
+    assert!(!window.sees("picked file warning", cx));
+    for (who, may) in [("Owner", "110"), ("Group", "100"), ("Everyone else", "000")] {
+        assert!(window.sees(format!("{who} may {may}"), cx), "{who}");
+    }
     window.click("picked file edit", cx);
     window.until("the editor", cx, |_| !window.opened().is_empty());
+}
+
+#[gpui_kit::test]
+async fn a_file_open_to_everybody_is_marked(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.set_mode("/home/me/notes.txt", 0o777);
+    tree.link("/home/me/there", "/home/me/notes.txt");
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.until_seen("picked file warning", cx);
+    window.click("picked file download", cx);
+    window.until("the question", cx, |cx| cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    window.pick("there", Modifiers::default(), cx);
+    window.until_seen("picked file", cx);
+    assert!(
+        !window.sees("picked file warning", cx),
+        "the rights of a link mean nothing"
+    );
 }
 
 #[gpui_kit::test]
