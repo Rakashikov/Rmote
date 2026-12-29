@@ -7,9 +7,10 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-    ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement, Modifiers,
+    MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, h_flex,
@@ -34,16 +35,23 @@ use crate::{
     },
     connection::{Connection, StatusChanged},
     controls, file_questions, theme,
+    transfer_list::{Asking, Downloads, Moved, wakes_for_drops},
     workspace::now,
 };
 
 pub struct FilePanel {
-    connection: Entity<Connection>,
+    pub(crate) connection: Entity<Connection>,
+    pub(crate) downloads: Entity<Downloads>,
+    /// Uploads into this folder that it shows already.
+    pub(crate) arrived: HashSet<u64>,
+    pub(crate) asking: Option<Asking>,
+    /// The user closed these questions without an answer.
+    pub(crate) postponed: HashSet<(u64, String)>,
     field: Entity<InputState>,
     focus: FocusHandle,
     /// `None` until the first folder was read, or after the server has let go of it.
     files: Option<Files>,
-    path: Option<RemotePath>,
+    pub(crate) path: Option<RemotePath>,
     /// Where it is on the way to.
     heading: Option<RemotePath>,
     items: Vec<Item>,
@@ -63,6 +71,8 @@ pub struct FilePanel {
     round: usize,
     /// A newer one takes its place, so that an old answer never comes.
     reading: Option<Task<()>>,
+    /// Something has changed since it began.
+    is_stale: bool,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -83,6 +93,7 @@ enum Goal {
 impl FilePanel {
     pub fn new(
         connection: Entity<Connection>,
+        downloads: Entity<Downloads>,
         is_shown: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -94,9 +105,13 @@ impl FilePanel {
                 window,
                 |this, _, _: &StatusChanged, window, cx| {
                     this.follow(window, cx);
-                    cx.notify();
+                    // With another session the old ones are gone.
+                    this.follow_transfers(window, cx);
                 },
             ),
+            cx.subscribe_in(&connection, window, |this, _, _: &Moved, window, cx| {
+                this.follow_transfers(window, cx);
+            }),
             cx.subscribe_in(&field, window, |this, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.go_as_typed(window, cx);
@@ -105,6 +120,10 @@ impl FilePanel {
         ];
         let mut this = Self {
             connection,
+            downloads,
+            arrived: HashSet::new(),
+            asking: None,
+            postponed: HashSet::new(),
             field,
             focus: cx.focus_handle(),
             files: None,
@@ -120,6 +139,7 @@ impl FilePanel {
             is_shown,
             round: 0,
             reading: None,
+            is_stale: false,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -154,11 +174,23 @@ impl FilePanel {
             self.reading = None;
             self.heading = None;
             self.files = None;
-        } else if self.is_shown && self.round != round {
+        } else if self.is_shown && (self.round != round || self.is_stale) {
             self.round = round;
             self.files = None;
             self.refresh(window, cx);
         }
+    }
+
+    /// Something came into the folder. The user has not asked, so nothing else may change.
+    pub(crate) fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // One look after the other, or with many small files none would come to an end.
+        if self.reading.is_some() || !self.is_shown {
+            self.is_stale = true;
+            return;
+        }
+        let complaint = self.complaint.take();
+        self.refresh(window, cx);
+        self.complaint = complaint;
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,6 +210,7 @@ impl FilePanel {
             return;
         }
         self.complaint = None;
+        self.is_stale = false;
         self.heading = match &goal {
             Goal::Folder(path) => Some(path.clone()),
             Goal::Home | Goal::Typed(_) => None,
@@ -210,6 +243,9 @@ impl FilePanel {
                 }
                 this.reading = None;
                 this.heading = None;
+                if this.is_stale {
+                    this.look_again(window, cx);
+                }
                 cx.notify();
             });
         }));
@@ -354,7 +390,7 @@ impl FilePanel {
         cx.notify();
     }
 
-    fn picked_paths(&self) -> Vec<RemotePath> {
+    pub(crate) fn picked_paths(&self) -> Vec<RemotePath> {
         let Some(path) = &self.path else {
             return Vec::new();
         };
@@ -466,14 +502,30 @@ impl FilePanel {
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, window, cx)))
         };
         let count = self.picked.len();
-        menu.when(count == 1, |menu| menu.item(item("Rename…", Self::rename)))
-            .item(item("New Folder…", Self::make_folder))
-            .item(item("Copy Path", |this, _, cx| this.copy_path(cx)))
-            .item(item("Refresh", Self::refresh))
-            .when(count > 0, |menu| {
-                menu.separator()
-                    .item(item("Delete…", Self::ask_to_delete).danger())
-            })
+        menu.when(count > 0, |menu| {
+            menu.item(item("Download", |this, window, cx| {
+                this.download(false, window, cx);
+            }))
+            .item(item("Download to…", |this, window, cx| {
+                this.download(true, window, cx);
+            }))
+            .separator()
+        })
+        .item(item("Upload Files…", |this, window, cx| {
+            this.choose_uploads(false, window, cx);
+        }))
+        .item(item("Upload Folder…", |this, window, cx| {
+            this.choose_uploads(true, window, cx);
+        }))
+        .separator()
+        .when(count == 1, |menu| menu.item(item("Rename…", Self::rename)))
+        .item(item("New Folder…", Self::make_folder))
+        .item(item("Copy Path", |this, _, cx| this.copy_path(cx)))
+        .item(item("Refresh", Self::refresh))
+        .when(count > 0, |menu| {
+            menu.separator()
+                .item(item("Delete…", Self::ask_to_delete).danger())
+        })
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -497,7 +549,7 @@ impl FilePanel {
         };
         let modified = item.modified.map(u64::from);
         let date = modified.map(|at| day(at, now(), zone)).unwrap_or_default();
-        let said = match modified.map(|at| minute(at, zone)) {
+        let said = match modified.map(|at| minute_in(at, zone)) {
             Some(minute) => format!("{name}\n{minute}"),
             None => name.to_string(),
         };
@@ -547,8 +599,30 @@ impl FilePanel {
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(note().child(size))
             .child(note().w(theme::DATE_WIDTH).text_right().child(date));
+        let row = match self.path.as_ref().filter(|_| item.opens()) {
+            Some(path) => {
+                let folder = path.join(&item.name);
+                self.takes_drops(row, Some(folder), cx)
+            }
+            None => row,
+        };
         // Two names may look the same, so the place tells them apart.
         div().id(("place", ix)).child(row).into_any_element()
+    }
+
+    /// Files from the Explorer go into `folder`, or into the one in sight.
+    fn takes_drops<E>(&self, element: E, folder: Option<RemotePath>, cx: &Context<Self>) -> E
+    where
+        E: gpui_kit::InteractiveElement,
+    {
+        if !self.works(cx) || self.path.is_none() {
+            return element;
+        }
+        element
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_active))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.upload(paths.paths().to_vec(), folder.clone(), window, cx);
+            }))
     }
 
     fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -582,6 +656,7 @@ impl FilePanel {
                             .h(theme::SIDEBAR_FIELD),
                     ),
             )
+            .child(self.render_buttons(cx))
     }
 
     /// Instead of a list.
@@ -639,7 +714,12 @@ fn day(at: u64, now: u64, zone: &TimeZone) -> String {
     }
 }
 
-fn minute(at: u64, zone: &TimeZone) -> String {
+/// The day and the time, by the clock of the user.
+pub fn minute(at: u64) -> String {
+    minute_in(at, &TimeZone::system())
+}
+
+fn minute_in(at: u64, zone: &TimeZone) -> String {
     let time = local(at, zone);
     time.map_or_else(String::new, |time| {
         time.strftime("%b %-d, %Y %H:%M").to_string()
@@ -718,12 +798,12 @@ impl Render for FilePanel {
                     menu
                 }
             });
-        v_flex()
-            .id("files")
-            .test_support()
-            .size_full()
+        let has_folder = self.path.is_some();
+        let panel = v_flex().id("files").test_support().size_full();
+        self.takes_drops(panel, None, cx)
             .on_action(cx.listener(|this, _: &FilesLeave, window, cx| this.leave(window, cx)))
             .on_action(cx.listener(|this, _: &FileRefresh, window, cx| this.refresh(window, cx)))
+            .child(wakes_for_drops())
             .child(self.render_path(cx))
             .children(complaint.map(|complaint| {
                 div()
@@ -751,6 +831,8 @@ impl Render for FilePanel {
             }))
             .children(self.render_note(cx))
             .child(list)
+            .when(has_folder, |panel| panel.child(Self::render_drop_hint(cx)))
+            .children(self.render_transfers(cx))
     }
 }
 
@@ -775,6 +857,6 @@ mod tests {
         assert_eq!(day(now - 3600, now, &zone), "Today");
         assert_eq!(day(now - 4 * 3600, now, &zone), "Dec 28");
         assert_eq!(day(now - 400 * 86_400, now, &zone), "Nov 2025");
-        assert_eq!(minute(now, &zone), "Dec 29, 2026 03:00");
+        assert_eq!(minute_in(now, &zone), "Dec 29, 2026 03:00");
     }
 }

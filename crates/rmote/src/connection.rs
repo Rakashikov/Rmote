@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
     Address, Answer, Error, FileError, Files, Host, Question, Said, Session, Settings, Shell,
-    Status,
+    Status, Transfer, Transfers,
 };
 
-use crate::controls::Dot;
+use crate::{controls::Dot, transfer_list::Moved};
 
 pub struct Connection {
     address: Address,
@@ -31,6 +31,9 @@ pub struct Connection {
     /// Counts the seconds until the next attempt.
     counting: Option<Task<()>>,
     hearing: Option<Task<()>>,
+    /// What goes to and from it.
+    transfers: Vec<Transfer>,
+    watching: Option<Task<()>>,
 }
 
 /// It has another status.
@@ -66,11 +69,29 @@ impl Connection {
             is_expected: true,
             counting: None,
             hearing: None,
+            transfers: Vec::new(),
+            watching: None,
         }
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
         let (session, statuses) = Session::connect(self.address.clone(), self.settings.clone());
+        let changes = session.transfers().changes();
+        self.transfers.clear();
+        self.watching = Some(
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(transfers) = changes.recv().await {
+                    let seen = this.update(cx, |this, cx| {
+                        this.transfers = transfers;
+                        cx.emit(Moved);
+                        cx.notify();
+                    });
+                    if seen.is_err() {
+                        return;
+                    }
+                }
+            }),
+        );
         // The session has it now.
         self.settings.first = None;
         self.session = Some(session);
@@ -169,6 +190,8 @@ impl Connection {
     /// Whatever it was doing does not count any more.
     fn sleep(&mut self, cx: &mut Context<Self>) {
         self.hearing = None;
+        self.watching = None;
+        self.transfers.clear();
         self.session = None;
         self.is_expected = true;
         self.hear(Status::Closed, cx);
@@ -263,6 +286,15 @@ impl Connection {
         });
         cx.emit(StatusChanged);
         cx.notify();
+    }
+
+    pub fn transfers(&self) -> &[Transfer] {
+        &self.transfers
+    }
+
+    /// To change them. `None` while it sleeps.
+    pub fn queue(&self) -> Option<&Transfers> {
+        self.session.as_ref().map(Session::transfers)
     }
 
     pub fn is_lost(&self) -> bool {

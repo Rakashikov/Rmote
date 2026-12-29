@@ -1,23 +1,30 @@
 //! What has to be asked about files: a name, and whether something shall go for good.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui_kit::{
-    App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        dialog::DialogFooter,
+        checkbox::Checkbox,
+        dialog::{DialogFooter, DialogId},
+        h_flex,
         input::{Input, InputState},
         v_flex,
     },
     div,
 };
-use rmote_core::{FileError, Files, Inside, Item, Kind, RemotePath, shown};
+use rmote_core::{
+    Clash, Clashing, Direction, FileError, Files, Inside, Item, Kind, RemotePath, shown,
+};
 
 use crate::{
-    file_panel::{FilePanel, bytes},
+    file_panel::{FilePanel, bytes, minute},
     theme,
 };
 
@@ -40,7 +47,7 @@ pub fn name(
     ok: &'static str,
     before: &str,
     panel: &Entity<FilePanel>,
-    then: impl Fn(&mut FilePanel, String, &mut Window, &mut gpui_kit::Context<FilePanel>) + 'static,
+    then: impl Fn(&mut FilePanel, String, &mut Window, &mut Context<FilePanel>) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -214,6 +221,164 @@ pub fn delete(
             })
             .on_cancel(move |_, window, cx| {
                 stay(window, cx);
+                true
+            })
+    });
+    window.defer(cx, move |window, cx| focus.focus(window, cx));
+}
+
+/// Two files want one name. `then` gets nothing when the user wants to think about it.
+pub fn clash(
+    name: &str,
+    clashing: Clashing,
+    direction: Direction,
+    panel: &Entity<FilePanel>,
+    then: impl Fn(&mut FilePanel, Option<(Clash, bool)>, &mut Context<FilePanel>) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let title = format!("{name} is there already");
+    let (old, new) = match direction {
+        Direction::Up => ("On the server", "From this computer"),
+        Direction::Down => ("On this computer", "From the server"),
+    };
+    let sides = [(old, clashing.old), (new, clashing.new)].map(|(label, side)| {
+        let date = side.modified.map(|at| minute(u64::from(at)));
+        (label, bytes(side.size), date.unwrap_or_default())
+    });
+    let for_all = Rc::new(Cell::new(false));
+    let main = cx.focus_handle();
+    let focus = main.clone();
+    let (panel, then) = (panel.clone(), Rc::new(then));
+    let answer = move |clash: Option<Clash>, for_all: bool, window: &mut Window, cx: &mut App| {
+        panel.update(cx, |panel, cx| {
+            // The next question comes only to whoever has the keys here.
+            panel.focus_handle(cx).focus(window, cx);
+            then(panel, clash.map(|clash| (clash, for_all)), cx);
+        });
+    };
+    let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let (enter, escape) = (answer.clone(), answer.clone());
+        let (ticked, all) = (for_all.clone(), for_all.clone());
+        let button = |id: &'static str, label: &'static str, clash: Clash| {
+            let (answer, all) = (answer.clone(), for_all.clone());
+            Button::new(id).label(label).on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                answer(Some(clash), all.get(), window, cx);
+            })
+        };
+        dialog
+            .confirm()
+            .width(theme::QUESTION_WIDTH)
+            .title(title.clone())
+            .child(
+                v_flex()
+                    .id("clash")
+                    .test_support()
+                    .gap_2()
+                    .children(sides.iter().map(|(label, size, date)| {
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(*label),
+                            )
+                            .child(size.clone())
+                            .child(date.clone())
+                    }))
+                    .child(
+                        Checkbox::new("for all")
+                            .label("Do the same for the rest")
+                            .checked(for_all.get())
+                            .on_click(move |is_on, window, _| {
+                                ticked.set(*is_on);
+                                window.refresh();
+                            }),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(button("clash skip", "Skip", Clash::Skip))
+                    .child(button("clash replace", "Replace", Clash::Replace))
+                    .child(
+                        button("clash both", "Keep both", Clash::KeepBoth)
+                            .primary()
+                            .track_focus(&main),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                enter(Some(Clash::KeepBoth), all.get(), window, cx);
+                true
+            })
+            .on_cancel(move |_, window, cx| {
+                escape(None, false, window, cx);
+                true
+            })
+    });
+    window.defer(cx, move |window, cx| focus.focus(window, cx));
+    id
+}
+
+/// Something goes to or from a server, and it would end now.
+pub fn stop(
+    count: usize,
+    then: impl Fn(bool, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = match count {
+        1 => "1 transfer is still running.".to_owned(),
+        count => format!("{count} transfers are still running."),
+    };
+    let then = Rc::new(then);
+    let main = cx.focus_handle();
+    let focus = main.clone();
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let [enter, escape, yes, no] = [(); 4].map(|()| then.clone());
+        dialog
+            .confirm()
+            .width(theme::QUESTION_WIDTH)
+            .title(title.clone())
+            .child(
+                div()
+                    .id("still running")
+                    .test_support()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Half a file is not kept. Files that would be replaced stay as they are.",
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("stop and close")
+                            .danger()
+                            .outline()
+                            .label("Stop and close")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                yes(true, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("keep running")
+                            .primary()
+                            .track_focus(&main)
+                            .label("Keep running")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                no(false, window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                enter(false, window, cx);
+                true
+            })
+            .on_cancel(move |_, window, cx| {
+                escape(false, window, cx);
                 true
             })
     });

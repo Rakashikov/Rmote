@@ -66,6 +66,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    // The window asks first when something would be lost.
     cx.on_action(|_: &Quit, cx| cx.quit());
     // The window would move the focus with these, copy, or search.
     cx.bind_keys(

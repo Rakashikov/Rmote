@@ -1,6 +1,6 @@
 //! Where the user was, so that the next start goes on there. Nothing that was on a screen is kept.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use gpui_kit::{App, Window, WindowBounds};
 use rmote_core::{Address, Program, Stored};
@@ -15,6 +15,8 @@ pub struct Place {
     pub files_hidden: bool,
     /// The width of the files of a server.
     pub files_width: Option<f32>,
+    /// Where downloads go.
+    pub downloads: Option<PathBuf>,
     pub closed_folders: BTreeSet<String>,
     pub tabs: Vec<TabPlace>,
     pub active: usize,

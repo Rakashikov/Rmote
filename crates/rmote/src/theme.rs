@@ -52,6 +52,11 @@ pub const FILES_MOST: Pixels = px(720.);
 pub const MIDDLE_LEAST: Pixels = px(200.);
 /// How far a page goes in a list.
 pub const FILES_PAGE: isize = 15;
+pub const DROP_HEIGHT: Pixels = px(56.);
+/// A transfer: its line, and the bar below.
+pub const TRANSFER_HEIGHT: Pixels = px(36.);
+/// More of them scroll.
+pub const TRANSFERS_MOST: usize = 5;
 pub const DATE_WIDTH: Pixels = px(56.);
 /// A line of a list.
 pub const ROW_HEIGHT: Pixels = px(28.);

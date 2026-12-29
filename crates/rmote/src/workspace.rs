@@ -31,12 +31,12 @@ use rmote_core::{
 use crate::{
     actions::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        ShowPalette, ToggleFiles,
+        Quit, ShowPalette, ToggleFiles,
     },
     connection::{Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     file_panel::{FilePanel, Leave},
-    host_dialog,
+    file_questions, host_dialog,
     library::{Kept, Library, NotWritten},
     logo::logo,
     place::{Place, TabPlace, WindowPlace},
@@ -45,6 +45,7 @@ use crate::{
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
+    transfer_list::{Downloads, unfinished},
     wire::wire,
 };
 
@@ -65,6 +66,9 @@ pub struct Workspace {
     files_width: Pixels,
     /// The user does not want to see the files of servers.
     files_hidden: bool,
+    downloads: Entity<Downloads>,
+    /// The question whether the transfers may stop is in sight.
+    is_asking_to_stop: bool,
     /// `None` when nothing is remembered.
     places: Option<Store<Place>>,
     window_place: Option<WindowPlace>,
@@ -87,6 +91,14 @@ pub struct Workspace {
     /// What can be started here.
     programs: Vec<Program>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the user wants to be rid of.
+#[derive(Clone)]
+enum End {
+    Tab(Entity<Terminal>),
+    Window,
+    Program,
 }
 
 struct Tab {
@@ -146,7 +158,13 @@ impl Workspace {
             });
         let columns = cx.new(|_| ResizableState::default());
         let file_columns = cx.new(|_| ResizableState::default());
+        let downloads = cx.new(|_| Downloads(place.downloads.clone()));
         let this = cx.entity();
+        let itself = this.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let may_close = itself.update(cx, |this, cx| this.may_end(End::Window, window, cx));
+            may_close.unwrap_or(true)
+        });
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
             subscription,
@@ -155,6 +173,7 @@ impl Workspace {
             }),
             cx.subscribe(&sidebar, |this, _, _: &Folded, cx| this.remember_soon(cx)),
             cx.observe(&columns, |this, _, cx| this.remember_soon(cx)),
+            cx.observe(&downloads, |this, _, cx| this.remember_soon(cx)),
             cx.observe(&file_columns, |this, _, cx| this.remember_soon(cx)),
             cx.observe_window_bounds(window, |this, window, cx| {
                 if let Some(place) = WindowPlace::of(window, cx) {
@@ -189,6 +208,8 @@ impl Workspace {
             sidebar_width: theme::sidebar_width(place.sidebar),
             files_width: theme::files_width(place.files_width),
             files_hidden: place.files_hidden,
+            downloads,
+            is_asking_to_stop: false,
             window_place: place.window,
             place: place.clone(),
             remembering: None,
@@ -261,6 +282,7 @@ impl Workspace {
             window: self.window_place,
             sidebar: sidebar.map(f32::from).or(self.place.sidebar),
             files_hidden: self.files_hidden,
+            downloads: self.downloads.read(cx).0.clone(),
             files_width: files.map(f32::from).or(self.place.files_width),
             closed_folders: self.sidebar.read(cx).closed().clone(),
             tabs: self.tabs.iter().map(tab).collect(),
@@ -656,7 +678,8 @@ impl Workspace {
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
                 let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
                     let (connection, is_shown) = (connection.clone(), self.shows_files());
-                    cx.new(|cx| FilePanel::new(connection, is_shown, window, cx))
+                    let downloads = self.downloads.clone();
+                    cx.new(|cx| FilePanel::new(connection, downloads, is_shown, window, cx))
                 });
                 subscriptions.push(cx.subscribe_in(
                     &panel,
@@ -762,9 +785,91 @@ impl Workspace {
 
     /// Ends the program in it, too.
     pub fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
+        let Some(tab) = self.tabs.get(ix) else {
             return;
+        };
+        if self.may_end(End::Tab(tab.terminal.clone()), window, cx) {
+            self.close_now(ix, window, cx);
         }
+    }
+
+    /// Whose transfers would stop.
+    fn ended_by(&self, end: &End, cx: &App) -> Vec<Entity<Connection>> {
+        let is_ended = |tab: &&Tab| match end {
+            End::Tab(terminal) => tab.terminal == *terminal,
+            End::Window | End::Program => true,
+        };
+        let connections = self.tabs.iter().filter(is_ended);
+        let connections = connections.filter_map(|tab| tab.connection(cx).cloned());
+        let mut connections: Vec<_> = connections.collect();
+        connections.sort_unstable_by_key(Entity::entity_id);
+        connections.dedup();
+        if let End::Tab(terminal) = end {
+            // It goes on in another tab.
+            connections.retain(|connection| {
+                let others = self.tabs.iter().filter(|tab| tab.terminal != *terminal);
+                !others
+                    .into_iter()
+                    .any(|tab| tab.connection(cx) == Some(connection))
+            });
+        }
+        connections
+    }
+
+    /// Whether nothing is lost. Otherwise it asks, and does it later.
+    fn may_end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let connections = self.ended_by(&end, cx);
+        let count = unfinished(&connections, cx);
+        if count == 0 {
+            return true;
+        }
+        if std::mem::replace(&mut self.is_asking_to_stop, true) {
+            return false;
+        }
+        let view = cx.entity();
+        let then = move |stops: bool, window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                this.is_asking_to_stop = false;
+                this.focus_active(window, cx);
+                if stops {
+                    this.end(end.clone(), window, cx);
+                }
+            });
+        };
+        file_questions::stop(count, then, window, cx);
+        false
+    }
+
+    fn end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.ended_by(&end, cx);
+        let stopping = connections.iter().filter_map(|connection| {
+            let stopping = connection.read(cx).queue()?.stop();
+            Some(cx.background_executor().spawn(stopping))
+        });
+        let stopping: Vec<_> = stopping.collect();
+        if let End::Tab(terminal) = &end
+            && let Some(ix) = self.tabs.iter().position(|tab| tab.terminal == *terminal)
+        {
+            self.close_now(ix, window, cx);
+        }
+        cx.spawn_in(window, async move |_, cx| {
+            for one in stopping {
+                one.await;
+            }
+            // Until now they were needed to clean up.
+            let _ = cx.update(|window, cx| {
+                drop(connections);
+                match end {
+                    End::Tab(_) => {}
+                    End::Window => window.remove_window(),
+                    End::Program => cx.quit(),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(ix);
         // The neighbour comes into sight, or the same tab stays there.
         let is_before = ix < self.active;
@@ -1107,6 +1212,27 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// What goes on everywhere.
+    pub fn summary(&self, cx: &App) -> String {
+        let connections = self.ended_by(&End::Window, cx);
+        let works = |connection: &&Entity<Connection>| connection.read(cx).works();
+        let count = |count: usize, one: &str, more: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {more}")),
+        };
+        let connected = connections.iter().filter(works).count();
+        let parts = [
+            count(connected, "host connected", "hosts connected"),
+            count(
+                unfinished(&connections, cx),
+                "transfer running",
+                "transfers running",
+            ),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let said = match self.tabs.get(self.active) {
             Some(tab) if !self.is_start => {
@@ -1122,24 +1248,12 @@ impl Workspace {
             }
             _ => vec![concat!("RMote ", env!("CARGO_PKG_VERSION")).into()],
         };
-        let mut connected: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| tab.connection(cx))
-            .filter(|connection| connection.read(cx).works())
-            .map(Entity::entity_id)
-            .collect();
-        connected.sort_unstable();
-        connected.dedup();
-        let connected = match connected.len() {
-            0 => String::new(),
-            1 => "1 host connected".to_owned(),
-            count => format!("{count} hosts connected"),
-        };
         let left = div()
+            .id("status")
+            .test_support()
             .text_size(theme::SMALL_TEXT)
             .text_color(cx.theme().muted_foreground)
-            .child(connected);
+            .child(self.summary(cx));
         StatusBar::new().left(left).right(
             h_flex()
                 .gap_4()
@@ -1209,6 +1323,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
                 this.show_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                if this.may_end(End::Program, window, cx) {
+                    cx.quit();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleFiles, window, cx| {
                 this.toggle_files(window, cx);

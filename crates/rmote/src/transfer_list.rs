@@ -1,0 +1,503 @@
+//! What goes to and from a server, below its files.
+
+use std::{collections::HashSet, ops::Range, path::PathBuf};
+
+use gpui_kit::{
+    AnyElement, App, Context, DispatchPhase, Entity, EventEmitter, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, PathPromptOptions,
+    PlatformInput, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window,
+    assets::IconName,
+    canvas,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        dialog::DialogId,
+        h_flex,
+        tooltip::Tooltip,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    relative, uniform_list,
+};
+use rmote_core::{Clash, Direction, RemotePath, State, Transfer};
+
+use crate::{
+    connection::Connection,
+    controls,
+    file_panel::{FilePanel, bytes},
+    file_questions, theme,
+};
+
+/// Where downloads go, the same for every server. Empty until somebody chose.
+pub struct Downloads(pub Option<PathBuf>);
+
+/// What a server has done with the transfers.
+pub struct Moved;
+
+impl EventEmitter<Moved> for Connection {}
+
+/// The question about a name that is taken, which is in sight.
+pub(crate) struct Asking {
+    transfer: u64,
+    name: String,
+    dialog: DialogId,
+}
+
+impl FilePanel {
+    pub fn transfers<'a>(&self, cx: &'a App) -> &'a [Transfer] {
+        self.connection.read(cx).transfers()
+    }
+
+    /// After a look at what the transfers do now.
+    pub(crate) fn follow_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let transfers = self.connection.read(cx).transfers();
+        let arrived = transfers.iter().filter(|one| {
+            let is_done = matches!(one.state, State::Done { .. });
+            is_done && one.direction == Direction::Up && Some(&one.there) == self.path.as_ref()
+        });
+        let arrived: HashSet<u64> = arrived.map(|one| one.id).collect();
+        let is_news = arrived.iter().any(|id| !self.arrived.contains(id));
+        self.arrived = arrived;
+        if is_news {
+            self.look_again(window, cx);
+        }
+        let is_answered = self.asking.as_ref().is_some_and(|asking| {
+            let transfers = self.connection.read(cx).transfers();
+            !transfers.iter().any(|one| {
+                let name = question(one);
+                one.id == asking.transfer && name == Some(asking.name.as_str())
+            })
+        });
+        if is_answered && let Some(asking) = self.asking.take() {
+            window.close_dialog_by_id(asking.dialog, cx);
+        }
+        // Whoever types in a terminal must not answer by accident.
+        if self.focus_handle(cx).contains_focused(window, cx) {
+            let waiting = self.connection.read(cx).transfers().iter();
+            let mut waiting = waiting.filter_map(|one| Some((one.id, question(one)?.to_owned())));
+            if let Some(next) = waiting.find(|one| !self.postponed.contains(one)) {
+                self.ask_about(next.0, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn ask_about(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let transfers = self.connection.read(cx).transfers();
+        let Some(one) = transfers.iter().find(|one| one.id == id) else {
+            return;
+        };
+        let State::Asks { name, clashing } = &one.state else {
+            return;
+        };
+        let question = (id, name.clone());
+        let then = {
+            let question = question.clone();
+            move |this: &mut Self, answer: Option<(Clash, bool)>, cx: &mut Context<Self>| {
+                this.asking = None;
+                match (answer, this.connection.read(cx).queue()) {
+                    (Some((clash, for_all)), Some(queue)) => {
+                        queue.answer(question.0, clash, for_all);
+                    }
+                    _ => {
+                        this.postponed.insert(question.clone());
+                    }
+                }
+            }
+        };
+        let (name, clashing, direction) = (name.clone(), *clashing, one.direction);
+        let view = cx.entity();
+        let dialog = file_questions::clash(&name, clashing, direction, &view, then, window, cx);
+        self.asking = Some(Asking {
+            transfer: question.0,
+            name: question.1,
+            dialog,
+        });
+    }
+
+    pub(crate) fn upload(
+        &mut self,
+        from: Vec<PathBuf>,
+        folder: Option<RemotePath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = folder.or_else(|| self.path.clone());
+        if let (Some(folder), Some(queue)) = (folder, self.connection.read(cx).queue()) {
+            queue.upload(from, &folder);
+            // Its question may come into sight now.
+            self.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(crate) fn choose_uploads(
+        &mut self,
+        are_folders: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Where the user was when they asked for it.
+        let folder = self.path.clone();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: !are_folders,
+            directories: are_folders,
+            multiple: true,
+            prompt: Some("Upload".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.upload(paths, folder, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// `asks` for another folder than last time.
+    pub(crate) fn download(&mut self, asks: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.picked_paths();
+        if from.is_empty() {
+            return;
+        }
+        let known = self.downloads.read(cx).0.clone().filter(|_| !asks);
+        cx.spawn_in(window, async move |this, cx| {
+            // It may be on a disk that is gone, or slow.
+            let looking = cx.background_executor().spawn(async move {
+                let known = known.filter(|folder| folder.is_dir());
+                known.map(|folder| (folder, false))
+            });
+            let folder = if let Some(known) = looking.await {
+                Some(known)
+            } else {
+                let options = PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Download here".into()),
+                };
+                let chosen = cx.update(|_, cx| cx.prompt_for_paths(options)).ok();
+                match chosen {
+                    Some(chosen) => match chosen.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next().map(|path| (path, true)),
+                        _ => None,
+                    },
+                    None => None,
+                }
+            };
+            let Some((folder, is_new)) = folder else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if is_new && !asks {
+                    this.downloads.update(cx, |downloads, cx| {
+                        downloads.0 = Some(folder.clone());
+                        cx.notify();
+                    });
+                }
+                if let Some(queue) = this.connection.read(cx).queue() {
+                    queue.download(from, &folder);
+                }
+                this.focus_handle(cx).focus(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_buttons(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let is_ready = self.connection.read(cx).works() && self.path().is_some();
+        let folder = self.downloads.read(cx).0.as_ref();
+        let whereto = match folder {
+            Some(folder) => format!("Download to {}", folder.display()),
+            None => "Download what is picked. RMote asks once where to".to_owned(),
+        };
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .flex_none()
+                .h(theme::SIDEBAR_FIELD)
+                .px_2()
+                .text_color(cx.theme().link)
+                .label(label)
+        };
+        h_flex()
+            .flex_none()
+            .child(
+                button("download", "Download")
+                    .disabled(!is_ready || self.picked().is_empty())
+                    .tooltip(whereto)
+                    .on_click(cx.listener(|this, _, window, cx| this.download(false, window, cx))),
+            )
+            .child(
+                button("upload", "Upload")
+                    .disabled(!is_ready)
+                    .tooltip("Choose files for this folder")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.choose_uploads(false, window, cx)),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_drop_hint(cx: &App) -> impl IntoElement + use<> {
+        div()
+            .flex_none()
+            .mx_3()
+            .my_2()
+            .h(theme::DROP_HEIGHT)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_dashed()
+            .border_color(cx.theme().input)
+            .text_color(cx.theme().muted_foreground)
+            .child("Drop files here to upload")
+    }
+
+    pub(crate) fn render_transfers(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let transfers = self.connection.read(cx).transfers();
+        if transfers.is_empty() {
+            return None;
+        }
+        let colors = cx.theme();
+        let has_ended = transfers.iter().any(|one| one.state.is_over());
+        let rows = transfers.len().min(theme::TRANSFERS_MOST);
+        #[allow(clippy::cast_precision_loss, reason = "there are only a few")]
+        let height = theme::TRANSFER_HEIGHT * rows as f32;
+        let list = uniform_list(
+            "transfer rows",
+            transfers.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let transfers = this.connection.read(cx).transfers();
+                let shown = range.filter_map(|ix| transfers.get(ix));
+                shown.map(|one| render(one, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .h(height);
+        let section = v_flex()
+            .id("transfers")
+            .test_support()
+            .flex_none()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(
+                h_flex()
+                    .h(theme::SIDEBAR_HEADER)
+                    .pl_3()
+                    .pr_2()
+                    .child(div().flex_1().font_semibold().child("Transfers"))
+                    .when(has_ended, |row| {
+                        row.child(
+                            Button::new("clear transfers")
+                                .ghost()
+                                .h(theme::SIDEBAR_FIELD)
+                                .label("Clear")
+                                .tooltip("Take those that have ended off the list")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(queue) = this.connection.read(cx).queue() {
+                                        queue.clear_ended();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .child(list);
+        Some(section.into_any_element())
+    }
+}
+
+/// The name that is taken.
+fn question(transfer: &Transfer) -> Option<&str> {
+    match &transfer.state {
+        State::Asks { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn percent(done: u64, total: u64) -> u64 {
+    let part = u128::from(done) * 100;
+    let percent = part.checked_div(u128::from(total)).unwrap_or(0);
+    // A file may grow on the way.
+    u64::try_from(percent).unwrap_or(100).min(100)
+}
+
+fn said(state: &State) -> String {
+    match state {
+        State::Waits => "Waiting".to_owned(),
+        State::Runs { total: 0, .. } => "Starting".to_owned(),
+        State::Runs {
+            done,
+            total,
+            per_second,
+        } => format!("{}%, {}/s", percent(*done, *total), bytes(*per_second)),
+        State::Asks { .. } => "Waiting for you".to_owned(),
+        State::Done { skipped: 0 } => "Done".to_owned(),
+        State::Done { skipped } => format!("Done, {skipped} skipped"),
+        State::Failed(reason) => reason.clone(),
+        State::Cancelled => "Cancelled".to_owned(),
+    }
+}
+
+fn render(transfer: &Transfer, cx: &Context<FilePanel>) -> AnyElement {
+    let colors = cx.theme();
+    let (id, state) = (transfer.id, &transfer.state);
+    let is_done = matches!(state, State::Done { .. });
+    let has_failed = matches!(state, State::Failed(_));
+    let color: Hsla = match state {
+        State::Done { .. } => colors.success,
+        State::Failed(_) => colors.danger,
+        State::Cancelled => colors.muted_foreground,
+        _ => colors.primary,
+    };
+    let part = match state {
+        State::Runs { done, total, .. } => percent(*done, *total),
+        State::Done { .. } => 100,
+        _ => 0,
+    };
+    #[allow(clippy::cast_precision_loss, reason = "not more than a hundred")]
+    let part = part as f32 / 100.;
+    let arrow = match transfer.direction {
+        Direction::Up => IconName::ArrowUp,
+        Direction::Down => IconName::ArrowDown,
+    };
+    let note = SharedString::from(said(state));
+    let tooltip = format!("{}\n{note}", transfer.name);
+    let button = |label: &'static str| {
+        Button::new(label)
+            .ghost()
+            .flex_none()
+            .h(theme::SEGMENT_HEIGHT)
+            .px_2()
+            .text_color(colors.link)
+            .label(label)
+    };
+    let row = h_flex()
+        .h(theme::ROW_HEIGHT)
+        .gap_2()
+        .child(Icon::new(arrow).flex_none().text_color(color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(transfer.name.clone()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w(relative(0.6))
+                .truncate()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(if has_failed {
+                    colors.danger
+                } else {
+                    colors.muted_foreground
+                })
+                .child(note),
+        )
+        .when(matches!(state, State::Asks { .. }), |row| {
+            row.child(
+                button("Answer").on_click(cx.listener(move |this, _, window, cx| {
+                    this.ask_about(id, window, cx);
+                })),
+            )
+        })
+        .when(has_failed || *state == State::Cancelled, |row| {
+            row.child(
+                button("Try again").on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(queue) = this.connection.read(cx).queue() {
+                        queue.again(id);
+                    }
+                })),
+            )
+        })
+        .when(!state.is_over(), |row| {
+            row.child(
+                controls::icon("cancel")
+                    .size(theme::SEGMENT_HEIGHT)
+                    .icon(IconName::X)
+                    .tooltip("Stop this one")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(queue) = this.connection.read(cx).queue() {
+                            queue.cancel(id);
+                        }
+                    })),
+            )
+        });
+    v_flex()
+        .id(("transfer", id))
+        .test_support()
+        .h(theme::TRANSFER_HEIGHT)
+        .w_full()
+        .px_3()
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .child(row)
+        .child(
+            div()
+                .h(theme::MARK_WIDTH)
+                .w_full()
+                .when(!is_done, |bar| bar.bg(colors.border))
+                .child(div().h_full().w(relative(part)).bg(color)),
+        )
+        .into_any_element()
+}
+
+/// After a key was pressed, GPUI holds that nothing is under the mouse until the mouse moves here.
+/// Files that come from the Explorer do not count as that, and would fall through. So it hears of
+/// a mouse as soon as they come.
+pub(crate) fn wakes_for_drops() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, (), window, _| {
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                let is_asleep = window.last_input_was_keyboard() && cx.has_active_drag();
+                if phase == DispatchPhase::Capture && is_asleep {
+                    let event = PlatformInput::MouseMove(event.clone());
+                    window.defer(cx, move |window, cx| {
+                        window.dispatch_event(event, cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+}
+
+/// How many are not over, on all these servers.
+pub fn unfinished<'a>(
+    connections: impl IntoIterator<Item = &'a Entity<Connection>>,
+    cx: &App,
+) -> usize {
+    let connections = connections.into_iter();
+    let count = connections.map(|connection| {
+        let transfers = connection.read(cx).transfers().iter();
+        transfers.filter(|one| !one.state.is_over()).count()
+    });
+    count.sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_how_far_it_is() {
+        let runs = |done, total| State::Runs {
+            done,
+            total,
+            per_second: 13_002_342,
+        };
+        assert_eq!(said(&runs(64, 100)), "64%, 12.4 MB/s");
+        // The last byte is not there before it is there.
+        assert_eq!(said(&runs(1999, 2000)), "99%, 12.4 MB/s");
+        assert_eq!(said(&runs(5, 0)), "Starting");
+        assert_eq!(percent(300, 200), 100);
+        assert_eq!(said(&State::Done { skipped: 2 }), "Done, 2 skipped");
+    }
+}

@@ -20,5 +20,6 @@ pub mod terminal;
 mod terminal_view;
 pub mod theme;
 mod toolbar;
+pub mod transfer_list;
 mod wire;
 pub mod workspace;
