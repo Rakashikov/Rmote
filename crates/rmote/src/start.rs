@@ -24,7 +24,7 @@ use crate::{
     actions::{CloseStart, START},
     controls::{Dot, dot, kind_icon},
     logo::logo,
-    motion, session_dialog, theme,
+    session_dialog, theme,
     workspace::{Workspace, now},
 };
 
