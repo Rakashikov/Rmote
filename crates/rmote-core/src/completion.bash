@@ -16,6 +16,13 @@ __rmote_rule() {
   __rmote_spec=$(complete -p -- "$1")
 }
 
+# Without the folders of Windows: looking through them takes seconds.
+__rmote_path=
+IFS=: read -r -a __rmote_folders <<< "$PATH"
+for __rmote_file in "${__rmote_folders[@]}"; do
+  [[ $__rmote_file == @(/mnt/[a-z]|/[a-z])/* ]] || __rmote_path+=${__rmote_path:+:}$__rmote_file
+done
+
 # In a shell of its own, so nothing that a rule does lasts.
 __rmote_work() {
   ulimit -t 5
@@ -26,7 +33,7 @@ __rmote_work() {
   compopt() { [[ $* == *filenames* ]] && has_names=1; return 0; }
   COMPREPLY=()
   if (( COMP_CWORD == 0 )); then
-    [[ $cur == */* ]] || { IFS=$'\n'; COMPREPLY=($(compgen -c -- "$cur")); IFS=$' \t\n'; }
+    [[ $cur == */* ]] || { IFS=$'\n'; COMPREPLY=($(PATH=$__rmote_path; compgen -c -- "$cur")); IFS=$' \t\n'; }
   elif [[ $__rmote_spec == 'complete '* && $__rmote_spec != *_minimal* ]]; then
     # The shell has quoted it itself.
     eval "set -- ${__rmote_spec#complete }"

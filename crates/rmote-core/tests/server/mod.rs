@@ -54,6 +54,8 @@ pub struct Rules {
     pub shell: Option<&'static str>,
     /// What the unseen shell answers, a letter for the kind before each. Without it there is no bash.
     pub completes: Option<Completes>,
+    /// How long it needs before the first question.
+    pub helper_thinks: Duration,
     /// Before anybody types.
     pub prompt: &'static str,
     /// How long the shell takes for the hidden line.
@@ -84,6 +86,7 @@ impl Default for Rules {
             health: None,
             shell: None,
             completes: None,
+            helper_thinks: Duration::ZERO,
             prompt: "$ ",
             thinks: Duration::ZERO,
             ignores_hooks: false,
@@ -527,7 +530,8 @@ impl server::Handler for Guest {
             let channel = self.channels.remove(&channel).unwrap();
             match self.rules.completes {
                 Some(answer) => {
-                    tokio::spawn(helper(channel, self.shared.clone(), answer));
+                    let thinks = self.rules.helper_thinks;
+                    tokio::spawn(helper(channel, self.shared.clone(), answer, thinks));
                 }
                 None => {
                     let _ = channel.exit_status(127).await;
@@ -615,7 +619,12 @@ impl server::Handler for Guest {
 
 /// Plays the script that completes. A word `hangs` never gets an answer, `late` one that is too late, and
 /// `slow` one that is just in time.
-async fn helper(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Completes) {
+async fn helper(
+    mut channel: Channel<Msg>,
+    shared: Arc<Shared>,
+    answer: Completes,
+    thinks: Duration,
+) {
     shared.open_helpers.fetch_add(1, Ordering::SeqCst);
     let (mut heard, mut is_ready) = (String::new(), false);
     while let Some(message) = channel.wait().await {
@@ -630,6 +639,7 @@ async fn helper(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Complete
             };
             heard.drain(..at + "__rmote_serve; exit\n".len());
             is_ready = true;
+            tokio::time::sleep(thinks).await;
             // What a login shell may say comes first.
             let _ = channel
                 .data_bytes(b"hello\r\nrmote-ready\x001\0".to_vec())

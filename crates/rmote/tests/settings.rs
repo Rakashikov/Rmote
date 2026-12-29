@@ -13,7 +13,7 @@ use std::fs;
 
 use gpui_kit::{TestAppContext, component::ActiveTheme as _};
 use rmote::{
-    settings::{self, Choices},
+    settings::{self, Choices, Completes},
     theme::{self, Accent, Tone},
 };
 use rmote_core::{Change, Scheme, Store};
@@ -171,5 +171,41 @@ async fn passwords_can_be_ruled_from_here(cx: &mut TestAppContext) {
         window
             .view
             .read_with(cx, |view, _| view.passwords().is_some())
+    );
+}
+
+#[test]
+fn old_settings_get_the_new_choices() {
+    let old: Choices = serde_json::from_str(r#"{"greets":false,"letters":15}"#).unwrap();
+    assert!(old.marks && old.suggests && old.remembers && !old.greets);
+    assert_eq!(
+        (old.completes, old.tells_after),
+        (Completes::AfterPause, Some(10))
+    );
+    let never: Choices =
+        serde_json::from_str(r#"{"tells_after":null,"completes":"Never"}"#).unwrap();
+    assert_eq!(
+        (never.completes, never.tells_after),
+        (Completes::Never, None)
+    );
+}
+
+#[gpui_kit::test]
+async fn the_terminal_page_says_what_commands_do(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let window = before.open(cx).await;
+    window.click("settings", cx);
+    window.let_time_pass(cx);
+    window.click("Terminal", cx);
+    window.let_time_pass(cx);
+    window.scrolls("letters", 260., cx);
+    window.click("With Tab", cx);
+    window.click("1 min", cx);
+    cx.run_until_parked();
+    let kept = written(&before);
+    assert_eq!(
+        (kept.completes, kept.tells_after),
+        (Completes::OnTab, Some(60))
     );
 }

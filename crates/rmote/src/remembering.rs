@@ -1,7 +1,7 @@
 //! Keeps the commands of each server, for all of its tabs together.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -278,6 +278,83 @@ fn delete(path: &Path) {
             _ => {}
         }
     }
+}
+
+/// How many commands of how many servers and systems are remembered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub commands: usize,
+    pub places: usize,
+}
+
+/// Those that no terminal has asked for since the start.
+fn closed_files(cx: &App) -> Option<(PathBuf, HashSet<String>)> {
+    let memory = cx.try_global::<Memory>()?;
+    let open = memory.open.iter();
+    // A file that could not be read is nobody's.
+    let read = open.filter(|(_, open)| open.read(cx).writer.is_some());
+    let names = read.map(|(whose, _)| whose.file()).collect();
+    Some((memory.folder.clone()?, names))
+}
+
+fn files_in(folder: &Path, open: &HashSet<String>) -> Vec<PathBuf> {
+    let files = fs::read_dir(folder).into_iter().flatten().flatten();
+    let files = files.map(|file| file.path()).filter(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        path.extension().is_some_and(|end| end == "json") && !open.contains(&*name)
+    });
+    files.collect()
+}
+
+pub fn count(cx: &App) -> Task<Count> {
+    let mut count = Count::default();
+    if let Some(memory) = cx.try_global::<Memory>() {
+        let open = memory.open.values();
+        for one in open.map(|open| open.read(cx).history.done().len()) {
+            count.commands += one;
+            count.places += usize::from(one > 0);
+        }
+    }
+    let closed = closed_files(cx);
+    cx.background_executor().spawn(async move {
+        let files = closed.map(|(folder, open)| files_in(&folder, &open));
+        for file in files.unwrap_or_default() {
+            let read = Store::<History>::new(file).read();
+            // Whatever is in a file that nobody can read is there all the same.
+            let one = read.map_or(1, |history| history.done().len());
+            count.commands += one;
+            count.places += usize::from(one > 0);
+        }
+        count
+    })
+}
+
+/// Everything, of all servers. It is gone from the disk when the task is done.
+pub fn clear(cx: &mut App) -> Task<()> {
+    let closed = closed_files(cx);
+    let open: Vec<_> = cx
+        .try_global::<Memory>()
+        .map(|memory| memory.open.values().cloned().collect())
+        .unwrap_or_default();
+    let mut writers = Vec::new();
+    for one in open {
+        one.update(cx, |one, cx| {
+            one.forget_all(cx);
+            writers.extend(one.writer.clone());
+        });
+    }
+    cx.background_executor().spawn(async move {
+        for writer in writers {
+            if let Some(Err(error)) = writer.write() {
+                tracing::warn!(%error, "some commands are still remembered");
+            }
+        }
+        let files = closed.map(|(folder, open)| files_in(&folder, &open));
+        files
+            .unwrap_or_default()
+            .iter()
+            .for_each(|file| delete(file));
+    })
 }
 
 /// The program ends, so this waits for the disk.

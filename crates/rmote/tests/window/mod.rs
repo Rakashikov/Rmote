@@ -321,6 +321,15 @@ impl Fixture {
             .read_with(cx, |view, cx| view.note(cx).unwrap_or_default().to_string())
     }
 
+    /// Scrolls by so many pixels where `id` is.
+    #[allow(dead_code, reason = "not every test needs it")]
+    pub fn scrolls(&self, id: impl Into<ElementId>, down: f32, cx: &mut TestAppContext) {
+        let way = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-down));
+        let turn = gpui_kit::ScrollDelta::Pixels(way);
+        self.in_window(cx, |window, cx| window.scroll(id, turn, cx));
+        self.in_window(cx, |_, _| {});
+    }
+
     pub fn change(&self, change: Change, cx: &mut TestAppContext) {
         let library = self.view.read_with(cx, |view, _| view.library().clone());
         library.update(cx, |library, cx| library.change(change, cx));

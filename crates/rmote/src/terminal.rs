@@ -1,6 +1,7 @@
 //! A program in its terminal: joins the shell with the screen it prints on.
 
 use std::{
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -443,13 +444,10 @@ impl Terminal {
     }
 
     /// Somebody who knows what a command line can go on with.
-    pub(crate) fn helper(
-        &self,
-        cx: &App,
-    ) -> Option<impl Future<Output = Option<Helper>> + Send + use<>> {
+    pub(crate) fn helper(&self, cx: &App) -> Pin<Box<dyn Future<Output = Option<Helper>> + Send>> {
         match &self.source {
-            Source::Server(connection) => Some(connection.read(cx).helper()),
-            Source::Program(_) => None,
+            Source::Server(connection) => Box::pin(connection.read(cx).helper()),
+            Source::Program(program) => Box::pin(program.helper()),
         }
     }
 
@@ -572,12 +570,20 @@ impl Terminal {
         self.typed = typed.clone();
         let (asks, asked) = async_channel::bounded(4);
         self.asks = Some(asks.clone());
-        if let Source::Server(connection) = &self.source
-            && settings::get(cx).marks
-        {
-            let kind = connection.read(cx).asks_for_shell();
+        if self.options.marks.unwrap_or(settings::get(cx).marks) {
+            let there = match &self.source {
+                Source::Server(connection) => Ok(connection.read(cx).asks_for_shell()),
+                Source::Program(program) => Err(program.clone()),
+            };
             let telling = async move {
-                let _ = asks.send(Ask::Kind(kind.await)).await;
+                let kind = match there {
+                    Ok(kind) => kind.await,
+                    Err(program) if program.has_own_shell() => program
+                        .ask(ShellKind::QUESTION)
+                        .and_then(|said| ShellKind::of(&String::from_utf8_lossy(&said))),
+                    Err(_) => None,
+                };
+                let _ = asks.send(Ask::Kind(kind)).await;
             };
             cx.background_executor().spawn(telling).detach();
         }

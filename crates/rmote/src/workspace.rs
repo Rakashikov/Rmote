@@ -181,9 +181,6 @@ impl AtStake {
     }
 }
 
-/// A command that took so long is worth a word when nobody watches.
-const LONG: Duration = Duration::from_secs(10);
-
 struct Tab {
     /// Of a program. A server has its own.
     name: SharedString,
@@ -769,7 +766,9 @@ impl Workspace {
         };
         let is_active = window.is_window_active();
         let in_sight = !self.is_start && ix == self.active;
-        if finished.lasted < LONG || in_sight && is_active {
+        let long = settings::get(cx).tells_after;
+        let is_long = long.is_some_and(|long| finished.lasted.as_secs() >= long.into());
+        if !is_long || in_sight && is_active {
             return;
         }
         let is_well = finished.code.is_none_or(|code| code == 0);

@@ -71,6 +71,22 @@ impl SessionForm {
                 |this, is_on| this.draft.options.terminal.highlights = is_on,
                 cx,
             ))
+            .child(controls::setting(
+                "Commands as blocks",
+                "How each one ended, its history and suggestions",
+                Self::choose(
+                    "marks",
+                    [
+                        (None, "Like Settings"),
+                        (Some(true), "On"),
+                        (Some(false), "Off"),
+                    ],
+                    options.terminal.marks,
+                    |this, marks| this.draft.options.terminal.marks = marks,
+                    cx,
+                ),
+                cx,
+            ))
             .when(is_ssh, |part| part.children(self.render_start(cx)))
             .child(
                 v_flex()

@@ -100,6 +100,9 @@ pub struct TerminalOptions {
     pub paste_delay: Option<u16>,
     /// Colours for words such as `error`.
     pub highlights: bool,
+    /// Whether its shell marks its commands. `None` is what the settings of RMote say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks: Option<bool>,
 }
 
 impl Default for TerminalOptions {
@@ -113,6 +116,7 @@ impl Default for TerminalOptions {
             log: None,
             paste_delay: None,
             highlights: false,
+            marks: None,
         }
     }
 }

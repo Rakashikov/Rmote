@@ -231,6 +231,63 @@ async fn marks_can_be_switched_off(cx: &mut TestAppContext) {
     window.until_so("the marks", cx, |cx| window.knows_commands(cx));
 }
 
+#[gpui_kit::test]
+async fn a_server_can_go_without_marks(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut web = before.host("web-01", None);
+    web.options.terminal.marks = Some(false);
+    let window = before.open(cx).await;
+    window.befriend();
+    window.server.rule(|rules| rules.shell = Some(BASH));
+    window.change(Change::Put(web.clone()), cx);
+    let written = std::fs::read_to_string(before.files().join("hosts.json")).unwrap();
+    assert!(written.contains(r#""marks":false"#) || written.contains(r#""marks": false"#));
+    window.connect(cx);
+    window.prompt(cx);
+    window.rest(cx);
+    assert!(!window.knows_commands(cx));
+    assert_eq!(window.server.hooks(), 0);
+}
+
+#[gpui_kit::test]
+async fn clearing_asks_and_empties_every_file(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    // One that no terminal has asked for since the start.
+    let other = before.files().join("history").join("77.json");
+    let mut history = History::default();
+    history.add(Done {
+        command: "uptime".to_owned(),
+        ..Done::default()
+    });
+    Store::new(other.clone()).replace(&history).unwrap();
+    window.keys("ctrl-,", cx);
+    window.let_time_pass(cx);
+    window.click("Terminal", cx);
+    window.let_time_pass(cx);
+    window.scrolls("letters", 260., cx);
+    let count = |cx: &mut TestAppContext| {
+        let counted = cx.update(|cx| rmote::remembering::count(cx));
+        cx.foreground_executor().block_test(counted)
+    };
+    assert_eq!((count(cx).commands, count(cx).places), (2, 2));
+    window.click("clear history", cx);
+    window.let_time_pass(cx);
+    window.keys("enter", cx);
+    window.let_time_pass(cx);
+    assert!(other.exists(), "a key alone deletes nothing");
+    window.click("clear history", cx);
+    window.let_time_pass(cx);
+    window.click_label("Forget", cx);
+    window.until_so("the end of them", cx, |_| !other.exists());
+    window.until_so("the end of the others", cx, |_| {
+        on_disk(&before, &web).is_empty()
+    });
+    assert_eq!(window.remembers(cx), [""; 0]);
+    assert_eq!(count(cx).commands, 0);
+}
+
 /// Two commands are over, and the shell waits for the next one.
 async fn answered(cx: &mut TestAppContext) -> Fixture {
     let window = open(cx).await;

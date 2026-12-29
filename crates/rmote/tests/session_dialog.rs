@@ -217,6 +217,7 @@ async fn a_change_brings_everything_back(cx: &mut TestAppContext) {
             log: Some("C:/logs/web.txt".into()),
             paste_delay: Some(20),
             highlights: true,
+            marks: Some(false),
         },
         bookmark: Bookmark {
             locks_title: true,

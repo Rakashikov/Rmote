@@ -51,7 +51,8 @@ pub(crate) struct Place {
 enum Knows {
     #[default]
     Nothing,
-    Begins,
+    /// It takes a moment, and lasts longer than one line.
+    Begins(#[expect(dead_code, reason = "it goes on as long as it is held")] Task<()>),
     /// `None` when there is nobody who could help.
     Is(Option<Helper>),
 }
@@ -483,28 +484,20 @@ impl CompletionList {
         let terminal = self.terminal.read(cx);
         let task = match &self.knows {
             Knows::Nothing => {
-                let Some(helper) = terminal.helper(cx) else {
-                    self.knows = Knows::Is(None);
-                    self.ask(cx);
-                    return;
-                };
-                self.knows = Knows::Begins;
-                cx.spawn(async move |this, cx| {
+                let helper = terminal.helper(cx);
+                let beginning = cx.spawn(async move |this, cx| {
                     let helper = helper.await;
                     let _ = this.update(cx, |this, cx| {
                         this.knows = Knows::Is(helper);
                         this.asking = None;
                         this.ask(cx);
                     });
-                })
+                });
+                self.knows = Knows::Begins(beginning);
+                Task::ready(())
             }
-            Knows::Begins => {
-                // The one that waits for it asks about whatever is there then.
-                if let Some((asked, _)) = &mut self.asking {
-                    *asked = aim;
-                }
-                return;
-            }
+            // Whoever waits for it asks about whatever is there then.
+            Knows::Begins(_) => Task::ready(()),
             Knows::Is(None) => {
                 self.hear(aim, None, cx);
                 return;

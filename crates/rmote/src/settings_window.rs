@@ -3,11 +3,11 @@
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, WeakEntity, Window,
+    Subscription, Task, TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, WindowExt as _,
-        button::Button,
+        ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariant},
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
@@ -22,8 +22,10 @@ use crate::{
     controls::{self, Segment},
     keeper::Keeper,
     motion::{Entrance, Motion, Slider},
+    popup,
+    remembering::{self, Count},
     session_dialog::FONTS,
-    settings::{self, Choices, Cursor, Held},
+    settings::{self, Choices, Completes, Cursor, Held},
     theme::{self, Accent, TextSize, Tone},
     workspace::Workspace,
 };
@@ -71,6 +73,9 @@ struct SettingsView {
     fonts: Vec<SharedString>,
     keeper: Entity<Keeper>,
     workspace: WeakEntity<Workspace>,
+    /// `None` until the files were looked at.
+    count: Option<Count>,
+    counting: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -125,7 +130,9 @@ impl SettingsView {
         let is_there = |font: &&str| installed.iter().any(|one| one == font);
         // The first one comes with RMote.
         let fonts = FONTS.into_iter().skip(1).filter(is_there);
-        Self {
+        let mut this = Self {
+            count: None,
+            counting: None,
             section: Section::Appearance,
             slider: Slider::default(),
             entrance: Entrance::default(),
@@ -136,7 +143,9 @@ impl SettingsView {
             ],
             keeper,
             workspace,
-        }
+        };
+        this.count(cx);
+        this
     }
 
     fn render_nav(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -256,7 +265,26 @@ impl SettingsView {
         ]
     }
 
-    fn terminal(&self, choices: &Choices, cx: &App) -> Vec<AnyElement> {
+    fn count(&mut self, cx: &mut Context<Self>) {
+        let count = remembering::count(cx);
+        self.counting = Some(cx.spawn(async move |this, cx| {
+            let count = count.await;
+            let _ = this.update(cx, |this, cx| {
+                this.count = Some(count);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn told(&self) -> String {
+        let place = "On this computer, up to 5,000 for each server, as plain text";
+        match self.count.map(told) {
+            Some(now) => format!("{place}. Now: {now}"),
+            None => place.to_owned(),
+        }
+    }
+
+    fn terminal(&self, choices: &Choices, cx: &Context<Self>) -> Vec<AnyElement> {
         let fonts = self.fonts.clone();
         let font = choices.font.clone();
         let font = font.map_or_else(|| SharedString::from("Geist Mono"), Into::into);
@@ -319,6 +347,35 @@ impl SettingsView {
                 choices.cursor = cursor;
             })
         });
+        let completes = [
+            (Completes::AfterPause, "After a pause"),
+            (Completes::OnTab, "With Tab"),
+            (Completes::Never, "Never"),
+        ];
+        let completes = completes.map(|(when, label)| {
+            choice(label, choices.completes == when, move |choices| {
+                choices.completes = when;
+            })
+        });
+        let tells = [(Some(10), "10 s"), (Some(60), "1 min"), (None, "Never")];
+        let tells = tells.map(|(after, label)| {
+            choice(label, choices.tells_after == after, move |choices| {
+                choices.tells_after = after;
+            })
+        });
+        let count = self.count.unwrap_or_default();
+        let clear = Button::new("clear history")
+            .label("Clear…")
+            .disabled(count.commands == 0)
+            .on_click(cx.listener(move |_, _, window, cx| ask_to_clear(count, window, cx)));
+        let remembers = Switch::new("remembers")
+            .accessibility_label("Remember commands")
+            .checked(choices.remembers)
+            .on_click(|is_on, _, cx| {
+                let is_on = *is_on;
+                settings::change(cx, move |choices| choices.remembers = is_on);
+            });
+        let remembers = h_flex().gap_3().child(clear).child(remembers);
         vec![
             render_sample(choices, cx),
             controls::setting("Font", "", font, cx),
@@ -330,6 +387,35 @@ impl SettingsView {
                 controls::segments("cursor", cursors),
                 cx,
             ),
+            heading("Commands", cx),
+            toggle(
+                "Mark commands",
+                "Where each began, how long it took and how it ended. Nothing is written on the server",
+                choices.marks,
+                |choices, is_on| choices.marks = is_on,
+                cx,
+            ),
+            toggle(
+                "Suggest commands",
+                "Grey words after the cursor. The right arrow takes them",
+                choices.suggests,
+                |choices, is_on| choices.suggests = is_on,
+                cx,
+            ),
+            controls::setting(
+                "Offer the next word",
+                "A list at the cursor: actions, services, branches, files",
+                controls::segments("completes", completes),
+                cx,
+            ),
+            controls::setting("Remember commands", self.told(), remembers, cx),
+            controls::setting(
+                "Tell me when a long command ends",
+                "If its tab is out of sight, and it took this long",
+                controls::segments("tells after", tells),
+                cx,
+            ),
+            heading("Servers", cx),
             toggle(
                 "Greet on a server",
                 "How it is, who works there, and what needs attention",
@@ -400,6 +486,58 @@ impl SettingsView {
             ),
         ]
     }
+}
+
+fn told(count: Count) -> String {
+    let commands = match count.commands {
+        0 => return "none".to_owned(),
+        1 => "1 command".to_owned(),
+        many => format!("{many} commands"),
+    };
+    match count.places {
+        1 => format!("{commands} of 1 server"),
+        many => format!("{commands} of {many} servers"),
+    }
+}
+
+fn ask_to_clear(count: Count, window: &mut Window, cx: &mut Context<SettingsView>) {
+    let view = cx.entity();
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let view = view.clone();
+        let goes = [told(count).into(), "What is suggested from them".into()];
+        let stays = [
+            "Servers, passwords and settings".into(),
+            "The history on the servers themselves".into(),
+        ];
+        dialog
+            .confirm()
+            .width(theme::QUESTION_WIDTH)
+            .title("Forget all commands?")
+            .ok_text("Forget")
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .child(popup::fate(&goes, &stays, cx))
+            .on_ok(move |_, _, cx| {
+                let cleared = remembering::clear(cx);
+                let view = view.clone();
+                cx.spawn(async move |cx| {
+                    cleared.await;
+                    view.update(cx, SettingsView::count);
+                })
+                .detach();
+                true
+            })
+    });
+}
+
+fn heading(text: &'static str, cx: &App) -> AnyElement {
+    div()
+        .pt_5()
+        .pb_1()
+        .font_semibold()
+        .text_color(cx.theme().link)
+        .child(text)
+        .into_any_element()
 }
 
 fn note(text: &'static str, cx: &App) -> AnyElement {

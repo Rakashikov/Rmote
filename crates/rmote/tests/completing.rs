@@ -143,6 +143,31 @@ async fn open_with(cx: &mut TestAppContext, completes: Completes, moves: Motion)
     window
 }
 
+#[gpui_kit::test]
+async fn a_line_that_is_gone_does_not_stop_the_helper(cx: &mut TestAppContext) {
+    prepare(cx);
+    let window = Before::new().open(cx).await;
+    window.befriend();
+    window.server.rule(|rules| {
+        rules.shell = Some(BASH);
+        rules.completes = Some(answer);
+        rules.helper_thinks = Duration::from_millis(400);
+    });
+    window.connect(cx);
+    let terminal = window.terminal(cx);
+    window.until_so("the marks", cx, |cx| {
+        terminal.read_with(cx, |terminal, _| terminal.knows_commands())
+    });
+    window.types("echo", cx);
+    window.until("the helper", cx, |_| window.server.helpers() == 1);
+    window.keys("enter", cx);
+    std::thread::sleep(Duration::from_millis(600));
+    window.settles(cx);
+    window.begins("systemctl st", true, cx);
+    window.passes(600, cx);
+    assert_eq!(window.list(cx).unwrap(), ["status", "stop", "start"]);
+}
+
 async fn open(cx: &mut TestAppContext) -> Fixture {
     open_with(cx, Completes::AfterPause, Motion::Vivid).await
 }

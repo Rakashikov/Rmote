@@ -36,6 +36,8 @@ pub struct Choices {
     pub suggests: bool,
     /// When the list with the next words comes.
     pub completes: Completes,
+    /// A command that took so many seconds is told about when nobody watches.
+    pub tells_after: Option<u16>,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -62,6 +64,7 @@ impl Default for Choices {
             remembers: true,
             suggests: true,
             completes: Completes::AfterPause,
+            tells_after: Some(10),
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,

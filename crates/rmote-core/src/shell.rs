@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::process::CommandExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
 };
@@ -14,7 +14,7 @@ use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 
-use crate::{Wsl, remote::Remote};
+use crate::{Helper, Wsl, completion::Pipe, remote::Remote, session::net};
 
 /// So many pieces wait to be read. Then the program has to wait, too.
 pub const PIECES: usize = 16;
@@ -56,6 +56,78 @@ impl Program {
 
     pub fn is_wsl(&self) -> bool {
         self.file.ends_with("wsl.exe")
+    }
+
+    /// Begins with the usual shell of its system, and not with a command.
+    pub fn has_own_shell(&self) -> bool {
+        self.is_wsl() && !self.args.iter().any(|arg| arg == "-e")
+    }
+
+    /// Something else in the same system, for the same user and without a window.
+    fn beside(&self, args: &[&str]) -> Option<Command> {
+        if !self.is_wsl() {
+            return None;
+        }
+        let mut command = Command::new(&self.file);
+        for pair in self.args.chunks(2) {
+            match pair {
+                [option, value] if option == "-d" || option == "-u" => {
+                    command.args([option, value]);
+                }
+                _ => break,
+            }
+        }
+        command.args(["--cd", "~", "-e"]).args(args);
+        command.creation_flags(CREATE_NO_WINDOW);
+        Some(command)
+    }
+
+    /// Asks a system of Linux something. Takes a moment: not for the thread of the window.
+    pub fn ask(&self, question: &str) -> Option<Vec<u8>> {
+        let mut command = self.beside(&["sh", "-c", question])?;
+        let said = command.stdin(Stdio::null()).output().ok()?;
+        Some(said.stdout)
+    }
+
+    /// Somebody there who knows what a command line can go on with.
+    pub fn helper(&self) -> impl Future<Output = Option<Helper>> + Send + use<> {
+        let program = self.clone();
+        let begun = net().filter(|_| self.is_wsl()).map(|net| {
+            net.spawn(Helper::begin(Box::new(move || {
+                let program = program.clone();
+                Box::pin(async move { program.pipe() })
+            })))
+        });
+        async move { begun?.await.ok().flatten() }
+    }
+
+    fn pipe(&self) -> Option<Pipe> {
+        let mut command = self.beside(&["bash", "--norc", "--noprofile"])?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::null()).spawn().ok()?;
+        let (mut input, mut output) = (child.stdin.take()?, child.stdout.take()?);
+        let (to, mut asks) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tell, from) = tokio::sync::mpsc::channel(16);
+        thread::spawn(move || {
+            while let Some(ask) = asks.blocking_recv() {
+                if input.write_all(&ask).and_then(|()| input.flush()).is_err() {
+                    break;
+                }
+            }
+            // Whatever hangs there must not stay.
+            drop(input);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        thread::spawn(move || {
+            let mut piece = [0; 8 * 1024];
+            while let Ok(length @ 1..) = output.read(&mut piece) {
+                if tell.blocking_send(piece[..length].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(Pipe { to, from })
     }
 
     /// What a new tab starts.
@@ -311,6 +383,44 @@ fn distributions(list: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_is_asked_without_a_window() {
+        let args = |program: &Program| {
+            let command = program.beside(&["bash", "--norc"])?;
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned());
+            Some(args.collect::<Vec<_>>().join(" "))
+        };
+        let own = Wsl {
+            system: Some("My Linux".to_owned()),
+            user: Some("root".to_owned()),
+            folder: Some("/srv".to_owned()),
+            command: None,
+        };
+        let mut program = Program::wsl(&own);
+        assert!(program.has_own_shell());
+        let wanted = "-d My Linux -u root --cd ~ -e bash --norc";
+        assert_eq!(args(&program).as_deref(), Some(wanted));
+        program = Program::wsl(&Wsl {
+            command: Some("htop -d 5".to_owned()),
+            ..own
+        });
+        assert!(!program.has_own_shell());
+        assert_eq!(args(&program).as_deref(), Some(wanted));
+        assert_eq!(
+            args(&Program::wsl(&Wsl::default())).as_deref(),
+            Some("--cd ~ -e bash --norc")
+        );
+    }
+
+    #[test]
+    fn powershell_is_left_alone() {
+        let program = Program::powershell();
+        assert!(!program.has_own_shell());
+        assert!(program.beside(&["bash"]).is_none() && program.ask("echo").is_none());
+    }
 
     #[test]
     fn distributions_are_read_from_utf_16() {

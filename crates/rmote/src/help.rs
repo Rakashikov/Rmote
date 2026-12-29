@@ -37,6 +37,8 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
                 "Take what is suggested, or a word of it",
                 "Right, Ctrl+Right",
             ),
+            ("Take what the list offers", "Tab, or Down and Enter"),
+            ("What can come next", "Ctrl+Space"),
             ("Previous or next command", "Ctrl+Shift+Up, Ctrl+Shift+Down"),
             ("Larger or smaller text", "Ctrl+=, Ctrl+-"),
             ("Scroll a page", "Shift+Page Up, Shift+Page Down"),
@@ -136,4 +138,25 @@ fn close() -> gpui_kit::component::button::Button {
     controls::main_action("close help")
         .label("Close")
         .on_click(|_, window, cx| window.close_dialog(cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_new_key_is_in_the_help() {
+        let (_, keys) = KEYS[1];
+        let all: Vec<_> = keys.iter().map(|(_, keys)| *keys).collect();
+        let all = all.join(", ");
+        for key in [
+            "Tab",
+            "Ctrl+Space",
+            "Ctrl+Shift+R",
+            "Ctrl+Shift+Up",
+            "Ctrl+Right",
+        ] {
+            assert!(all.contains(key), "{key}");
+        }
+    }
 }

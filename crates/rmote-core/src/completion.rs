@@ -17,7 +17,7 @@ const SCRIPT: &str = include_str!("completion.bash");
 const START: Duration = Duration::from_secs(5);
 /// Nobody waits longer for an answer.
 const PATIENCE: Duration = Duration::from_secs(1);
-/// So often it may begin anew after a rule that hangs.
+/// So often in a row it may begin anew after a rule that hangs.
 const TRIES: usize = 3;
 /// So many are offered.
 const MOST: usize = 300;
@@ -164,6 +164,8 @@ async fn serve(open: Open, talk: Talk, mut waiting: mpsc::UnboundedReceiver<Wait
         if answer.is_none() {
             // It hangs, or is gone. Its answer would come when nobody wants it any more.
             talk = None;
+        } else {
+            tries = TRIES;
         }
         let _ = next.answer.send(answer);
     }

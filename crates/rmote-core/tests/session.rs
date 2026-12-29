@@ -1884,6 +1884,17 @@ fn a_hanging_rule_ends_the_helper_and_not_the_terminal() {
 }
 
 #[test]
+fn an_answer_makes_up_for_a_rule_that_hangs() {
+    let server = completing(|words, _| vec![format!("w{}x", words[1])]);
+    let (_talk, helper) = helper(&server);
+    let helper = helper.unwrap();
+    for _ in 0..5 {
+        assert_eq!(complete(&helper, "a hangs"), None);
+        assert_eq!(complete(&helper, "a b").unwrap(), ["bx"]);
+    }
+}
+
+#[test]
 fn a_server_without_bash_is_asked_once() {
     let server = Server::start(Rules::default());
     let (_talk, helper) = helper(&server);
