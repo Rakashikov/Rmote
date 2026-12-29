@@ -11,9 +11,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    Modifiers, MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
@@ -55,7 +55,15 @@ use crate::{
     workspace::now,
 };
 
+/// Files that are dragged, and not dropped yet.
+pub(crate) struct Drop {
+    pub is_over: bool,
+    /// The one below the mouse.
+    pub folder: Option<RemotePath>,
+}
+
 pub struct FilePanel {
+    pub(crate) drop: Option<Drop>,
     pub(crate) connection: Entity<Connection>,
     pub(crate) downloads: Entity<Downloads>,
     /// Uploads into this folder that it shows already.
@@ -168,6 +176,7 @@ impl FilePanel {
             connection,
             downloads,
             arrived: HashSet::new(),
+            drop: None,
             asking: None,
             postponed: HashSet::new(),
             beside: None,
@@ -676,7 +685,18 @@ impl FilePanel {
             return element;
         }
         let into = folder.clone();
+        let (files, carried) = (folder.clone(), folder.clone());
         element
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.dragged(event, files.as_ref(), cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<Carried>, _, cx| {
+                    this.dragged(event, carried.as_ref(), cx);
+                }),
+            )
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_active))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.upload(paths.paths().to_vec(), folder.clone(), window, cx);
@@ -686,6 +706,23 @@ impl FilePanel {
                 cx.stop_propagation();
                 this.upload(carried.0.clone(), into.clone(), window, cx);
             }))
+    }
+
+    /// The whole panel hears of it first, and then the folders in it.
+    fn dragged<T>(
+        &mut self,
+        event: &DragMoveEvent<T>,
+        folder: Option<&RemotePath>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_over = event.bounds.contains(&event.event.position);
+        if folder.is_none() || is_over {
+            self.drop = Some(Drop {
+                is_over,
+                folder: folder.cloned(),
+            });
+            cx.notify();
+        }
     }
 
     fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -899,8 +936,7 @@ impl Render for FilePanel {
                     menu
                 }
             });
-        let has_folder = self.path.is_some();
-        let panel = v_flex().id("files").test_support().size_full();
+        let panel = v_flex().id("files").test_support().relative().size_full();
         self.takes_drops(panel, None, cx)
             .on_action(cx.listener(|this, _: &FilesLeave, window, cx| this.leave(window, cx)))
             .on_action(cx.listener(|this, _: &FileRefresh, window, cx| this.refresh(window, cx)))
@@ -937,9 +973,9 @@ impl Render for FilePanel {
             .child(list)
             .children(self.render_picked(cx))
             .children(self.render_foot(cx))
-            .when(has_folder, |panel| panel.child(Self::render_drop_hint(cx)))
             .children(self.render_edits(cx))
             .children(self.render_transfers(cx))
+            .children(self.render_drop_here(cx))
     }
 }
 

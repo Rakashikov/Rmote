@@ -62,6 +62,7 @@ impl Render for Load {
             .py_1()
             .rounded(colors.radius)
             .bg(colors.popover)
+            .text_color(colors.popover_foreground)
             .border_1()
             .border_color(colors.border)
             .text_sm()

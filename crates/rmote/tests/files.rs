@@ -510,10 +510,46 @@ async fn dropped_files_go_into_the_folder_in_sight(cx: &mut TestAppContext) {
     let dir = window.folder.path().join("dir");
     window.drop_on("file list", &[&one, &dir], cx);
     window.until_done(cx);
+    assert!(!window.sees("drop here", cx));
     window.until_file("one.txt", cx);
     window.until_file("dir", cx);
     assert_eq!(tree.read("/home/me/dir/two.txt").unwrap(), b"two");
     assert_eq!(window.picked(cx), ["notes.txt"]);
+}
+
+#[gpui_kit::test]
+async fn the_place_to_drop_shows_only_while_files_are_dragged(cx: &mut TestAppContext) {
+    let (_before, window) = open(&home(), cx).await;
+    window.until_file("notes.txt", cx);
+    let one = window.here("one.txt", b"one");
+    let send = |event, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+        window.let_time_pass(cx);
+    };
+    let middle = |id: &'static str, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| window.find(id).bounds().center())
+    };
+    let is_shown = |cx: &mut TestAppContext| window.sees("drop here", cx);
+    assert!(!is_shown(cx));
+    // Already over the terminal it tells where they can go.
+    let position = middle("terminal", cx);
+    let paths = ExternalPaths([one].into_iter().collect());
+    send(FileDropEvent::Entered { position, paths }, cx);
+    assert!(is_shown(cx));
+    let whole = window.in_window(cx, |window, _| {
+        window.find("drop here").bounds() == window.find("files").bounds()
+    });
+    assert!(whole, "it covers the whole panel");
+    let position = middle("file site", cx);
+    send(FileDropEvent::Pending { position }, cx);
+    assert!(window.sees("drop into /home/me/site", cx));
+    let position = middle("file notes.txt", cx);
+    send(FileDropEvent::Pending { position }, cx);
+    assert!(window.sees("drop into /home/me", cx));
+    send(FileDropEvent::Exited, cx);
+    assert!(!is_shown(cx));
 }
 
 #[gpui_kit::test]

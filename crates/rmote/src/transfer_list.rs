@@ -26,7 +26,7 @@ use crate::{
     controls,
     effects::{self, Spot},
     file_panel::{FilePanel, bytes},
-    file_questions, settings, theme,
+    file_questions, popup, settings, theme,
 };
 
 /// Where downloads go, the same for every server. Empty until somebody chose.
@@ -296,21 +296,54 @@ impl FilePanel {
             )
     }
 
-    pub(crate) fn render_drop_hint(cx: &App) -> impl IntoElement + use<> {
-        div()
-            .flex_none()
-            .mx_3()
-            .my_2()
-            .h(theme::DROP_HEIGHT)
-            .flex()
+    /// Over the whole panel, while files are dragged. The folders stay in sight below: a drop on one
+    /// goes into it.
+    pub(crate) fn render_drop_here(&self, cx: &App) -> Option<AnyElement> {
+        // A drag that has ended tells nobody.
+        let drop = self.drop.as_ref().filter(|_| cx.has_active_drag())?;
+        let into = drop.folder.as_ref().or(self.path.as_ref())?.to_string();
+        let colors = cx.theme();
+        let color = colors.primary;
+        let words = v_flex()
+            .max_w_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .items_center()
+            .rounded(colors.radius)
+            .bg(colors.popover)
+            .child(popup::tile(IconName::Upload, color))
+            .child(div().font_semibold().child("Drop to upload"))
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(colors.muted_foreground)
+                    .child(format!("into {into}")),
+            );
+        let place = v_flex()
+            .id(SharedString::from(format!("drop into {into}")))
+            .test_support()
+            .size_full()
+            .p_4()
             .items_center()
             .justify_center()
-            .rounded(cx.theme().radius)
-            .border_1()
+            .rounded(colors.radius)
+            .border_2()
             .border_dashed()
-            .border_color(cx.theme().input)
-            .text_color(cx.theme().muted_foreground)
-            .child("Drop files here to upload")
+            .border_color(if drop.is_over { color } else { colors.input })
+            .when(drop.is_over, |place| place.bg(color.opacity(0.1)))
+            .child(words);
+        let cover = div()
+            .id("drop here")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .p_2()
+            .bg(colors.background.opacity(0.8))
+            .child(place);
+        Some(cover.into_any_element())
     }
 
     pub(crate) fn render_transfers(&self, cx: &Context<Self>) -> Option<AnyElement> {
