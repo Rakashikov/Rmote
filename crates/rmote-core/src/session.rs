@@ -29,7 +29,7 @@ use tokio::{
 
 use crate::{
     Address, Credential, Entry, Error, FileError, Files, Hop, Known, KnownHosts, Offer, Proxy,
-    Route, Said, Secret, Shell, TERM, Vault, Way, With, files,
+    Route, Said, Secret, Shell, TERM, Vault, Way, With, file_work, files,
     health::{self, Health},
     remote,
     route::{self, Line, Refusal},
@@ -225,6 +225,10 @@ pub enum Answer {
     Cancel,
 }
 
+/// What a command may say that runs beside the terminals, and how long it may take.
+const SAID: usize = 64 * 1024;
+const PATIENCE: Duration = Duration::from_secs(3);
+
 enum Order {
     Answer(Answer),
     Reconnect,
@@ -241,6 +245,11 @@ enum Order {
     /// The same.
     Look {
         seen: oneshot::Sender<Option<Health>>,
+    },
+    /// The same.
+    Ask {
+        command: String,
+        answer: oneshot::Sender<Option<Vec<u8>>>,
     },
 }
 
@@ -358,6 +367,14 @@ impl Session {
         let (seen, answer) = oneshot::channel();
         let _ = self.orders.send(Order::Look { seen });
         async move { answer.await.unwrap_or(None) }
+    }
+
+    /// What a command says that runs beside the terminals. Takes a few seconds at most.
+    pub fn ask(&self, command: &str) -> impl Future<Output = Option<Vec<u8>>> + Send + use<> {
+        let (answer, said) = oneshot::channel();
+        let command = command.to_owned();
+        let _ = self.orders.send(Order::Ask { command, answer });
+        async move { said.await.unwrap_or(None) }
     }
 
     /// They wait while there is no connection.
@@ -574,7 +591,8 @@ impl Worker {
                         Order::Answer(_)
                         | Order::Shell { .. }
                         | Order::Files { .. }
-                        | Order::Look { .. },
+                        | Order::Look { .. }
+                        | Order::Ask { .. },
                     ) => {}
                 }
             }
@@ -614,7 +632,8 @@ impl Worker {
                     Order::Reconnect
                     | Order::Shell { .. }
                     | Order::Files { .. }
-                    | Order::Look { .. },
+                    | Order::Look { .. }
+                    | Order::Ask { .. },
                 ) => {}
             }
         }
@@ -1075,6 +1094,14 @@ impl Worker {
                         let server = server.clone();
                         tokio::spawn(async move {
                             let _ = seen.send(health::ask(server).await);
+                        });
+                    }
+                    Some(Order::Ask { command, answer }) => {
+                        let server = Arc::downgrade(&server);
+                        tokio::spawn(async move {
+                            let asking = file_work::answer(&server, command.into_bytes(), SAID);
+                            let said = timeout(PATIENCE, asking).await;
+                            let _ = answer.send(said.ok().and_then(Result::ok).map(|it| it.1));
                         });
                     }
                     Some(Order::Answer(_) | Order::Reconnect) => {}

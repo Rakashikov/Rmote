@@ -31,7 +31,7 @@ pub use confirm::Confirmed;
 pub use editing::{Editing, Saved};
 pub use files::{FileError, Files, Inside, Item, Kind};
 pub use health::{Disk, Health, Need, Room, Seen};
-pub use hook::{ShellKind, hook};
+pub use hook::{ShellKind, hook, hook_here, new_word};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};
 pub use options::{

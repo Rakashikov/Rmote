@@ -256,6 +256,42 @@ fn a_full_screen_program_is_a_block_without_output() {
 }
 
 #[test]
+fn a_shell_inside_of_a_command_marks_its_own() {
+    let mut screen = screen();
+    screen.feed((prompt() + &format!("sudo -i\r\n\x1b]133;C;{WORD}\x07")).as_bytes());
+    screen.feed((prompt() + &run("cmd1", "answer 1\r\n", 0)).as_bytes());
+    let end = |screen: &Screen, ix: usize| (screen.blocks()[ix].output, screen.blocks()[ix].end);
+    assert_eq!(end(&screen, 0), (1, Some(1)));
+    assert_eq!(end(&screen, 1), (2, Some(3)));
+    // The end of the outer one says nothing about the inner ones.
+    let events = screen
+        .feed(format!("exit\r\n\x1b]133;C;{WORD}\x07logout\r\n\x1b]133;D;0;{WORD}\x07").as_bytes());
+    assert!(matches!(&events[1], ScreenEvent::Ended { command, .. } if command == "exit"));
+    assert_eq!(
+        screen.feed(format!("\x1b]133;D;0;{WORD}\x07").as_bytes()),
+        []
+    );
+}
+
+#[test]
+fn a_new_shell_begins_anew() {
+    let mut screen = screen();
+    screen.feed((prompt() + &format!("top\r\n\x1b]133;C;{WORD}\x07")).as_bytes());
+    assert!(screen.knows_commands());
+    screen.listen_for("other".to_owned());
+    assert!(!screen.knows_commands());
+    assert_eq!(screen.blocks()[0].state, BlockState::Done);
+    assert_eq!(screen.feed((prompt() + &run("ls", "", 0)).as_bytes()), []);
+}
+
+#[test]
+fn the_letters_before_the_cursor_are_told() {
+    let mut screen = screen();
+    screen.feed("a\r\nя漢$  x\x1b[D".as_bytes());
+    assert_eq!(screen.before_cursor(), "я漢$  ");
+}
+
+#[test]
 fn an_empty_enter_is_no_block() {
     let mut screen = screen();
     let empty = format!("\r\n\x1b]133;D;0;{WORD}\x07{}", prompt());

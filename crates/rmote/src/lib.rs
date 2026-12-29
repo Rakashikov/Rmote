@@ -13,6 +13,7 @@ mod file_questions;
 mod find_bar;
 mod greeting;
 mod help;
+mod hooking;
 mod intro;
 pub mod keeper;
 pub mod library;

@@ -5,17 +5,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_channel::{Receiver, Sender};
-use futures_lite::future::or;
+use async_channel::{Receiver, RecvError, Sender};
+use futures_lite::future::{or, pending};
 use gpui_kit::{
     App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, TerminalOptions};
+use rmote_core::{
+    Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind, TerminalOptions,
+    new_word,
+};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
     connection::{Connection, StatusChanged},
     greeting::{Facts, greeting},
+    hooking::{Act, Hooking, Look, Typed},
     recording::Recording,
     settings::{self, Held},
     theme,
@@ -108,6 +112,10 @@ pub struct Terminal {
     shell: Option<Arc<Shell>>,
     /// Typed before the program was there.
     waiting: Vec<u8>,
+    /// What stands on the line of the shell because of the user. Held while anything is written.
+    typed: Arc<Mutex<Typed>>,
+    /// To whoever reads what the shell says.
+    asks: Option<Sender<Ask>>,
     state: State,
     title: Option<SharedString>,
     running: Option<Task<()>>,
@@ -148,6 +156,8 @@ impl Terminal {
             size: None,
             shell: None,
             waiting: Vec::new(),
+            typed: Arc::default(),
+            asks: None,
             state,
             title: None,
             running: None,
@@ -356,8 +366,20 @@ impl Terminal {
         }
         match &self.shell {
             // When it has ended just now the news of it is on its way.
-            Some(shell) => drop(shell.write(bytes)),
+            Some(shell) => write_typed(&self.typed, shell, bytes),
             None => self.waiting.extend(bytes),
+        }
+    }
+
+    /// Whether the shell tells where its commands begin and how they end.
+    pub fn knows_commands(&self) -> bool {
+        self.screen.lock().knows_commands()
+    }
+
+    /// The user has gone into another shell, whose commands are to be marked, too.
+    pub fn hook_here(&self) {
+        if let Some(asks) = &self.asks {
+            let _ = asks.try_send(Ask::HookHere);
         }
     }
 
@@ -383,6 +405,23 @@ impl Terminal {
     fn run(&mut self, size: Size, cx: &mut Context<Self>) -> Task<()> {
         let welcome = self.welcome.take();
         let is_server = matches!(self.source, Source::Server(_));
+        let word = new_word();
+        if let Some(word) = &word {
+            self.screen.lock().listen_for(word.clone());
+        }
+        let typed = Arc::<Mutex<Typed>>::default();
+        self.typed = typed.clone();
+        let (asks, asked) = async_channel::bounded(4);
+        self.asks = Some(asks.clone());
+        if let Source::Server(connection) = &self.source
+            && settings::get(cx).marks
+        {
+            let kind = connection.read(cx).asks_for_shell();
+            let telling = async move {
+                let _ = asks.send(Ask::Kind(kind.await)).await;
+            };
+            cx.background_executor().spawn(telling).detach();
+        }
         let (screen, log) = (self.screen.clone(), self.options.log.clone());
         // Windows takes its time to start a program, more so with a virus scanner.
         let starting = match self.source.clone() {
@@ -445,6 +484,9 @@ impl Terminal {
                 news: news.clone(),
                 wake,
                 timers: cx.background_executor().clone(),
+                hooking: Hooking::new(word.unwrap_or_default()),
+                typed,
+                asked,
             };
             let reading = cx.background_executor().spawn(reader.read());
             if this.update(cx, |this, _| this.adopt(shell, size)).is_err() {
@@ -467,7 +509,7 @@ impl Terminal {
             let _ = shell.resize(size.columns, size.lines);
         }
         if !self.waiting.is_empty() {
-            let _ = shell.write(std::mem::take(&mut self.waiting));
+            write_typed(&self.typed, &shell, std::mem::take(&mut self.waiting));
         }
         self.shell = Some(shell);
     }
@@ -507,13 +549,34 @@ impl Terminal {
                 screen.feed(b"\r\n");
             }
         }
-        self.shell = None;
+        (self.shell, self.asks) = (None, None);
         (self.pasting, self.is_marked) = (None, false);
         self.waiting.clear();
         cx.emit(TerminalEvent::State);
         cx.notify();
         self.go_on(cx);
     }
+}
+
+/// Nobody else writes in between, so what was noted is what the shell gets.
+fn write_typed(typed: &Mutex<Typed>, shell: &Shell, bytes: Vec<u8>) {
+    let mut typed = typed.lock().unwrap_or_else(PoisonError::into_inner);
+    typed.note(&bytes);
+    let _ = shell.write(bytes);
+}
+
+/// What whoever reads has to know.
+enum Ask {
+    /// Which shell it is.
+    Kind(Option<ShellKind>),
+    HookHere,
+}
+
+/// What comes next for whoever reads.
+enum Next {
+    Said(Result<Said, RecvError>),
+    Asked(Result<Ask, RecvError>),
+    Time,
 }
 
 /// Puts what the program says on the screen, away from the thread of the window.
@@ -527,10 +590,13 @@ struct Reader {
     /// Holds one call at most: many pieces make one drawing.
     wake: Sender<()>,
     timers: BackgroundExecutor,
+    hooking: Hooking,
+    typed: Arc<Mutex<Typed>>,
+    asked: Receiver<Ask>,
 }
 
 impl Reader {
-    async fn read(self) {
+    async fn read(mut self) {
         while let Some(events) = self.next().await {
             self.pass_on(events);
             // Full means that the window will look anyway.
@@ -539,42 +605,107 @@ impl Reader {
         let _ = self.wake.try_send(());
     }
 
-    /// The lock is held for a small piece only: the window needs it, too.
-    async fn next(&self) -> Option<Vec<ScreenEvent>> {
+    async fn next(&mut self) -> Option<Vec<ScreenEvent>> {
         let held_back = self.screen.lock().holds_back_until();
-        let said = match held_back {
-            Some(until) => {
-                let rest = until.saturating_duration_since(Instant::now());
-                or(async { Some(self.said.recv().await) }, async {
-                    self.timers.timer(rest).await;
-                    None
-                })
-                .await
-            }
-            None => Some(self.said.recv().await),
+        let until = match (held_back, self.hooking.due()) {
+            (Some(one), Some(other)) => Some(one.min(other)),
+            (one, other) => one.or(other),
         };
-        match said {
-            None => Some(self.screen.lock().show_held_back()),
-            Some(Ok(Said::Bytes(bytes))) => {
-                if let Some(recording) = &self.recording {
-                    recording.add(&bytes);
-                }
-                let mut events = Vec::new();
-                for piece in bytes.chunks(PIECE) {
-                    events.extend(self.screen.lock().feed(piece));
-                }
-                Some(events)
+        let said = async { Next::Said(self.said.recv().await) };
+        let asked = async {
+            // Nobody asks any more when the terminal is gone, which the shell will tell.
+            match self.asked.recv().await {
+                Err(_) => pending().await,
+                asked => Next::Asked(asked),
             }
-            Some(Ok(Said::Ended { code })) => {
+        };
+        let time = async {
+            match until {
+                Some(until) => {
+                    let rest = until.saturating_duration_since(Instant::now());
+                    self.timers.timer(rest).await;
+                    Next::Time
+                }
+                None => pending().await,
+            }
+        };
+        match or(said, or(asked, time)).await {
+            Next::Said(Ok(Said::Bytes(bytes))) => {
+                self.typed().hears();
+                let bytes = self.hooking.take(bytes, Instant::now());
+                Some(self.show(&bytes))
+            }
+            Next::Said(Ok(Said::Ended { code })) => {
+                let held = self.hooking.give_up();
+                self.show(&held);
                 self.news().ended = Some(State::Ended { code });
                 None
             }
-            Some(Ok(Said::Lost)) => {
+            Next::Said(Ok(Said::Lost)) => {
+                let held = self.hooking.give_up();
+                self.show(&held);
                 self.news().ended = Some(State::Lost);
                 None
             }
-            Some(Err(_)) => None,
+            Next::Said(Err(_)) => None,
+            Next::Asked(asked) => {
+                match asked {
+                    Ok(Ask::Kind(kind)) => self.hooking.knows(kind, Instant::now()),
+                    Ok(Ask::HookHere) => self.hooking.here(Instant::now()),
+                    Err(_) => {}
+                }
+                Some(Vec::new())
+            }
+            Next::Time => Some(self.look()),
         }
+    }
+
+    /// The lock is held for a small piece only: the window needs it, too.
+    fn show(&self, bytes: &[u8]) -> Vec<ScreenEvent> {
+        if let Some(recording) = self.recording.as_ref().filter(|_| !bytes.is_empty()) {
+            recording.add(bytes);
+        }
+        let mut events = Vec::new();
+        for piece in bytes.chunks(PIECE) {
+            events.extend(self.screen.lock().feed(piece));
+        }
+        events
+    }
+
+    /// Something was to happen at this time, if nothing came.
+    fn look(&mut self) -> Vec<ScreenEvent> {
+        let now = Instant::now();
+        let (look, mut events) = {
+            let mut screen = self.screen.lock();
+            let is_late = screen.holds_back_until().is_some_and(|until| until <= now);
+            let events = if is_late {
+                screen.show_held_back()
+            } else {
+                Vec::new()
+            };
+            let modes = screen.modes();
+            let look = Look {
+                before: screen.before_cursor(),
+                reads_lines: modes.bracketed_paste,
+                is_full_screen: modes.alt_screen,
+            };
+            (look, events)
+        };
+        // Nobody types while this lock is held.
+        let typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        let act = self.hooking.look(now, &typed, &look);
+        if let (Some(Act::Type(line)), Some(shell)) = (&act, self.shell.upgrade()) {
+            let _ = shell.write(line.clone());
+        }
+        drop(typed);
+        if let Some(Act::Show(bytes)) = act {
+            events.extend(self.show(&bytes));
+        }
+        events
+    }
+
+    fn typed(&self) -> std::sync::MutexGuard<'_, Typed> {
+        self.typed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pass_on(&self, events: Vec<ScreenEvent>) {

@@ -28,6 +28,8 @@ pub struct Choices {
     pub asks_before_closing: bool,
     /// A terminal on a server begins with where one is.
     pub greets: bool,
+    /// Shells tell where their commands begin and how they end.
+    pub marks: bool,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -50,6 +52,7 @@ impl Default for Choices {
             reopens: true,
             asks_before_closing: false,
             greets: true,
+            marks: true,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,

@@ -224,7 +224,26 @@ impl Screen {
 
     /// From now on signs of the shell with this word tell where its commands begin.
     pub fn listen_for(&mut self, word: String) {
-        self.blocks.listen_for(word);
+        let cursor = self.term.grid().cursor.point.line.0;
+        let line = self.blocks.top(&self.term) + i64::from(cursor);
+        self.blocks.listen_for(word, line);
+    }
+
+    /// Whether the shell marks its commands.
+    pub fn knows_commands(&self) -> bool {
+        self.blocks.is_heard()
+    }
+
+    /// The letters of the row before the cursor, with every space.
+    pub fn before_cursor(&self) -> String {
+        let point = self.term.grid().cursor.point;
+        let row = &self.term.grid()[point.line];
+        let spacers = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+        row[..point.column]
+            .iter()
+            .filter(|cell| !cell.flags.intersects(spacers))
+            .map(|cell| cell.c)
+            .collect()
     }
 
     /// The commands whose lines are still here, the oldest first.

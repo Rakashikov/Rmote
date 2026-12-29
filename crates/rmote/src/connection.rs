@@ -9,7 +9,8 @@ use std::{
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
     Address, Answer, Direction, Error, FileError, Files, Health, Host, Offer, Question, RemotePath,
-    Route, Said, Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
+    Route, Said, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status, Transfer,
+    Transfers,
 };
 use rmote_terminal::Size;
 
@@ -168,6 +169,15 @@ impl Connection {
     pub(crate) fn health(&self) -> impl Future<Output = Option<Health>> + Send + use<> {
         let health = self.session.as_ref().map(Session::health);
         async move { health?.await }
+    }
+
+    /// Which shell greets the user, if its commands can be marked.
+    pub(crate) fn asks_for_shell(&self) -> impl Future<Output = Option<ShellKind>> + Send + use<> {
+        // A command instead of a shell is left alone.
+        let session = self.session.as_ref();
+        let session = session.filter(|_| self.options.command.is_none());
+        let said = session.map(|session| session.ask(ShellKind::QUESTION));
+        async move { ShellKind::of(&String::from_utf8_lossy(&said?.await?)) }
     }
 
     pub fn is_asleep(&self) -> bool {

@@ -38,6 +38,27 @@ fn is_new_bash(line: &str) -> bool {
     (parts.next(), parts.next()) >= (Some(4), Some(4))
 }
 
+/// Nobody can guess it, so whoever knows it is the shell that was told.
+pub fn new_word() -> Option<String> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The same for a shell that one has gone into, such as after `sudo -i`. Nobody can be asked which one
+/// that is, so the line finds it out by itself.
+pub fn hook_here(word: &str) -> String {
+    let inside = |kind| {
+        let line = hook(kind, word);
+        line.trim().replace('\'', r"'\''")
+    };
+    format!(
+        " if [ -n \"$BASH_VERSION\" ]; then eval '{}'; elif [ -n \"$ZSH_VERSION\" ]; then eval '{}'; fi\r",
+        inside(ShellKind::Bash),
+        inside(ShellKind::Zsh)
+    )
+}
+
 /// What to type. Begins with a space, by which most shells keep it out of their history.
 pub fn hook(kind: ShellKind, word: &str) -> String {
     let source = match kind {
@@ -87,6 +108,22 @@ mod tests {
             let signs = line.matches("133;").count();
             assert_eq!(line.matches(";w0rd").count(), signs, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_word_is_never_the_same() {
+        let (one, other) = (new_word().unwrap(), new_word().unwrap());
+        assert_ne!(one, other);
+        assert!(one.len() == 16 && one.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_line_for_any_shell_is_still_one_line() {
+        let line = hook_here("w0rd");
+        assert!(line.starts_with(' ') && line.ends_with('\r'));
+        assert!(!line[..line.len() - 1].contains(char::is_control));
+        // Every quote inside is closed, written and opened again.
+        assert_eq!(line.replace(r"'\''", "").matches('\'').count(), 4);
     }
 
     #[test]

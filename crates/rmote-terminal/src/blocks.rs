@@ -87,6 +87,8 @@ pub struct Blocks {
     prompt: Option<i64>,
     /// Where typing began.
     typing: Option<Place>,
+    /// This shell has marked a prompt.
+    is_heard: bool,
     /// The places that are marked while another screen hides them.
     marked: Vec<Place>,
     /// Lines above the usual screen when another one came before it.
@@ -94,8 +96,26 @@ pub struct Blocks {
 }
 
 impl Blocks {
-    pub fn listen_for(&mut self, word: String) {
+    pub fn listen_for(&mut self, word: String, line: i64) {
         self.word = Some(word);
+        self.is_heard = false;
+        self.leave(line);
+        (self.prompt, self.typing) = (None, None);
+    }
+
+    pub fn is_heard(&self) -> bool {
+        self.is_heard
+    }
+
+    /// What runs is a shell of its own, or was lost together with its shell. Nobody will tell how it
+    /// ended.
+    fn leave(&mut self, line: i64) {
+        if self.runs_since.take().is_some()
+            && let Some(block) = self.all.last_mut()
+        {
+            block.state = BlockState::Done;
+            block.end = Some(line.max(block.output));
+        }
     }
 
     pub fn all(&self) -> &[Block] {
@@ -140,6 +160,9 @@ impl Blocks {
         let line = self.top(term) + i64::from(cursor.line.0);
         match sign.split_once(';').unwrap_or((sign, "")) {
             ("A", _) => {
+                self.is_heard = true;
+                // A prompt inside of a command: such as after `sudo -i`.
+                self.leave(line);
                 self.typing = None;
                 self.prompt = (!is_hidden).then_some(line);
                 None

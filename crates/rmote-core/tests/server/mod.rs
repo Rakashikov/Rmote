@@ -50,6 +50,14 @@ pub struct Rules {
     pub files: Option<sftp::Tree>,
     /// What the script about the state of the server says.
     pub health: Option<&'static str>,
+    /// What it says when RMote asks for its shell. Then it can mark its commands as well.
+    pub shell: Option<&'static str>,
+    /// Before anybody types.
+    pub prompt: &'static str,
+    /// How long the shell takes for the hidden line.
+    pub thinks: Duration,
+    /// Takes the hidden line for any other.
+    pub ignores_hooks: bool,
     /// Never says whether there are files.
     pub holds_files: bool,
     /// Where it lets others go on to.
@@ -72,6 +80,10 @@ impl Default for Rules {
             asks_on: false,
             files: None,
             health: None,
+            shell: None,
+            prompt: "$ ",
+            thinks: Duration::ZERO,
+            ignores_hooks: false,
             holds_files: false,
             leads_on: true,
             only_compressed: false,
@@ -97,6 +109,9 @@ struct Shared {
     sent: AtomicUsize,
     /// What was started instead of a shell.
     commands: Mutex<Vec<String>>,
+    /// How often RMote has asked for the shell, and typed its hidden line.
+    questions: AtomicUsize,
+    hooks: AtomicUsize,
     /// Where others went through here.
     ways: Mutex<Vec<String>>,
     /// What the shells were told about their windows.
@@ -128,6 +143,8 @@ impl Server {
             sizes: Mutex::default(),
             commands: Mutex::default(),
             ways: Mutex::default(),
+            questions: AtomicUsize::new(0),
+            hooks: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
             open_shells: AtomicUsize::new(0),
         });
@@ -209,6 +226,14 @@ impl Server {
 
     pub fn commands(&self) -> Vec<String> {
         self.shared.commands.lock().unwrap().clone()
+    }
+
+    pub fn questions(&self) -> usize {
+        self.shared.questions.load(Ordering::SeqCst)
+    }
+
+    pub fn hooks(&self) -> usize {
+        self.shared.hooks.load(Ordering::SeqCst)
     }
 
     pub fn ways(&self) -> Vec<String> {
@@ -458,7 +483,7 @@ impl server::Handler for Guest {
         }
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
-            tokio::spawn(shell(channel, self.shared.clone()));
+            tokio::spawn(shell(channel, self.shared.clone(), self.rules.clone()));
         }
         Ok(())
     }
@@ -475,6 +500,9 @@ impl server::Handler for Guest {
         let ran = if command == "sh" {
             let said = self.rules.health.map(|said| (0, said.as_bytes().to_vec()));
             said.or_else(|| Some((127, Vec::new())))
+        } else if command.starts_with("echo \"$SHELL\"") {
+            self.shared.questions.fetch_add(1, Ordering::SeqCst);
+            Some((0, self.rules.shell.unwrap_or_default().as_bytes().to_vec()))
         } else {
             self.shared.commands.lock().unwrap().push(command.clone());
             ran
@@ -545,11 +573,13 @@ impl server::Handler for Guest {
     }
 }
 
-/// Knows `echo`, `flood` and `exit`, and shows what is typed.
-async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>) {
+/// Knows `echo`, `cd`, `fail`, `flood` and `exit`, and shows what is typed. Marks its commands when it
+/// is told to.
+async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
     shared.open_shells.fetch_add(1, Ordering::SeqCst);
-    let _ = channel.data_bytes(b"$ ".to_vec()).await;
+    let _ = channel.data_bytes(rules.prompt.as_bytes().to_vec()).await;
     let mut typed = String::new();
+    let mut word: Option<String> = None;
     'open: while let Some(message) = channel.wait().await {
         let data = match message {
             ChannelMsg::Data { data } => data,
@@ -564,6 +594,19 @@ async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>) {
             }
             let line = std::mem::take(&mut typed);
             let mut answer = "\r\n".to_owned();
+            let mut code = 0;
+            let is_hook = line.starts_with(' ') && line.contains("__rmote_ended()");
+            if is_hook {
+                shared.hooks.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(rules.thinks).await;
+                let told = line
+                    .split("133;D;%s;")
+                    .nth(1)
+                    .and_then(|it| it.split('\\').next());
+                word = told.map(str::to_owned).filter(|_| !rules.ignores_hooks);
+            } else if let Some(word) = word.as_ref().filter(|_| !line.trim().is_empty()) {
+                answer += &format!("\x1b]133;C;{word}\x07");
+            }
             if let Some(text) = line.strip_prefix("echo ") {
                 answer += &format!("{text}\r\n");
             } else if let Some(folder) = line.strip_prefix("cd ") {
@@ -574,12 +617,21 @@ async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>) {
                 let _ = channel.eof().await;
                 let _ = channel.close().await;
                 break 'open;
+            } else if let Some(wanted) = line.strip_prefix("fail ") {
+                code = wanted.parse().unwrap();
             } else if line == "flood" {
                 while channel.data_bytes(vec![b'0'; 16 * 1024]).await.is_ok() {
                     shared.sent.fetch_add(16 * 1024, Ordering::SeqCst);
                 }
             }
-            let _ = channel.data_bytes((answer + "$ ").into_bytes()).await;
+            answer += &match &word {
+                Some(word) => {
+                    let mark = |sign: &str| format!("\x1b]133;{sign};{word}\x07");
+                    mark(&format!("D;{code}")) + &mark("A") + "$ " + &mark("B")
+                }
+                None => "$ ".to_owned(),
+            };
+            let _ = channel.data_bytes(answer.into_bytes()).await;
         }
     }
     shared.open_shells.fetch_sub(1, Ordering::SeqCst);
