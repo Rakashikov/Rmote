@@ -32,6 +32,7 @@ mod popup;
 mod properties;
 mod questions;
 mod recording;
+pub mod remembering;
 mod session_dialog;
 pub mod settings;
 mod settings_window;

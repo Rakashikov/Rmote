@@ -11,7 +11,7 @@ use async_channel::Sender;
 use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{Address, Change, Entry, Hosts, Store, StoreError, Vault};
 
-use crate::{place::Place, settings::Choices};
+use crate::{place::Place, remembering, settings::Choices};
 
 /// What was read before the window opened.
 pub struct Kept {
@@ -193,6 +193,9 @@ impl Library {
             return;
         }
         self.hosts.apply(change.clone());
+        if let Change::Remove(id) = change {
+            remembering::remove(id, cx);
+        }
         if let Some(writer) = &self.writer {
             writer.add(change);
             let _ = self.wake.try_send(());

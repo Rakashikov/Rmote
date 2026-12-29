@@ -15,6 +15,7 @@ use rmote::{
     actions::{CopyCommand, Duplicate},
     terminal::{Finished, TerminalEvent},
 };
+use rmote_core::{Change, Done, History, Host, Store};
 use rmote_terminal::{Block, BlockState};
 use window::{Before, Fixture, prepare};
 
@@ -326,6 +327,7 @@ async fn a_long_command_out_of_sight_is_told_once(cx: &mut TestAppContext) {
     let ends = |seconds: u64, code: i32, cx: &mut TestAppContext| {
         let finished = Finished {
             command: "make all".to_owned(),
+            folder: None,
             code: Some(code),
             lasted: Duration::from_secs(seconds),
         };
@@ -349,4 +351,128 @@ async fn a_long_command_out_of_sight_is_told_once(cx: &mut TestAppContext) {
     assert!(window.sees(("tab news", 0_usize), cx));
     window.keys("ctrl-shift-tab", cx);
     assert!(!window.sees(("tab news", 0_usize), cx));
+}
+
+/// With a server in the list, whose commands stay.
+async fn listed(cx: &mut TestAppContext) -> (Before, Host, Fixture) {
+    prepare(cx);
+    let before = Before::new();
+    let web = before.host("web-01", None);
+    let window = again(&before, cx).await;
+    (before, web, window)
+}
+
+async fn again(before: &Before, cx: &mut TestAppContext) -> Fixture {
+    let window = before.open(cx).await;
+    window.befriend();
+    window.server.rule(|rules| rules.shell = Some(BASH));
+    quiet(cx);
+    window.connect(cx);
+    window.until_so("the marks", cx, |cx| window.knows_commands(cx));
+    window
+}
+
+fn on_disk(before: &Before, host: &Host) -> Vec<String> {
+    let path = before.files().join(format!("history/{}.json", host.id));
+    let history = Store::<History>::new(path).read().unwrap_or_default();
+    let all = history.done().iter();
+    all.map(|done| done.command.clone()).collect()
+}
+
+impl Fixture {
+    fn runs(&self, command: &str, cx: &mut TestAppContext) {
+        let before = self.blocks(cx).len();
+        self.command(command, cx);
+        self.until_so("the block", cx, |cx| {
+            let blocks = self.blocks(cx);
+            blocks.len() > before && blocks.iter().all(|block| block.end.is_some())
+        });
+    }
+
+    fn remembers(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let terminal = self.terminal(cx);
+        let remembered = terminal.update(cx, |terminal, cx| terminal.remembered(cx));
+        remembered.read_with(cx, |remembered, _| {
+            let all = remembered.history().done().iter();
+            all.map(|done| done.command.clone()).collect()
+        })
+    }
+}
+
+#[gpui_kit::test]
+async fn the_commands_of_a_server_stay(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    window.runs(" echo hidden", cx);
+    window.runs("echo password=hunter2", cx);
+    window.runs("fail 3", cx);
+    window.until_so("the commands", cx, |cx| window.remembers(cx).len() == 2);
+    assert_eq!(window.remembers(cx), ["echo one", "fail 3"]);
+    window.until_so("the file", cx, |_| on_disk(&before, &web).len() == 2);
+    // Another window has written one meanwhile.
+    let path = before.files().join(format!("history/{}.json", web.id));
+    let store = Store::<History>::new(path);
+    let other = Done {
+        command: "echo other".to_owned(),
+        ..Done::default()
+    };
+    store.change(|history| history.add(other)).unwrap();
+    window.runs("echo two", cx);
+    window.until_so("both", cx, |_| on_disk(&before, &web).len() == 4);
+    window.until_so("the other one", cx, |cx| window.remembers(cx).len() == 4);
+    let kept = std::fs::read_to_string(before.files().join(format!("history/{}.json", web.id)));
+    assert!(!kept.unwrap().contains("hunter2"));
+}
+
+#[gpui_kit::test]
+async fn the_last_command_is_written_when_the_window_closes(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    window.runs("echo last", cx);
+    window.until_so("the command", cx, |cx| window.remembers(cx).len() == 1);
+    window.in_window(cx, |window, _| window.remove_window());
+    drop(window);
+    // What nobody holds any more is let go after an update.
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert_eq!(on_disk(&before, &web), ["echo last"]);
+}
+
+#[gpui_kit::test]
+async fn a_deleted_server_takes_its_history_along(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    window.until_so("the file", cx, |_| on_disk(&before, &web).len() == 1);
+    window.change(Change::Remove(web.id), cx);
+    let path = before.files().join(format!("history/{}.json", web.id));
+    window.until_so("the end of the file", cx, |_| !path.exists());
+    window.runs("echo two", cx);
+    window.rest(cx);
+    assert!(!path.exists());
+}
+
+#[gpui_kit::test]
+async fn nothing_is_kept_when_switched_off(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    cx.update(|cx| rmote::settings::change(cx, |choices| choices.remembers = false));
+    window.runs("echo one", cx);
+    window.rest(cx);
+    assert!(window.remembers(cx).is_empty());
+    assert!(on_disk(&before, &web).is_empty());
+}
+
+#[gpui_kit::test]
+async fn the_file_of_a_newer_rmote_stays(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let web = before.host("web-01", None);
+    let path = before.files().join(format!("history/{}.json", web.id));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let newer = "{\"version\": 9, \"other\": 1}";
+    std::fs::write(&path, newer).unwrap();
+    let window = again(&before, cx).await;
+    window.runs("echo one", cx);
+    window.rest(cx);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    // It still helps as long as the window is open.
+    assert_eq!(window.remembers(cx), ["echo one"]);
 }

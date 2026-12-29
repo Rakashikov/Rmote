@@ -2,17 +2,18 @@
 
 use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_channel::{Receiver, RecvError, Sender};
 use futures_lite::future::{or, pending};
 use gpui_kit::{
-    App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
+    App, AppContext as _, BackgroundExecutor, Context, Entity, EventEmitter, SharedString,
+    Subscription, Task,
 };
 use rmote_core::{
-    Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind, TerminalOptions,
-    new_word,
+    Done, Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
+    TerminalOptions, may_be_kept, new_word,
 };
 use rmote_terminal::{Block, FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot, paste};
 
@@ -21,6 +22,7 @@ use crate::{
     greeting::{Facts, greeting},
     hooking::{Act, Hooking, Look, Typed},
     recording::Recording,
+    remembering::{self, Remembered, Whose},
     settings::{self, Held},
     theme,
 };
@@ -68,6 +70,8 @@ pub enum TerminalEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     pub command: String,
+    /// Where it was typed.
+    pub folder: Option<Vec<u8>>,
     /// `None` when the shell did not tell.
     pub code: Option<i32>,
     pub lasted: Duration,
@@ -133,6 +137,8 @@ pub struct Terminal {
     asks: Option<Sender<Ask>>,
     state: State,
     title: Option<SharedString>,
+    /// The commands of a server that is not in the list.
+    remembered: Option<Entity<Remembered>>,
     running: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -175,6 +181,7 @@ impl Terminal {
             asks: None,
             state,
             title: None,
+            remembered: None,
             running: None,
             _subscriptions: subscription.into_iter().chain([dressing]).collect(),
         }
@@ -397,6 +404,41 @@ impl Terminal {
         screen.blocks().iter().find(|block| block.id == id).cloned()
     }
 
+    /// The commands that were used here before. Those of a server that is not in the list are gone
+    /// together with the terminal.
+    pub fn remembered(&mut self, cx: &mut Context<Self>) -> Entity<Remembered> {
+        let whose = match &self.source {
+            Source::Program(program) => Some(Whose::Local(program.name.clone())),
+            Source::Server(connection) => connection.read(cx).host().map(Whose::Server),
+        };
+        match whose {
+            Some(whose) => remembering::of(&whose, cx),
+            None => {
+                let own = &mut self.remembered;
+                own.get_or_insert_with(|| cx.new(|_| Remembered::for_now()))
+                    .clone()
+            }
+        }
+    }
+
+    fn remember(&mut self, finished: &Finished, cx: &mut Context<Self>) {
+        if !settings::get(cx).remembers || !may_be_kept(&finished.command) {
+            return;
+        }
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let folder = finished.folder.as_ref();
+        let done = Done {
+            command: finished.command.clone(),
+            folder: folder.map(|folder| String::from_utf8_lossy(folder).into_owned()),
+            at: since.unwrap_or_default().as_secs(),
+            code: finished.code,
+            lasted: finished.lasted.as_secs(),
+            times: 1,
+        };
+        self.remembered(cx)
+            .update(cx, |remembered, cx| remembered.add(done, cx));
+    }
+
     /// The last command that is over.
     pub fn last_finished(&self) -> Option<u64> {
         let screen = self.screen.lock();
@@ -574,6 +616,7 @@ impl Terminal {
             }
         }
         for finished in news.finished {
+            self.remember(&finished, cx);
             cx.emit(TerminalEvent::Finished(finished));
         }
         if let Some(why) = news.trouble {
@@ -771,6 +814,7 @@ impl Reader {
                 }
                 ScreenEvent::Ended {
                     command,
+                    folder,
                     code,
                     lasted,
                     ..
@@ -779,6 +823,7 @@ impl Reader {
                     if finished.len() < FINISHED {
                         finished.push(Finished {
                             command,
+                            folder,
                             code,
                             lasted,
                         });

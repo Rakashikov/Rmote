@@ -30,6 +30,8 @@ pub struct Choices {
     pub greets: bool,
     /// Shells tell where their commands begin and how they end.
     pub marks: bool,
+    /// The commands of each server are written down on this computer.
+    pub remembers: bool,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -53,6 +55,7 @@ impl Default for Choices {
             asks_before_closing: false,
             greets: true,
             marks: true,
+            remembers: true,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,

@@ -100,6 +100,8 @@ pub enum ScreenEvent {
     Ended {
         block: u64,
         command: String,
+        /// Where it was typed.
+        folder: Option<Vec<u8>>,
         code: Option<i32>,
         lasted: Duration,
     },
@@ -210,6 +212,7 @@ impl Screen {
                         Err(over) => ScreenEvent::Ended {
                             block: over.id,
                             command: over.command,
+                            folder: over.folder,
                             code: over.code,
                             lasted: over.lasted,
                         },

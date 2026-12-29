@@ -74,6 +74,7 @@ pub struct Seen {
 pub struct Over {
     pub id: u64,
     pub command: String,
+    pub folder: Option<Vec<u8>>,
     pub code: Option<i32>,
     pub lasted: Duration,
 }
@@ -222,6 +223,7 @@ impl Blocks {
                 let over = Over {
                     id: block.id,
                     command: block.command.clone(),
+                    folder: block.folder.clone(),
                     code,
                     lasted,
                 };

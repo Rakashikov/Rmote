@@ -54,7 +54,7 @@ use crate::{
     motion::{self, Entrance, Slider},
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
-    questions, session_dialog, settings, settings_window,
+    questions, remembering, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
@@ -244,6 +244,7 @@ impl Workspace {
     ) -> Self {
         let (places, place) = (kept.places.clone(), kept.place.clone());
         settings::begin(kept.choices.clone(), kept.choices_store.clone(), cx);
+        remembering::begin(kept.folder.as_deref(), cx);
         let kept_desktop = kept.desktop.clone();
         let kept_folder = kept.folder.clone();
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
@@ -527,6 +528,7 @@ impl Workspace {
         self.remembering = None;
         // The tabs may be on a server that was added just now.
         self.library.read(cx).write_now();
+        remembering::write_now(cx);
         let place = self.changed_place(cx);
         if let Some(places) = self.places.take() {
             let written = places.replace(place.as_ref().unwrap_or(&self.place));

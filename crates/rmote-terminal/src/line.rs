@@ -250,7 +250,7 @@ pub fn typed<T>(term: &Term<T>, row: Row, column: usize, end: Row) -> String {
         }
         (row, column) = (Row(letters.last + 1), 0);
         if row >= end {
-            return text.trim().to_owned();
+            return text.trim_end().to_owned();
         }
     }
 }
