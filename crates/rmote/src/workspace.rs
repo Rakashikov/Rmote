@@ -31,7 +31,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     Address, Answer, Change, Entry, Host, Keep, Offer, Program, Question, Recent, Settings, Status,
-    Store, Vault, VaultError, What,
+    Store, Vault, VaultError, What, With,
 };
 
 use crate::{
@@ -426,6 +426,8 @@ impl Workspace {
         if let Some(there) = self.passwords {
             let raised = there.update(cx, |_, window, _| window.activate_window());
             if raised.is_ok() {
+                // Another window of RMote may have changed the list meanwhile.
+                self.keeper.update(cx, |keeper, cx| keeper.look(cx));
                 return;
             }
         }
@@ -843,8 +845,13 @@ impl Workspace {
     }
 
     /// In a tab of its own, whatever it is.
-    pub(crate) fn open_new(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.read(cx).hosts().host(host.id).is_none() {
+    pub(crate) fn open_new(&mut self, mut host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.library.read(cx).hosts().host(host.id);
+        if listed != Some(&host) {
+            // Changed, but not saved: the list must not make it what it was.
+            if listed.is_some() {
+                host.id = Host::new(String::new(), host.address.clone()).id;
+            }
             self.loose.push(host.clone());
         }
         if let What::Wsl(wsl) = &host.what {
@@ -1543,22 +1550,37 @@ impl Workspace {
         Some(strip.into_any_element())
     }
 
-    /// Whether the password that has just worked shall be saved.
-    fn render_offer(&self, connection: &Connection, cx: &Context<Self>) -> Option<AnyElement> {
+    /// What it asks about the secret that has just worked, and how to say never.
+    fn offered(&self, connection: &Connection, cx: &App) -> Option<(String, &'static str)> {
         let offer = connection.offer()?;
         let rules = self.keeper.read(cx).rules();
         let (what, never) = match &offer.entry {
-            Entry::Password { user, .. } => (
-                format!("password for {user} on {}", connection.name()),
-                "Never for this server",
-            ),
+            Entry::Password { user, host, port } => {
+                // It may be that of a server in between, or of a proxy.
+                let place = if offer.entry.is_at(connection.address()) {
+                    connection.name().to_string()
+                } else if *port == 22 {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
+                (
+                    format!("password for {user} on {place}"),
+                    "Never for this server",
+                )
+            }
             Entry::Passphrase { file } => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 (format!("passphrase of {name}"), "Never for this key")
             }
             Entry::Credential(id) => {
-                let name = rules.credential(*id).map_or("", |one| &one.name);
-                (format!("password of {name}"), "Never")
+                let one = rules.credential(*id);
+                let name = one.map_or("", |one| &one.name);
+                let what = match one.map(|one| &one.with) {
+                    Some(With::Key(_)) => "passphrase",
+                    _ => "password",
+                };
+                (format!("{what} of {name}"), "Never")
             }
         };
         let said = if offer.is_newer {
@@ -1566,6 +1588,18 @@ impl Workspace {
         } else {
             format!("Save the {what}?")
         };
+        Some((said, never))
+    }
+
+    /// The question about saving in the tab in sight.
+    pub fn offer_text(&self, cx: &App) -> Option<String> {
+        let connection = self.connection(cx)?.read(cx);
+        self.offered(connection, cx).map(|(said, _)| said)
+    }
+
+    /// Whether the password that has just worked shall be saved.
+    fn render_offer(&self, connection: &Connection, cx: &Context<Self>) -> Option<AnyElement> {
+        let (said, never) = self.offered(connection, cx)?;
         let button = |id: &'static str, label: &'static str, keep: Keep| {
             Button::new(id)
                 .label(label)

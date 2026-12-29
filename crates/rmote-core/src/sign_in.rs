@@ -227,7 +227,8 @@ impl Worker {
         question: Question,
     ) -> Result<Secret, Stop> {
         while !self.has_late(&question) {
-            match self.me.secrets.kept(entry).await {
+            let goes_out = !matches!(question, Question::Passphrase { .. });
+            match self.me.secrets.kept(entry, goes_out).await {
                 Kept::Yes(secret) => {
                     self.me.given = None;
                     return Ok(secret);
@@ -344,6 +345,26 @@ impl Worker {
         }
     }
 
+    /// That of the credential, if it has one for this key. Otherwise it belongs to the key itself.
+    async fn passphrase_of(&mut self, path: &Path) -> Result<Entry, Stop> {
+        let usual = Entry::Passphrase {
+            file: path.to_owned(),
+        };
+        let Some(one) = &self.me.credential else {
+            return Ok(usual);
+        };
+        if !matches!(&one.with, With::Key(file) if file == path) {
+            return Ok(usual);
+        }
+        let (vault, own) = (self.settings.vault.clone(), Entry::Credential(one.id));
+        let looking = aside(move || {
+            let list = vault.rules().map_err(std::io::Error::other)?;
+            Ok(list.entries().contains(&own).then_some(own))
+        });
+        let own = self.unless_closed(looking).await?.ok().flatten();
+        Ok(own.unwrap_or(usual))
+    }
+
     /// Reads a key, and asks for its passphrase only if the server would take the key.
     async fn unlock(
         &mut self,
@@ -369,7 +390,7 @@ impl Worker {
                 return Ok(None);
             }
         }
-        let entry = Entry::Passphrase { file: path.clone() };
+        let entry = self.passphrase_of(&path).await?;
         let mut tried = 0;
         while tried < PASSPHRASES {
             let was_wrong = self.me.secrets.is_wrong(&entry);

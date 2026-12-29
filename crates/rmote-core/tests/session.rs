@@ -1108,6 +1108,45 @@ fn a_credential_signs_in_without_a_question() {
 }
 
 #[test]
+fn a_credential_opens_its_key() {
+    let server = Server::start(Rules::default());
+    let mut client = Client::friend_of(&server);
+    let key = client.add_key(Algorithm::Ed25519, Some("open"));
+    let file = client.settings.keys.remove(0);
+    server.rule(|rules| (rules.keys, rules.password) = (vec![key], None));
+    let one = with_credential(&mut client, With::Key(file), Some("open"));
+    only_wants(&mut client.connect());
+    // A wrong one is asked for, and the new one takes its place.
+    let entry = Entry::Credential(one.id);
+    let vault = client.settings.vault.clone();
+    vault.put(&entry, &"old".to_owned().into()).unwrap();
+    let mut talk = client.connect();
+    assert!(matches!(
+        talk.question(),
+        Question::Passphrase { was_kept: true, .. }
+    ));
+    talk.says("open");
+    talk.works();
+    client.rules(|rules| rules.saves_passphrases = true);
+    let offer = talk.offer();
+    assert_eq!(offer.entry, entry);
+    offer.answer(Keep::Yes).unwrap();
+    only_wants(&mut client.connect());
+}
+
+#[test]
+fn a_password_that_cannot_be_saved_is_not_lost_in_silence() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server).by_policy(Policy::Always);
+    let vault = &client.settings.vault;
+    vault.set_master(Some(&"master".to_owned().into())).unwrap();
+    vault.lock();
+    let mut talk = client.connect();
+    talk.password();
+    assert_eq!(talk.offer().entry, Entry::password(&client.address));
+}
+
+#[test]
 fn a_changed_credential_counts_for_every_server_at_once() {
     let servers = [(); 2].map(|()| Server::start(Rules::default()));
     let mut client = Client::friend_of(&servers[0]);

@@ -906,8 +906,9 @@ impl Worker {
                 };
                 *kept = Some(self.secret(None, &entry, question).await?);
             }
-            let reaching = route::reach(proxy, kept.as_ref(), host, port);
-            let reaching = timeout(self.settings.times.connect, reaching);
+            let patience = self.settings.times.connect;
+            let reaching = route::reach(proxy, kept.as_ref(), host, port, patience);
+            let reaching = timeout(patience * 2, reaching);
             return match self.unless_closed(reaching).await? {
                 Ok(Ok(stream)) => {
                     self.me.secrets.settle().await;
@@ -921,9 +922,18 @@ impl Worker {
                 Ok(Err(Refusal::Login)) => Err(Stop::Refused(format!(
                     "The proxy {name} wants a user name and a password"
                 ))),
-                Ok(Err(Refusal::Says(said))) => Err(Stop::Failed(format!(
-                    "The proxy {name} does not help: {said}"
-                ))),
+                Ok(Err(Refusal::Says(said))) => {
+                    // It listens to those it knows, so the password was not the reason.
+                    self.me.secrets.is_innocent();
+                    Err(Stop::Failed(format!(
+                        "The proxy {name} does not help: {said}"
+                    )))
+                }
+                Ok(Err(Refusal::Unreached(error))) => {
+                    self.me.secrets.is_innocent();
+                    let said = words(&error.into(), name, proxy.address.port);
+                    Err(Stop::Failed(format!("Proxy: {said}")))
+                }
                 Ok(Err(Refusal::Failed(error))) => {
                     let said = words(&error.into(), name, proxy.address.port);
                     Err(Stop::Failed(format!("Proxy: {said}")))

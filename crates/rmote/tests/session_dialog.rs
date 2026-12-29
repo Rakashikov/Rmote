@@ -258,6 +258,34 @@ async fn a_visit_without_saving_leaves_the_list_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_visit_without_saving_goes_as_it_was_typed(cx: &mut TestAppContext) {
+    let before = Before::new();
+    let host = before.host("web-01", None);
+    let window = open(&before, cx).await;
+    edit(&window, &host, cx);
+    window.click("part Sign-in", cx);
+    window.fill("command", "top", cx);
+    window.click("only connect", cx);
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
+    window.until("the command", cx, |_| window.server.commands() == ["top"]);
+    window.let_time_pass(cx);
+    window.until("the end of it", cx, |cx| {
+        let terminal = window.terminal(cx);
+        terminal.read_with(cx, |terminal, _| {
+            matches!(terminal.state(), rmote::terminal::State::Ended { .. })
+        })
+    });
+    // Also the next time: by now the list has noted the visit.
+    window.keys("enter", cx);
+    window.until("the command again", cx, |_| {
+        window.server.commands() == ["top", "top"]
+    });
+    assert_eq!(window.hosts(cx).hosts(), [host]);
+}
+
+#[gpui_kit::test]
 async fn tab_goes_from_field_to_field(cx: &mut TestAppContext) {
     let window = open(&Before::new(), cx).await;
     begin(&window, cx);

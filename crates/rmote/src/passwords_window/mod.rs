@@ -188,6 +188,20 @@ impl PasswordsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another window may have set a master password.
+        let then: Then = Rc::new(move |this, window, cx| {
+            this.prove_now(why, then.clone(), window, cx);
+        });
+        self.run("Looking…", Arc::new(|_| Ok(())), then, window, cx);
+    }
+
+    fn prove_now(
+        &mut self,
+        why: &'static str,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity();
         if self.rules(cx).is_mastered() {
             let then = move |is_open: bool, window: &mut Window, cx: &mut App| {
@@ -209,7 +223,7 @@ impl PasswordsWindow {
                 Confirmed::Impossible => {
                     let why = "Windows Hello is not set up here, so RMote cannot tell that it is \
                                you. A master password can.";
-                    master::ask(why, then, window, cx);
+                    master::ask(false, why, then, window, cx);
                 }
             });
         })
@@ -482,7 +496,7 @@ impl PasswordsWindow {
             then(self, window, cx);
         } else {
             let why = "The encrypted file needs a master password.";
-            master::ask(why, then, window, cx);
+            master::ask(false, why, then, window, cx);
         }
     }
 
@@ -664,6 +678,26 @@ impl PasswordsWindow {
                     .disabled(self.rules(cx).entries().is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
             )
+            .children(self.render_never(cx))
+    }
+
+    /// The way back from "Never for this server".
+    fn render_never(&self, cx: &Context<Self>) -> Option<Button> {
+        let rules = self.rules(cx);
+        let count = rules.never.len();
+        let names = rules.never.iter().map(|entry| {
+            let [_, user, server] = table::cells(entry, rules);
+            format!("{user} {server}").trim().to_owned()
+        });
+        let names = names.collect::<Vec<_>>().join("\n");
+        (count > 0).then(|| {
+            Button::new("ask again")
+                .label(format!("Ask again where I said never ({count})"))
+                .tooltip(names)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change(|rules| rules.never.clear(), window, cx);
+                }))
+        })
     }
 }
 

@@ -1,10 +1,11 @@
 //! Through a proxy, by hand: both kinds need only a few bytes.
 
-use std::{io, net::IpAddr};
+use std::{io, net::IpAddr, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::TcpStream,
+    time::timeout,
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +24,8 @@ pub(crate) enum Refusal {
     Login,
     /// In its own words.
     Says(String),
+    /// It has not heard anything yet.
+    Unreached(io::Error),
     Failed(io::Error),
 }
 
@@ -38,8 +41,12 @@ pub(crate) async fn reach(
     secret: Option<&Secret>,
     host: &str,
     port: u16,
+    patience: Duration,
 ) -> Result<TcpStream, Refusal> {
-    let mut stream = TcpStream::connect((&*proxy.address.host, proxy.address.port)).await?;
+    let connecting = TcpStream::connect((&*proxy.address.host, proxy.address.port));
+    let connected = timeout(patience, connecting).await;
+    let connected = connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let mut stream = connected.map_err(Refusal::Unreached)?;
     stream.set_nodelay(true)?;
     let login = proxy.address.user.as_deref().zip(secret);
     match proxy.kind {

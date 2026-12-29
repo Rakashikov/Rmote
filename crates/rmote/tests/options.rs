@@ -217,6 +217,35 @@ async fn another_server_can_stand_in_between(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn an_offer_names_the_server_in_between(cx: &mut TestAppContext) {
+    let before = Before::new();
+    let far = Server::start(Rules::default());
+    let near = known(&before, "near", |_| {});
+    before
+        .vault
+        .forget(&Entry::password(&near.address))
+        .unwrap();
+    let host = known(&before, "far", |host| {
+        host.address = format!("me@127.0.0.1:{}", far.port).parse().unwrap();
+        host.options.network.through = Some(Through::Host(near.id));
+    });
+    let window = open(&before, &host, cx).await;
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
+    window.until_seen("fingerprint", cx);
+    window.let_time_pass(cx);
+    window.presses("enter", cx);
+    window.prompt(cx);
+    let said = window.view.read_with(cx, |view, cx| view.offer_text(cx));
+    let place = format!("127.0.0.1:{}", near.address.port);
+    assert_eq!(
+        said.unwrap(),
+        format!("Save the password for me on {place}?")
+    );
+}
+
+#[gpui_kit::test]
 async fn a_system_on_this_computer_is_a_server_of_the_list(cx: &mut TestAppContext) {
     let before = Before::new();
     let mut host = Host::new("Linux".to_owned(), "Ubuntu".parse().unwrap());

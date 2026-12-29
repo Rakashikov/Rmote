@@ -79,8 +79,9 @@ impl Render for Form {
     }
 }
 
-/// `then` goes on when there is one.
+/// `then` goes on when there is one. `had_one`: the user has said the old one.
 pub(super) fn ask(
+    had_one: bool,
     why: impl Into<SharedString>,
     then: Then,
     window: &mut Window,
@@ -109,7 +110,13 @@ pub(super) fn ask(
                 let Some(master) = form.update(cx, Form::read) else {
                     return false;
                 };
-                let act: Act = Arc::new(move |vault| vault.set_master(Some(&master)));
+                let act: Act = Arc::new(move |vault| {
+                    if vault.rules()?.is_mastered() != had_one {
+                        let said = "another window has changed the master password meanwhile";
+                        return Err(std::io::Error::other(said).into());
+                    }
+                    vault.set_master(Some(&master))
+                });
                 view.update(cx, |this, cx| {
                     this.run("Encrypting…", act, then.clone(), window, cx);
                 });
@@ -138,15 +145,22 @@ impl PasswordsWindow {
     }
 
     pub(super) fn set_master(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let then: Then = Rc::new(|_, window, cx| {
-            let why = "RMote asks for it before it shows or exports passwords. Signing in to servers does not need it.";
-            ask(why, Rc::new(|_, _, _| {}), window, cx);
+        let then: Then = Rc::new(|this, window, cx| {
+            let had_one = this.rules(cx).is_mastered();
+            let why = "RMote asks for it before it shows or exports passwords. Signing in to \
+                       servers does not need it.";
+            ask(had_one, why, Rc::new(|_, _, _| {}), window, cx);
         });
-        if self.rules(cx).is_mastered() {
-            self.know_master("Enter the old master password first.", then, window, cx);
-        } else {
-            then(self, window, cx);
-        }
+        // Another window may have set one.
+        let look: Then = Rc::new(move |this, window, cx| {
+            if this.rules(cx).is_mastered() {
+                let why = "Enter the old master password first.";
+                this.know_master(why, then.clone(), window, cx);
+            } else {
+                then(this, window, cx);
+            }
+        });
+        self.run("Looking…", Arc::new(|_| Ok(())), look, window, cx);
     }
 
     pub(super) fn remove_master(&mut self, window: &mut Window, cx: &mut Context<Self>) {

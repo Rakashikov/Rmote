@@ -10,7 +10,10 @@ mod server;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -343,6 +346,7 @@ fn another_way_counts_from_the_next_time() {
 struct Middleman {
     port: u16,
     heard: Arc<Mutex<Vec<String>>>,
+    is_gone: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -350,6 +354,8 @@ enum Manner {
     Open,
     /// With this name and password.
     Guarded(&'static str, &'static str),
+    /// The same, but the server is not there.
+    Stuck(&'static str, &'static str),
     /// Only this answer, and nothing else.
     Says(&'static [u8]),
     /// Without an end.
@@ -381,7 +387,7 @@ fn counted(stream: &mut TcpStream) -> String {
 fn socks(stream: &mut TcpStream, manner: &Manner) -> Option<(String, u16)> {
     let count = some(stream, 2)[1].into();
     let ways = some(stream, count);
-    if let Manner::Guarded(user, password) = manner {
+    if let Manner::Guarded(user, password) | Manner::Stuck(user, password) = manner {
         if !ways.contains(&2) {
             stream.write_all(&[5, 0xff]).unwrap();
             return None;
@@ -401,6 +407,10 @@ fn socks(stream: &mut TcpStream, manner: &Manner) -> Option<(String, u16)> {
         kind => format!("number of kind {kind}: {:?}", some(stream, 4)),
     };
     let port = some(stream, 2);
+    if let Manner::Stuck(..) = manner {
+        stream.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        return None;
+    }
     if let Manner::Says(answer) = manner {
         stream.write_all(answer).unwrap();
         return None;
@@ -413,8 +423,14 @@ fn http(stream: &mut TcpStream, manner: &Manner) -> Option<(String, u16)> {
     let wanted = line(stream);
     let place = wanted.split(' ').nth(1).unwrap().to_owned();
     match manner {
-        Manner::Guarded("me", "secret") if !wanted.contains("Basic bWU6c2VjcmV0\r\n") => {
+        Manner::Guarded("me", "secret") | Manner::Stuck("me", "secret")
+            if !wanted.contains("Basic bWU6c2VjcmV0\r\n") =>
+        {
             let _ = stream.write_all(b"HTTP/1.1 407 Who are you\r\n\r\n");
+            return None;
+        }
+        Manner::Stuck(..) => {
+            let _ = stream.write_all(b"HTTP/1.1 502 Nobody there\r\n\r\n");
             return None;
         }
         Manner::Says(answer) => {
@@ -435,12 +451,29 @@ fn http(stream: &mut TcpStream, manner: &Manner) -> Option<(String, u16)> {
 
 impl Middleman {
     fn start(kind: ProxyKind, manner: Manner) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at(0, kind, manner)
+    }
+
+    fn start_at(port: u16, kind: ProxyKind, manner: Manner) -> Self {
+        // The one before may need a moment to go.
+        let start = Instant::now();
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(error) => assert!(start.elapsed() < PATIENCE, "{error}"),
+            }
+            std::thread::sleep(ms(5));
+        };
         let port = listener.local_addr().unwrap().port();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let notes = heard.clone();
+        let is_gone = Arc::new(AtomicBool::new(false));
+        let gone = is_gone.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if gone.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (mut stream, manner, notes) = (stream.unwrap(), manner.clone(), notes.clone());
                 std::thread::spawn(move || {
                     let passed = match kind {
@@ -458,7 +491,17 @@ impl Middleman {
                 });
             }
         });
-        Self { port, heard }
+        Self {
+            port,
+            heard,
+            is_gone,
+        }
+    }
+
+    /// Nobody answers at its door any more.
+    fn go(&self) {
+        self.is_gone.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
     }
 
     fn as_proxy(&self, kind: ProxyKind, user: Option<&str>) -> Option<Proxy> {
@@ -525,6 +568,37 @@ fn a_proxy_may_want_a_password() {
             reason,
             "The proxy localhost wants a user name and a password"
         );
+    }
+}
+
+/// It was right all the time: somebody else was not there.
+#[test]
+fn a_failure_behind_or_before_the_proxy_says_nothing_about_its_password() {
+    for kind in KINDS {
+        for is_gone in [false, true] {
+            let far = Server::start(Rules::default());
+            let man = Middleman::start(kind, Manner::Guarded("me", "secret"));
+            let proxy = man.as_proxy(kind, Some("me"));
+            let mut client = behind(proxy.clone(), &far);
+            client.keeps(&proxy.unwrap().address, "secret");
+            client.settings.times.connect = ms(300);
+            let mut talk = client.connect(at("far", &far));
+            talk.works();
+            man.go();
+            let other = Manner::Stuck("me", "secret");
+            let between = (!is_gone).then(|| Middleman::start_at(man.port, kind, other));
+            far.hang_up();
+            for _ in 0..4 {
+                talk.lost();
+            }
+            if let Some(between) = between {
+                between.go();
+            }
+            let _man = Middleman::start_at(man.port, kind, Manner::Guarded("me", "secret"));
+            talk.works();
+            let is_question = |status: &Status| matches!(status, Status::Asks { .. });
+            assert!(!talk.seen.iter().any(is_question), "{:#?}", talk.seen);
+        }
     }
 }
 

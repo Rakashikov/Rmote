@@ -180,6 +180,45 @@ async fn windows_is_asked_before_secrets_are_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_master_password_of_another_window_counts_here(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    let window = Passwords::open(&before, cx).await;
+    before.vault.answer(Confirmed::Yes);
+    before.vault.set_master(Some(&secret("open"))).unwrap();
+    // This one has not heard of it.
+    window.click("show passwords", cx);
+    window.settle(cx);
+    assert!(window.column(3, cx).iter().all(|cell| cell == "••••••••"));
+    window.unlock("open", cx);
+    window.until("the secrets", cx, |cx| window.column(3, cx)[0] == "three");
+    before.vault.set_master(None).unwrap();
+    window.settle(cx);
+    let window = Passwords::beside(window.main, &before, cx);
+    before.vault.set_master(Some(&secret("other"))).unwrap();
+    window.click("set master", cx);
+    window.settle(cx);
+    window.until_seen("master password", cx);
+    assert!(!window.sees("new master", cx));
+}
+
+#[gpui_kit::test]
+async fn never_is_not_for_ever(cx: &mut TestAppContext) {
+    let before = Before::new();
+    let window = Passwords::open(&before, cx).await;
+    assert!(!window.sees("ask again", cx));
+    before
+        .vault
+        .change(|rules| rules.never.push(password("me@web")))
+        .unwrap();
+    let window = Passwords::beside(window.main, &before, cx);
+    window.click("ask again", cx);
+    window.settle(cx);
+    assert_eq!(before.vault.rules().unwrap().never, []);
+    assert!(!window.sees("ask again", cx));
+}
+
+#[gpui_kit::test]
 async fn a_closed_window_hides_them(cx: &mut TestAppContext) {
     let before = Before::new();
     fill(&before);

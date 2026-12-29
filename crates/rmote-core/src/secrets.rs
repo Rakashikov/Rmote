@@ -106,7 +106,8 @@ impl Secrets {
         }
     }
 
-    pub(crate) async fn kept(&mut self, entry: &Entry) -> Kept {
+    /// `goes_out`: the server will see it, and count wrong ones.
+    pub(crate) async fn kept(&mut self, entry: &Entry, goes_out: bool) -> Kept {
         let (vault, wanted) = (self.vault.clone(), entry.clone());
         let looking = aside(move || {
             Ok(match vault.get(&wanted) {
@@ -125,7 +126,7 @@ impl Secrets {
         if is_in(&self.wrong, entry, &secret) {
             return Kept::No;
         }
-        if !matches!(entry, Entry::Passphrase { .. }) {
+        if goes_out {
             if self.sent >= TRIES {
                 self.wrong.push((entry.clone(), secret));
                 return Kept::No;
@@ -150,6 +151,13 @@ impl Secrets {
             secret: secret.clone(),
             is_typed,
         });
+    }
+
+    /// The attempt has failed for another reason, so it does not count.
+    pub(crate) fn is_innocent(&mut self) {
+        if self.open.as_ref().is_some_and(|used| !used.is_typed) {
+            self.sent = self.sent.saturating_sub(1);
+        }
     }
 
     pub(crate) fn was_right(&mut self) {
@@ -187,7 +195,8 @@ impl Secrets {
             let done = aside(move || {
                 let policy = vault.rules().map(|list| list.policy_for(&wanted));
                 let done = match policy {
-                    Ok(Policy::Always) => vault.put(&wanted, &kept),
+                    // The window can say why not, and try again.
+                    Ok(Policy::Always) => return Ok(vault.put(&wanted, &kept).is_err()),
                     Ok(Policy::Never) if is_newer => drop_old(&vault, &wanted),
                     Ok(Policy::Never) => Ok(()),
                     Ok(Policy::Ask) => return Ok(true),
