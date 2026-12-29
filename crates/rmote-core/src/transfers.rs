@@ -36,6 +36,9 @@ const PAUSE: Duration = Duration::from_millis(100);
 const LATELY: Duration = Duration::from_secs(2);
 /// So long may it take to clean up in the end.
 const TIDYING: Duration = Duration::from_secs(3);
+/// So many times longer than elsewhere may an answer take. Pieces are asked for many at a time, and
+/// on a slow line the last of them comes late. A line that is dead shows long before.
+const PATIENCE: u32 = 20;
 /// How often a transfer begins again while the connection itself is fine.
 const TRIES: usize = 3;
 
@@ -98,6 +101,7 @@ pub(crate) struct Shared {
     /// All transfers use one channel, as long as there are any.
     channel: tokio::sync::Mutex<Option<(Weak<Server>, Weak<SftpSession>)>>,
     wait: Duration,
+    answer: Duration,
     /// Whatever may still have to be cleaned up.
     told: Mutex<Vec<Weak<Progress>>>,
     is_closed: AtomicBool,
@@ -152,7 +156,7 @@ struct Plan {
     steps: Vec<Step>,
     next: usize,
     skipped: u32,
-    /// For the next step only.
+    /// For the next step only, until that is over.
     answer: Option<Clash>,
 }
 
@@ -161,7 +165,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Transfers {
-    pub(crate) fn new(wait: Duration) -> Self {
+    pub(crate) fn new(wait: Duration, answer: Duration) -> Self {
         let shared = Arc::new(Shared {
             jobs: Mutex::default(),
             next: AtomicU64::new(1),
@@ -170,6 +174,7 @@ impl Transfers {
             line: watch::channel(None).0,
             channel: tokio::sync::Mutex::default(),
             wait,
+            answer,
             told: Mutex::default(),
             is_closed: AtomicBool::new(false),
         });
@@ -356,7 +361,7 @@ impl Shared {
             {
                 return Ok(Files { sftp });
             }
-            match files::open(server.clone(), self.wait).await {
+            match files::open(server.clone(), self.wait, self.answer * PATIENCE).await {
                 Ok(files) => {
                     let known = (Arc::downgrade(&server), Arc::downgrade(&files.sftp));
                     *channel = Some(known);
@@ -596,13 +601,19 @@ impl Worker {
         let is_folder = plan.steps.len() > 1;
         while let Some(step) = plan.steps.get(plan.next) {
             let policy = *self.batch.borrow();
-            let clash = plan.answer.take().or(policy).unwrap_or(Clash::Ask);
+            let clash = plan.answer.or(policy).unwrap_or(Clash::Ask);
             let outcome = step.take(files, clash, &control.told).await;
+            // Lost on the way, it goes on with the same answer.
+            if !matches!(outcome, Err(FileError::Lost)) {
+                plan.answer = None;
+            }
             match outcome {
                 Ok(Outcome::Done) => {}
                 Ok(Outcome::Skipped) => plan.skipped += 1,
-                Ok(Outcome::Clashes(clashing)) => return Ok(Some((step.name(), clashing))),
-                Err(error) => return Err((is_folder.then(|| step.name()), error)),
+                Ok(Outcome::Clashes(clashing)) => {
+                    return Ok(Some((step.name(&self.what), clashing)));
+                }
+                Err(error) => return Err((is_folder.then(|| step.name(&self.what)), error)),
             }
             let size = step.size();
             plan.next += 1;
@@ -621,14 +632,23 @@ impl Step {
         }
     }
 
-    fn name(&self) -> String {
+    /// From the folder that was ordered on, because many files may have the same name.
+    fn name(&self, what: &What) -> String {
+        let (What::Up { to: there, .. } | What::Down { from: there, .. }) = what;
         match self {
             Self::FolderThere(path) | Self::Up { to: path, .. } | Self::Down { from: path, .. } => {
-                shown(path.name().unwrap_or_default())
+                let above = there.parent().map_or(0, |above| above.as_bytes().len());
+                let below = path.as_bytes().get(above..).unwrap_or_default();
+                shown(below.strip_prefix(b"/").unwrap_or(below))
             }
             Self::FolderHere(path) => {
-                let name = path.file_name().unwrap_or_default();
-                name.to_string_lossy().into_owned()
+                let above = match what {
+                    What::Down { to, .. } => to.parent(),
+                    What::Up { .. } => None,
+                };
+                let below = above.and_then(|above| path.strip_prefix(above).ok());
+                let below = below.unwrap_or(path).to_string_lossy();
+                below.replace('\\', "/")
             }
         }
     }

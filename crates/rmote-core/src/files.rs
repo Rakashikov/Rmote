@@ -14,8 +14,6 @@ use crate::{
     session::{Aborted, Server, aside, net},
 };
 
-/// So long may one answer take. Some folders are on slow disks.
-const ANSWER: u64 = 30;
 /// Questions that wait for an answer at the same time.
 const AT_ONCE: usize = 32;
 /// Nobody waits until more than this is counted.
@@ -410,7 +408,11 @@ fn in_order(mut one: &str, mut other: &str) -> Ordering {
     }
 }
 
-pub async fn open(server: Arc<Server>, wait: Duration) -> Result<Files, FileError> {
+pub async fn open(
+    server: Arc<Server>,
+    wait: Duration,
+    answer: Duration,
+) -> Result<Files, FileError> {
     let opening = async {
         let mut channel = match server.channel_open_session().await {
             Ok(channel) => channel,
@@ -426,7 +428,7 @@ pub async fn open(server: Arc<Server>, wait: Duration) -> Result<Files, FileErro
             return Err(FileError::Unsupported);
         }
         let config = Config {
-            request_timeout_secs: ANSWER,
+            request_timeout_secs: answer.as_secs(),
             ..Config::default()
         };
         let sftp = SftpSession::new_with_config(channel.into_stream(), config).await;

@@ -12,12 +12,12 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, ExternalPaths, FileDropEvent, Modifiers, PlatformInput, SharedString,
-    TestAppContext, VisualTestContext,
+    AppContext as _, ExternalPaths, FileDropEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, PlatformInput, SharedString, TestAppContext, VisualTestContext,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use rmote::place::Place;
-use rmote_core::{State, Store, Transfer};
+use rmote::{actions::Quit, place::Place};
+use rmote_core::{Change, State, Store, Transfer, Way};
 use server::sftp::Tree;
 use window::{Before, Fixture, prepare};
 
@@ -346,6 +346,9 @@ async fn a_folder_is_made_from_the_menu(cx: &mut TestAppContext) {
     window.until_file("logs", cx);
     assert!(tree.has("/home/me/logs"));
     assert_eq!(window.picked(cx), ["logs"]);
+    window.let_time_pass(cx);
+    window.keys("enter", cx);
+    window.until_path("/home/me/logs", cx);
 }
 
 #[gpui_kit::test]
@@ -635,6 +638,123 @@ async fn a_name_that_is_there_already_is_a_question(cx: &mut TestAppContext) {
     window.click("clash replace", cx);
     window.until_done(cx);
     assert_eq!(tree.read("/home/me/notes.txt").unwrap(), b"new");
+}
+
+/// The server went away in the middle of an upload.
+async fn cut_off(tree: &Tree, cx: &mut TestAppContext) -> (Before, Fixture) {
+    slow(tree);
+    let (before, window) = open(tree, cx).await;
+    let big = window.here("big", &vec![7; BIG / 2]);
+    window.drop_on("file list", &[&big], cx);
+    window.until_transfer(
+        "a start",
+        cx,
+        |state| matches!(state, State::Runs { done, .. } if *done > 0),
+    );
+    before.server.stay_away(true);
+    before.server.hang_up();
+    window.until_seen("connection lost", cx);
+    tree.quirk(|quirks| quirks.pause = Duration::ZERO);
+    (before, window)
+}
+
+#[gpui_kit::test]
+async fn another_way_to_sign_in_does_not_lose_the_queue(cx: &mut TestAppContext) {
+    let tree = home();
+    let (before, window) = cut_off(&tree, cx).await;
+    let mut web = window.hosts(cx).hosts()[0].clone();
+    web.way = Way::Password;
+    window.change(Change::Put(web), cx);
+    assert_eq!(window.transfers(cx).len(), 1);
+    before.server.stay_away(false);
+    // The keys do not count any more.
+    window.until_seen("sign in", cx);
+    window.click("sign in", cx);
+    window.until_seen("password", cx);
+    window.fill("password", "right", cx);
+    window.keys("enter", cx);
+    window.until_done(cx);
+    assert_eq!(tree.read("/home/me/big").unwrap().len(), BIG / 2);
+}
+
+#[gpui_kit::test]
+async fn another_address_does_not_lose_the_queue(cx: &mut TestAppContext) {
+    let tree = home();
+    let (before, window) = cut_off(&tree, cx).await;
+    let mut web = window.hosts(cx).hosts()[0].clone();
+    web.address = "me@127.0.0.1:1".parse().unwrap();
+    window.change(Change::Put(web), cx);
+    assert_eq!(window.transfers(cx).len(), 1);
+    before.server.stay_away(false);
+    window.until_done(cx);
+    assert_eq!(tree.read("/home/me/big").unwrap().len(), BIG / 2);
+}
+
+#[gpui_kit::test]
+async fn a_double_click_answers_only_one_question(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/a", "old");
+    tree.file("/home/me/b", "old");
+    let (_before, window) = open(&tree, cx).await;
+    let (a, b) = (window.here("a", b"new"), window.here("b", b"new"));
+    window.drop_on("file list", &[&a, &b], cx);
+    window.click("clash replace", cx);
+    let is_done = |one: &Transfer| matches!(one.state, State::Done { .. });
+    window.until("the first", cx, |cx| {
+        window.transfers(cx).iter().any(is_done)
+    });
+    window.until_seen("clash", cx);
+    window.let_time_pass(cx);
+    // The second half of the click comes to the next question.
+    window.in_window(cx, |window, cx| {
+        let position = window.find("clash replace").bounds().center();
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let down = MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 2,
+            first_mouse: false,
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        let up = MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 2,
+        };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+    window.let_time_pass(cx);
+    assert!(window.sees("clash", cx));
+    let replaced = ["/home/me/a", "/home/me/b"].map(|name| tree.read(name).unwrap() == b"new");
+    assert_eq!(replaced.iter().filter(|is_new| **is_new).count(), 1);
+}
+
+#[gpui_kit::test]
+async fn leaving_from_a_question_asks_about_the_rest(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = open(&tree, cx).await;
+    let new = window.here("notes.txt", b"new");
+    window.drop_on("file list", &[&new], cx);
+    window.until_seen("clash", cx);
+    window.let_time_pass(cx);
+    window.in_window(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
+    window.let_time_pass(cx);
+    window.until_seen("still running", cx);
+}
+
+#[gpui_kit::test]
+async fn enter_opens_what_is_picked(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/work/index.php", "1");
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("site", Modifiers::default(), cx);
+    window.pick("work", Modifiers::control(), cx);
+    window.pick("work", Modifiers::control(), cx);
+    assert_eq!(window.picked(cx), ["site"]);
+    window.keys("enter", cx);
+    window.until_file("index.html", cx);
 }
 
 #[gpui_kit::test]

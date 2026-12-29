@@ -50,6 +50,16 @@ struct Guest {
 
 impl Guest {
     fn of(rules: Rules) -> Self {
+        let times = Times {
+            connect: Duration::from_secs(5),
+            alive: ms(100),
+            files: Duration::from_secs(30),
+            again: vec![ms(100)],
+        };
+        Self::timed(rules, times)
+    }
+
+    fn timed(rules: Rules, times: Times) -> Self {
         let server = Server::start(rules);
         let folder = tempfile::tempdir().unwrap();
         let known_hosts = KnownHosts::new(folder.path().join("known_hosts"));
@@ -65,11 +75,7 @@ impl Guest {
             known_hosts,
             keys: Vec::new(),
             agent: Agent::None,
-            times: Times {
-                connect: Duration::from_secs(5),
-                alive: ms(100),
-                again: vec![ms(100)],
-            },
+            times,
             vault: Vault::in_memory(),
             way: Way::Any,
             first: Some((Secret::from("right".to_owned()), false)),
@@ -95,6 +101,17 @@ impl Guest {
     fn works(&self) {
         until("work", || {
             matches!(self.status.try_recv(), Ok(Status::Works { .. }))
+        });
+    }
+
+    /// As soon as the loss shows.
+    fn signs_in_again(&self) {
+        until("a question", || {
+            matches!(self.status.try_recv(), Ok(Status::Asks(_)))
+        });
+        self.session.answer(rmote_core::Answer::Secret {
+            secret: "right".to_owned().into(),
+            remember: false,
         });
     }
 
@@ -396,7 +413,25 @@ struct Mover {
 
 impl Mover {
     fn with(tree: &Tree) -> Self {
-        let guest = Guest::with(tree);
+        Self::of(Guest::with(tree), tree)
+    }
+
+    /// With a server that has a second for every answer.
+    fn hasty(tree: &Tree) -> Self {
+        let rules = Rules {
+            files: Some(tree.clone()),
+            ..Rules::default()
+        };
+        let times = Times {
+            connect: Duration::from_secs(5),
+            alive: ms(500),
+            files: Duration::from_secs(1),
+            again: vec![ms(100)],
+        };
+        Self::of(Guest::timed(rules, times), tree)
+    }
+
+    fn of(guest: Guest, tree: &Tree) -> Self {
         Self {
             tree: tree.clone(),
             files: guest.files(),
@@ -912,6 +947,78 @@ fn one_answer_is_enough_for_a_folder() {
 }
 
 #[test]
+fn a_slow_line_is_no_failure() {
+    let tree = Tree::default();
+    let bytes = content(5_000_000);
+    tree.file("/srv/down", bytes.clone());
+    // Every single piece is in time, but not all that were asked for together.
+    tree.quirk(|quirks| quirks.pause = ms(120));
+    let mover = Mover::hasty(&tree);
+    mover.get(&["/srv/down"]);
+    assert_eq!(mover.done(), [0]);
+    assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
+}
+
+#[test]
+fn a_connection_that_falls_silent_only_delays() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(20));
+    let bytes = content(8_000_000);
+    tree.file("/srv/down", bytes.clone());
+    let mover = Mover::hasty(&tree);
+    mover.get(&["/srv/down"]);
+    mover.queue(
+        "the middle",
+        |queue| matches!(queue[0].state, State::Runs { done, .. } if done > 1_000_000),
+    );
+    mover.guest.server.fall_silent();
+    mover.guest.signs_in_again();
+    assert_eq!(mover.done(), [0]);
+    assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
+}
+
+#[test]
+fn an_answer_outlives_a_loss() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(20));
+    let bytes = content(8_000_000);
+    tree.file("/srv/down", bytes.clone());
+    let mover = Mover::with(&tree);
+    mover.write("down", "old");
+    mover.get(&["/srv/down"]);
+    let queue = mover.queue("a question", |queue| queue.iter().any(asks));
+    let transfers = mover.guest.session.transfers();
+    transfers.answer(queue[0].id, Clash::Replace, false);
+    mover.queue(
+        "the middle",
+        |queue| matches!(queue[0].state, State::Runs { done, .. } if done > 1_000_000),
+    );
+    mover.guest.server.hang_up();
+    mover.guest.signs_in_again();
+    let end = mover.queue("the end or a question", |queue| {
+        queue[0].state.is_over() || asks(&queue[0])
+    });
+    assert_eq!(end[0].state, State::Done { skipped: 0 });
+    assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
+}
+
+#[test]
+fn a_question_says_in_which_folder() {
+    let tree = Tree::default();
+    tree.file("/srv/site/css/index.html", "new");
+    let mover = Mover::with(&tree);
+    fs::create_dir_all(mover.here.path().join("site/css")).unwrap();
+    mover.write("site/css/index.html", "old");
+    mover.get(&["/srv/site"]);
+    let named = |queue: &[Transfer]| matches!(&queue[0].state, State::Asks { name, .. } if name == "site/css/index.html");
+    mover.queue("the whole name", named);
+    mover.guest.session.transfers().clear_ended();
+    tree.file("/home/me/site/css/index.html", "old");
+    mover.put(&["site"], "/home/me");
+    mover.queue("the whole name", |queue| named(&queue[1..]));
+}
+
+#[test]
 fn a_lost_connection_only_delays() {
     let tree = Tree::default();
     tree.quirk(|quirks| quirks.pause = ms(5));
@@ -929,15 +1036,7 @@ fn a_lost_connection_only_delays() {
     mover.guest.server.hang_up();
     let waits = |one: &Transfer| one.state == State::Waits;
     mover.queue("the wait", |queue| queue.iter().all(waits));
-    mover.guest.session.reconnect();
-    let password = Secret::from("right".to_owned());
-    until("a question", || {
-        matches!(mover.guest.status.try_recv(), Ok(Status::Asks(_)))
-    });
-    mover.guest.session.answer(rmote_core::Answer::Secret {
-        secret: password,
-        remember: false,
-    });
+    mover.guest.signs_in_again();
     assert_eq!(mover.done(), [0, 0]);
     assert!(tree.read("/home/me/up") == Some(bytes.clone()));
     assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
@@ -978,7 +1077,7 @@ fn a_failure_concerns_nobody_else() {
     let queue = mover.queue("both", |queue| {
         queue.len() == 2 && queue.iter().all(|one| one.state.is_over())
     });
-    let reason = "secret: The server does not permit it".to_owned();
+    let reason = "site/secret: The server does not permit it".to_owned();
     assert_eq!(queue[0].state, State::Failed(reason));
     assert_eq!(queue[1].state, State::Done { skipped: 0 });
     // Goes on where it was, and does not ask about its own files.
@@ -1105,6 +1204,7 @@ fn a_real_server() {
         times: Times {
             connect: Duration::from_secs(5),
             alive: Duration::from_secs(5),
+            files: Duration::from_secs(30),
             again: Vec::new(),
         },
         vault: Vault::in_memory(),

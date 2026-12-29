@@ -28,12 +28,6 @@ impl Fixture {
             view.update(cx, |view, cx| view.open_host(id, window, cx));
         });
     }
-
-    fn change(&self, change: Change, cx: &mut TestAppContext) {
-        let library = self.view.read_with(cx, |view, _| view.library().clone());
-        library.update(cx, |library, cx| library.change(change, cx));
-        cx.run_until_parked();
-    }
 }
 
 #[gpui_kit::test]

@@ -165,6 +165,19 @@ impl Workspace {
             let may_close = itself.update(cx, |this, cx| this.may_end(End::Window, window, cx));
             may_close.unwrap_or(true)
         });
+        // Reaches the program, and not this view, when a dialog has the keys.
+        let (itself, here) = (this.downgrade(), window.window_handle());
+        App::on_action(cx, move |_: &Quit, cx| {
+            let itself = itself.clone();
+            cx.defer(move |cx| {
+                let asked = here.update(cx, |_, window, cx| {
+                    itself.update(cx, |this, cx| this.quit(window, cx))
+                });
+                if !matches!(asked, Ok(Ok(()))) {
+                    cx.quit();
+                }
+            });
+        });
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
             subscription,
@@ -495,6 +508,13 @@ impl Workspace {
         let hosts = self.library.read(cx).hosts();
         let host = connection.host().and_then(|id| hosts.host(id));
         theme::folder(host.and_then(|host| hosts.color(host)))
+    }
+
+    /// Asks first when something would be lost.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_end(End::Program, window, cx) {
+            cx.quit();
+        }
     }
 
     /// A server was edited in the list.
@@ -1324,11 +1344,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
                 this.show_palette(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Quit, window, cx| {
-                if this.may_end(End::Program, window, cx) {
-                    cx.quit();
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFiles, window, cx| {
                 this.toggle_files(window, cx);
             }))

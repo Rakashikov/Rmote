@@ -68,6 +68,8 @@ pub struct Times {
     pub connect: Duration,
     /// Between two signs of life.
     pub alive: Duration,
+    /// Until a server has to answer a question about files, in whole seconds.
+    pub files: Duration,
     /// Before it tries again after a loss. The last one repeats.
     pub again: Vec<Duration>,
 }
@@ -77,6 +79,7 @@ impl Default for Times {
         Self {
             connect: Duration::from_secs(15),
             alive: Duration::from_secs(15),
+            files: Duration::from_secs(30),
             again: [5, 10, 30].map(Duration::from_secs).into(),
         }
     }
@@ -214,35 +217,26 @@ type Opened = (Shell, Receiver<Said>);
 /// Ends with everything in it when it is dropped.
 pub struct Session {
     orders: mpsc::UnboundedSender<Order>,
+    way: Arc<Mutex<Way>>,
     transfers: Transfers,
 }
 
 impl Session {
     /// Never waits. The status tells how it goes.
     pub fn connect(address: Address, mut settings: Settings) -> (Self, Receiver<Status>) {
-        // Whoever wants only one of them gets only that.
-        match &settings.way {
-            Way::Any => {}
-            Way::Key(file) => {
-                settings.keys = vec![file.clone()];
-                settings.agent = Agent::None;
-            }
-            Way::Agent => settings.keys = Vec::new(),
-            Way::Password => {
-                settings.keys = Vec::new();
-                settings.agent = Agent::None;
-            }
-        }
+        let way = Arc::new(Mutex::new(settings.way.clone()));
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
         let user = address.user_name();
-        let transfers = Transfers::new(settings.times.connect);
+        let transfers = Transfers::new(settings.times.connect, settings.times.files);
         match net() {
             Some(net) => {
                 let worker = Worker {
                     address,
                     user,
                     secrets: Secrets::new(settings.vault.clone(), settings.first.take()),
+                    all: (settings.keys.clone(), settings.agent.clone()),
+                    way: way.clone(),
                     settings,
                     orders: ordered,
                     told,
@@ -258,7 +252,17 @@ impl Session {
                 let _ = told.try_send(Status::Refused { reason });
             }
         }
-        (Self { orders, transfers }, status)
+        let this = Self {
+            orders,
+            way,
+            transfers,
+        };
+        (this, status)
+    }
+
+    /// From the next time on. What is there now stays.
+    pub fn sign_in_by(&self, way: Way) {
+        *self.way.lock().unwrap_or_else(PoisonError::into_inner) = way;
     }
 
     pub fn answer(&self, answer: Answer) {
@@ -339,6 +343,9 @@ pub(crate) struct Worker {
     pub(crate) user: String,
     pub(crate) settings: Settings,
     pub(crate) secrets: Secrets,
+    way: Arc<Mutex<Way>>,
+    /// Every key and the agent, whether the way uses them or not.
+    all: (Vec<PathBuf>, Agent),
     orders: mpsc::UnboundedReceiver<Order>,
     told: Sender<Status>,
     /// Given when the server had already hung up. The next connection uses it.
@@ -482,7 +489,28 @@ impl Worker {
         Ok(answer)
     }
 
+    /// Whoever wants only one of them gets only that.
+    fn choose_way(&mut self) {
+        let way = self.way.lock().unwrap_or_else(PoisonError::into_inner);
+        let way = way.clone();
+        if way != self.settings.way {
+            self.passed = 0;
+            self.late = None;
+        }
+        let (mut keys, mut agent) = self.all.clone();
+        match &way {
+            Way::Any => {}
+            Way::Key(file) => (keys, agent) = (vec![file.clone()], Agent::None),
+            Way::Agent => keys.clear(),
+            Way::Password => (keys, agent) = (Vec::new(), Agent::None),
+        }
+        self.settings.keys = keys;
+        self.settings.agent = agent;
+        self.settings.way = way;
+    }
+
     async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
+        self.choose_way();
         self.tell(Status::Connecting);
         let (mut server, mut lost) = self.open().await?;
         self.tell(Status::SigningIn);
@@ -652,8 +680,9 @@ impl Worker {
                     }
                     Some(Order::Files { opened }) => {
                         let (server, wait) = (server.clone(), self.settings.times.connect);
+                        let answer = self.settings.times.files;
                         tokio::spawn(async move {
-                            let _ = opened.send(files::open(server, wait).await);
+                            let _ = opened.send(files::open(server, wait, answer).await);
                         });
                     }
                     Some(Order::Answer(_) | Order::Reconnect) => {}

@@ -56,6 +56,7 @@ impl Client {
                 times: Times {
                     connect: Duration::from_secs(5),
                     alive: ms(100),
+                    files: Duration::from_secs(30),
                     again: vec![ms(100), ms(200), ms(400)],
                 },
                 vault: Vault::in_memory(),

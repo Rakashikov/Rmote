@@ -271,6 +271,7 @@ impl FilePanel {
     ) {
         let is_same = self.path.as_ref() == Some(&path);
         // What was picked may be somewhere else in the list now.
+        let is_new = pick.is_some();
         let names: HashSet<Vec<u8>> = match pick {
             Some(name) => [name].into(),
             None if is_same => self.picked().iter().map(|item| item.name.clone()).collect(),
@@ -282,13 +283,13 @@ impl FilePanel {
             .filter(|(_, item)| names.contains(&item.name))
             .map(|(ix, _)| ix)
             .collect();
-        let cursor = cursor.filter(|_| is_same);
+        let cursor = cursor.filter(|_| is_same && !is_new);
         let same = cursor.and_then(|name| items.iter().position(|item| item.name == name));
         self.cursor = same.or(self.picked.first().copied()).unwrap_or_default();
         self.anchor = self.cursor;
         self.items = items;
         self.is_unsupported = false;
-        if !is_same {
+        if !is_same || is_new {
             self.scroll
                 .scroll_to_item(self.cursor, ScrollStrategy::Center);
         }
@@ -779,8 +780,11 @@ impl Render for FilePanel {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
-                if this.picked.len() == 1 {
-                    this.enter(this.cursor, window, cx);
+                // Not always where the cursor is.
+                if this.picked.len() == 1
+                    && let Some(ix) = this.picked.first().copied()
+                {
+                    this.enter(ix, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FileParent, window, cx| this.go_up(window, cx)))

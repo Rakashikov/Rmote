@@ -262,10 +262,16 @@ pub fn clash(
         let (ticked, all) = (for_all.clone(), for_all.clone());
         let button = |id: &'static str, label: &'static str, clash: Clash| {
             let (answer, all) = (answer.clone(), for_all.clone());
-            Button::new(id).label(label).on_click(move |_, window, cx| {
-                window.close_dialog(cx);
-                answer(Some(clash), all.get(), window, cx);
-            })
+            Button::new(id)
+                .label(label)
+                .on_click(move |click, window, cx| {
+                    // The second half of a double click was for the question before.
+                    if click.click_count() > 1 {
+                        return;
+                    }
+                    window.close_dialog(cx);
+                    answer(Some(clash), all.get(), window, cx);
+                })
         };
         dialog
             .confirm()

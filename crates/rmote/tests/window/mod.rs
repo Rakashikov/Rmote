@@ -88,6 +88,7 @@ impl Before {
             times: Times {
                 connect: Duration::from_secs(5),
                 alive: Duration::from_millis(100),
+                files: Duration::from_secs(30),
                 again: again.map(Duration::from_millis).collect(),
             },
             vault: self.vault.clone(),
@@ -282,6 +283,12 @@ impl Fixture {
     pub fn note(&self, cx: &mut TestAppContext) -> String {
         self.view
             .read_with(cx, |view, cx| view.note(cx).unwrap_or_default().to_string())
+    }
+
+    pub fn change(&self, change: Change, cx: &mut TestAppContext) {
+        let library = self.view.read_with(cx, |view, _| view.library().clone());
+        library.update(cx, |library, cx| library.change(change, cx));
+        cx.run_until_parked();
     }
 
     pub fn hosts(&self, cx: &mut TestAppContext) -> Hosts {

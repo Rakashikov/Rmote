@@ -20,8 +20,6 @@ pub struct Connection {
     /// `None` while it sleeps.
     session: Option<Session>,
     settings: Settings,
-    /// The settings have changed since the session began.
-    is_stale: bool,
     status: Status,
     /// How many times it has begun to work.
     round: usize,
@@ -63,7 +61,6 @@ impl Connection {
             address,
             session: None,
             settings,
-            is_stale: false,
             status: Status::Closed,
             round: 0,
             is_expected: true,
@@ -95,7 +92,6 @@ impl Connection {
         // The session has it now.
         self.settings.first = None;
         self.session = Some(session);
-        self.is_stale = false;
         self.status = Status::Connecting;
         self.hearing = Some(
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -168,7 +164,9 @@ impl Connection {
     /// The server was edited in the list. One that works stays where it is: programs run there.
     pub fn adopt(&mut self, host: &Host, cx: &mut Context<Self>) {
         let is_elsewhere = self.address != host.address;
-        if is_elsewhere && self.works() {
+        let is_busy = self.transfers.iter().any(|one| !one.state.is_over());
+        // What waits for the other machine must not vanish, and must not go to this one.
+        if is_elsewhere && (self.works() || is_busy) {
             // From now on the name belongs to another machine.
             self.host = None;
             self.rename(&self.address.host.clone(), cx);
@@ -180,10 +178,9 @@ impl Connection {
         }
         self.address = host.address.clone();
         self.settings.way = host.way.clone();
-        if self.works() {
-            self.is_stale = true;
-        } else {
-            self.sleep(cx);
+        match &self.session {
+            Some(session) if self.works() || is_busy => session.sign_in_by(host.way.clone()),
+            _ => self.sleep(cx),
         }
     }
 
@@ -218,9 +215,6 @@ impl Connection {
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_over() || matches!(self.status, Status::Lost { .. }) {
             self.is_expected = true;
-            if self.is_stale {
-                self.session = None;
-            }
             match &self.session {
                 Some(session) => session.reconnect(),
                 None => self.wake(cx),
@@ -231,9 +225,6 @@ impl Connection {
 
     /// Also when it still works, or seems to.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.is_stale {
-            self.sleep(cx);
-        }
         if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {
             session.close();
             session.reconnect();
