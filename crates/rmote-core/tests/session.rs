@@ -213,6 +213,7 @@ fn password(is_again: bool) -> Question {
         user: "me".to_owned(),
         is_again,
         was_kept: false,
+        is_free: false,
     }
 }
 
@@ -806,6 +807,7 @@ fn a_remembered_password_that_is_wrong_is_sent_once() {
             user: "me".to_owned(),
             is_again: false,
             was_kept: true,
+            is_free: false,
         };
         assert_eq!(talk.question(), was_kept);
         assert_eq!(count(&server, "password"), before + 1);
@@ -953,7 +955,7 @@ fn other_questions_of_the_server_are_always_asked() {
 
 fn asks_for_a_name(talk: &mut Talk) -> Vec<String> {
     match talk.question() {
-        Question::User { names } => names,
+        Question::User { names, .. } => names,
         question => panic!("{question:?}"),
     }
 }
@@ -1001,6 +1003,7 @@ fn only_the_name_is_asked_for_when_its_password_is_known() {
         user: "you".to_owned(),
         is_again: false,
         was_kept: false,
+        is_free: true,
     };
     assert_eq!(talk.question(), question);
     // Whoever begins anew may be somebody else, or the same.
@@ -1008,6 +1011,44 @@ fn only_the_name_is_asked_for_when_its_password_is_known() {
     talk.until("the end", |status| *status == Status::Closed);
     talk.session.reconnect();
     assert_eq!(asks_for_a_name(&mut talk), ["you", "me"]);
+}
+
+#[test]
+fn a_name_with_a_kept_password_has_a_key() {
+    let server = Server::start(Rules::default());
+    let client = nameless(&server);
+    let entry = Entry::password(&format!("me@127.0.0.1:{}", server.port).parse().unwrap());
+    client
+        .settings
+        .vault
+        .put(&entry, &"right".to_owned().into())
+        .unwrap();
+    let mut talk = client.connect();
+    asks_for_a_name(&mut talk);
+    talk.session.answer(Answer::User("you".to_owned()));
+    // Too late for the password: it was somebody else after all.
+    assert!(matches!(
+        talk.question(),
+        Question::Password { is_free: true, .. }
+    ));
+    talk.session.answer(Answer::Else);
+    let Question::User { names, kept } = talk.question() else {
+        panic!("it does not ask for the name");
+    };
+    assert_eq!(names, ["you", "me"]);
+    assert_eq!(kept, ["me"]);
+    is_me(&mut talk);
+    talk.works();
+}
+
+#[test]
+fn a_server_with_a_name_keeps_it() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    assert_eq!(talk.question(), password(false));
+    // Nothing to change: the list says who it is.
+    talk.session.answer(Answer::Else);
+    talk.until("the end", |status| *status == Status::Closed);
 }
 
 #[test]

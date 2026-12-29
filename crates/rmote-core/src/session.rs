@@ -142,6 +142,8 @@ pub enum Question {
     User {
         /// Those that are likely, and at least one. The first is the best guess.
         names: Vec<String>,
+        /// Whose password is remembered.
+        kept: Vec<String>,
     },
     /// The master password. An empty answer goes on without what is remembered, or says that the
     /// vault is unlocked by now.
@@ -161,6 +163,8 @@ pub enum Question {
         is_again: bool,
         /// The one that was remembered is not right any more.
         was_kept: bool,
+        /// The name was typed, so [`Answer::Else`] can take it back.
+        is_free: bool,
     },
     /// An empty answer passes over the key.
     Passphrase {
@@ -190,7 +194,10 @@ impl Question {
                     is_again, was_kept, ..
                 } => (*is_again, *was_kept) = (false, false),
                 Self::Server { is_again, .. } | Self::Unlock { is_again } => *is_again = false,
-                Self::User { names } => names.clear(),
+                Self::User { names, kept } => {
+                    names.clear();
+                    kept.clear();
+                }
                 Self::NewKey { .. } | Self::ChangedKey { .. } => {}
             }
             question
@@ -211,6 +218,8 @@ pub enum Answer {
     User(String),
     Secret(Secret),
     Secrets(Vec<Secret>),
+    /// Somebody else signs in than was said before.
+    Else,
     Cancel,
 }
 
@@ -903,6 +912,7 @@ impl Worker {
                     user: user.clone(),
                     is_again: is_again && !was_kept,
                     was_kept,
+                    is_free: false,
                 };
                 *kept = Some(self.secret(None, &entry, question).await?);
             }

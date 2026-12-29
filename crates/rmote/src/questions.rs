@@ -3,8 +3,9 @@
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         dialog::{DialogFooter, DialogId},
@@ -15,9 +16,9 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Answer, Question, Secret};
+use rmote_core::{Answer, Policy, Question, Secret};
 
-use crate::{connection::Connection, keeper::Keeper, theme, unlock};
+use crate::{connection::Connection, controls, keeper::Keeper, popup, theme, unlock};
 
 /// `back` gets the keys after the answer.
 pub fn ask(
@@ -35,10 +36,11 @@ pub fn ask(
         back,
     };
     match question {
-        Question::User { names } => who(names, &name, asked, window, cx),
+        Question::User { names, kept } => who(names, kept, &name, asked, window, cx),
         Question::Unlock { is_again } => {
             let form = Form {
                 title: "Unlock your passwords".into(),
+                about: None,
                 text: format!(
                     "They come from another computer. RMote needs their master password once to read \
                      the one for {name}, or asks for the password of the server."
@@ -142,11 +144,19 @@ pub fn ask(
             user,
             is_again,
             was_kept,
+            is_free,
         } => {
+            let policy = keeper.read(cx).rules().policy;
             let form = Form {
-                title: format!("Password for {user} on {name}").into(),
+                title: format!("Sign in to {name}").into(),
+                about: Some(About {
+                    user: user.clone().into(),
+                    is_free: *is_free,
+                    hint: (policy == Policy::Ask)
+                        .then_some("If it is right, RMote offers to save it."),
+                }),
                 text: SharedString::default(),
-                fields: vec![("password".into(), SharedString::default(), false)],
+                fields: vec![("password".into(), "Password".into(), false)],
                 complaint: complaint(*is_again, *was_kept),
                 labels: SIGN_IN,
                 no: Answer::Cancel,
@@ -161,6 +171,7 @@ pub fn ask(
         } => {
             let form = Form {
                 title: "Passphrase for your key".into(),
+                about: None,
                 text: format!(
                     "{}\nLeave it empty to go on without this key.",
                     file.display()
@@ -189,6 +200,7 @@ pub fn ask(
             let form = Form {
                 // Whoever writes the text, it is not RMote.
                 title: format!("{name} asks").into(),
+                about: None,
                 text: said.join("\n").into(),
                 fields: fields.collect(),
                 complaint: complaint(*is_again, false),
@@ -210,6 +222,7 @@ fn one_secret(mut secrets: Vec<Secret>) -> Answer {
 /// The first of the names is filled in. The arrows go through all of them.
 fn who(
     names: &[String],
+    kept: &[String],
     server: &str,
     asked: Asked,
     window: &mut Window,
@@ -217,20 +230,28 @@ fn who(
 ) -> DialogId {
     let field = cx.new(|cx| InputState::new(window, cx));
     let input = field.clone();
-    let names: Vec<SharedString> = names.iter().map(|name| name.clone().into()).collect();
-    if let Some(name) = names.first() {
+    let names: Vec<(SharedString, bool)> = names
+        .iter()
+        .map(|name| (name.clone().into(), kept.contains(name)))
+        .collect();
+    if let Some((name, _)) = names.first() {
         write(&field, name, window, cx);
     }
     let title = format!("Sign in to {server}");
     let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
         let (yes, no) = (asked.clone(), asked.clone());
         let (typed, walked, all) = (field.clone(), field.clone(), names.clone());
-        let others = names.iter().map(|name| {
-            let (field, name) = (field.clone(), name.clone());
+        let now = field.read(cx).value();
+        let now = now.trim();
+        let is_kept = names.iter().any(|(name, is_kept)| *is_kept && name == now);
+        let others = names.iter().map(|(name, is_kept)| {
+            let (field, written) = (field.clone(), name.clone());
             Button::new(SharedString::from(format!("name {name}")))
                 .outline()
+                .when(name == now, |button| controls::lit(button, cx))
+                .when(*is_kept, |button| button.icon(IconName::KeyRound))
                 .label(name.clone())
-                .on_click(move |_, window, cx| write(&field, &name, window, cx))
+                .on_click(move |_, window, cx| write(&field, &written, window, cx))
         });
         let others: Vec<_> = others.collect();
         dialog
@@ -241,13 +262,14 @@ fn who(
             .cancel_text("Cancel")
             .child(
                 body()
+                    .child(road(&asked, cx))
                     .child(
                         v_flex()
                             .id("user name")
                             .test_support()
                             .gap_1()
-                            .child(faint("User name", cx))
-                            .child(Input::new(&field))
+                            .child("Who are you there?")
+                            .child(Input::new(&field).prefix(Icon::new(IconName::User)))
                             .capture_key_down(move |event, window, cx| {
                                 let step = match &*event.keystroke.key {
                                     "down" => 1,
@@ -255,9 +277,9 @@ fn who(
                                     _ => return,
                                 };
                                 let now = walked.read(cx).value();
-                                let ix = all.iter().position(|name| *name == now);
+                                let ix = all.iter().position(|(name, _)| *name == now);
                                 let next = ix.map_or(0, |ix| (ix + step) % all.len().max(1));
-                                if let Some(name) = all.get(next) {
+                                if let Some((name, _)) = all.get(next) {
                                     write(&walked, name, window, cx);
                                 }
                                 cx.stop_propagation();
@@ -265,7 +287,16 @@ fn who(
                     )
                     .when(others.len() > 1, |body| {
                         body.child(h_flex().flex_wrap().gap_2().children(others))
-                    }),
+                    })
+                    .children(is_kept.then(|| {
+                        h_flex()
+                            .id("password is kept")
+                            .test_support()
+                            .gap_2()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::KeyRound))
+                            .child("The password of this user is saved")
+                    })),
             )
             .on_ok(move |_, window, cx| {
                 let user = typed.read(cx).value().trim().to_owned();
@@ -279,6 +310,66 @@ fn who(
         input.select_all(window, cx);
     });
     id
+}
+
+/// From here to the server, by an encrypted line.
+fn road(asked: &Asked, cx: &App) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let connection = asked.connection.read(cx);
+    // A server on the way asks for itself.
+    let there = connection.asked_by().unwrap_or_else(|| {
+        let address = connection.address();
+        SharedString::from(format!("{}:{}", address.host, address.port))
+    });
+    let line = || div().flex_1().h(theme::TERMINAL_LINE).bg(colors.border);
+    popup::card(cx).child(
+        h_flex()
+            .gap_2()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(colors.muted_foreground)
+            .child(Icon::new(IconName::Monitor))
+            .child("This PC")
+            .child(line())
+            .child(Icon::new(IconName::Lock).text_color(colors.success))
+            .child(line())
+            .child(Icon::new(IconName::Server))
+            .child(div().text_color(colors.foreground).child(there)),
+    )
+}
+
+/// Who signs in, above the password.
+struct About {
+    user: SharedString,
+    is_free: bool,
+    hint: Option<&'static str>,
+}
+
+impl About {
+    fn render(&self, asked: &Asked, cx: &App) -> impl IntoElement + use<> {
+        let other = self.is_free.then(|| {
+            Button::new("someone else")
+                .ghost()
+                .text_color(cx.theme().link)
+                .label("Someone else")
+                .on_click(asked.clone().on_click(Answer::Else))
+        });
+        v_flex().gap_3().child(road(asked, cx)).child(
+            popup::card(cx).child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(IconName::User).text_color(cx.theme().link))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_semibold()
+                            .child(self.user.clone()),
+                    )
+                    .children(other),
+            ),
+        )
+    }
 }
 
 /// So that whoever types something else simply types it.
@@ -324,6 +415,7 @@ impl Asked {
 
 struct Form {
     title: SharedString,
+    about: Option<About>,
     text: SharedString,
     /// Its id, what stands above it, and whether everybody may see what is typed.
     fields: Vec<(SharedString, SharedString, bool)>,
@@ -354,6 +446,8 @@ impl Form {
             .collect();
         let top = fields.first().map(|(_, _, _, input)| input.clone());
         let (title, text, complaint) = (self.title, self.text, self.complaint);
+        let about = self.about;
+        let hint = about.as_ref().and_then(|about| about.hint);
         let ((go, stay), refusal) = (self.labels, self.no);
         let keeper = self.keeper;
         let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
@@ -389,8 +483,13 @@ impl Form {
                 .cancel_text(stay)
                 .child(
                     body()
+                        .children(about.as_ref().map(|about| about.render(&asked, cx)))
                         .when(!text.is_empty(), |body| body.child(faint(&text, cx)))
                         .children(rows)
+                        .children(
+                            hint.filter(|_| complaint.is_none())
+                                .map(|hint| faint(hint, cx)),
+                        )
                         .children(forgotten)
                         .when_some(complaint, |body, complaint| {
                             body.child(

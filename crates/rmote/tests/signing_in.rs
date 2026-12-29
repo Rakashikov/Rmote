@@ -112,6 +112,37 @@ async fn another_known_name_is_one_key_away(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn someone_else_goes_back_to_the_name(cx: &mut TestAppContext) {
+    let before = Before::new();
+    before
+        .vault
+        .put(&before_entry(&before), &secret("right"))
+        .unwrap();
+    let window = open(&before, cx).await;
+    connect(&window, cx);
+    window.until_seen("user name", cx);
+    assert!(window.sees("password is kept", cx));
+    window.types("you", cx);
+    assert!(!window.sees("password is kept", cx));
+    window.keys("enter", cx);
+    window.until_seen("password", cx);
+    window.let_time_pass(cx);
+    window.click("someone else", cx);
+    window.let_time_pass(cx);
+    window.until_seen("user name", cx);
+    window.let_time_pass(cx);
+    window.click("name me", cx);
+    window.until_seen("password is kept", cx);
+    window.keys("enter", cx);
+    window.prompt(cx);
+}
+
+fn before_entry(before: &Before) -> Entry {
+    let address = format!("me@127.0.0.1:{}", before.server.port);
+    Entry::password(&address.parse().unwrap())
+}
+
+#[gpui_kit::test]
 async fn not_now_asks_again_and_never_does_not(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = open(&before, cx).await;

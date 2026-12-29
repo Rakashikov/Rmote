@@ -191,6 +191,7 @@ fn wants_password(user: &str, is_again: bool) -> Question {
         user: user.to_owned(),
         is_again,
         was_kept: false,
+        is_free: false,
     }
 }
 

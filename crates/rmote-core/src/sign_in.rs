@@ -152,7 +152,14 @@ impl Worker {
         let kept = self.unless_closed(looking).await?.unwrap_or_default();
         let mut names: Vec<String> = Vec::new();
         let own = kept.is_empty().then(|| self.me.address.user_name());
-        for name in self.me.last.clone().into_iter().chain(kept).chain(own) {
+        for name in self
+            .me
+            .last
+            .clone()
+            .into_iter()
+            .chain(kept.clone())
+            .chain(own)
+        {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -160,6 +167,7 @@ impl Worker {
         loop {
             let question = Question::User {
                 names: names.clone(),
+                kept: kept.clone(),
             };
             let Answer::User(user) = self.ask_beside(Some(server), question).await? else {
                 return Err(Stop::Closed);
@@ -216,6 +224,7 @@ impl Worker {
             user: self.me.user.clone(),
             is_again: is_again && !was_kept,
             was_kept,
+            is_free: self.me.typed.is_some(),
         };
         self.secret(Some(server), &entry, question).await
     }
@@ -241,8 +250,16 @@ impl Worker {
                 Kept::No => break,
             }
         }
-        let Answer::Secret(secret) = self.ask_beside(server, question).await? else {
-            return Err(Stop::Closed);
+        let secret = match self.ask_beside(server, question).await? {
+            Answer::Secret(secret) => secret,
+            Answer::Else if self.me.typed.is_some() => {
+                // Servers do not like another name in the same connection.
+                self.me.last = self.me.typed.take();
+                self.me.passed = 0;
+                self.me.given = None;
+                return Err(Stop::Again);
+            }
+            _ => return Err(Stop::Closed),
         };
         self.me.secrets.uses(entry, &secret, true);
         Ok(secret)
@@ -499,7 +516,9 @@ impl Worker {
                 match self.ask_beside(Some(server), question).await? {
                     Answer::Secrets(answers) => answers,
                     Answer::Secret(secret) => vec![secret],
-                    Answer::Trust | Answer::User(_) | Answer::Cancel => return Err(Stop::Closed),
+                    Answer::Trust | Answer::User(_) | Answer::Else | Answer::Cancel => {
+                        return Err(Stop::Closed);
+                    }
                 }
             };
             let answers = answers.iter().map(|one| one.text().to_owned()).collect();
