@@ -1,5 +1,9 @@
 //! The files of a server, beside its terminal. The tabs on one server share the panel.
 
+mod edits;
+mod menu;
+mod table;
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -25,7 +29,12 @@ use gpui_kit::{
     uniform_list,
 };
 use jiff::{Timestamp, tz::TimeZone};
-use rmote_core::{FileError, Files, Item, Kind, RemotePath, shown};
+use rmote_core::{Editing, FileError, Files, Item, Kind, RemotePath, shown};
+
+use self::{
+    edits::Edited,
+    table::{Room, Sort, arranged},
+};
 
 use crate::{
     actions::{
@@ -39,6 +48,8 @@ use crate::{
     file_questions, loading,
     local_files::{Carried, Fetched, LocalFiles, load},
     motion::Entrance,
+    opener::How,
+    settings::{self, Held},
     theme,
     transfer_list::{Asking, Downloads, Moved, wakes_for_drops},
     workspace::now,
@@ -61,7 +72,19 @@ pub struct FilePanel {
     pub(crate) path: Option<RemotePath>,
     /// Where it is on the way to.
     heading: Option<RemotePath>,
+    /// Everything in the folder, as it came.
+    all: Vec<Item>,
+    /// What is in sight, in the order of the user.
     items: Vec<Item>,
+    sort: Sort,
+    shows_hidden: bool,
+    room: Room,
+    /// Free and all bytes of the disk there.
+    disk: Option<(u64, u64)>,
+    edits: Vec<Edited>,
+    /// The copies of files that are only looked at.
+    viewed: Vec<Editing>,
+    next_edit: u64,
     picked: BTreeSet<usize>,
     /// Where the arrows go on from, and where a range began.
     cursor: usize,
@@ -92,6 +115,11 @@ pub struct FilePanel {
 pub struct Leave;
 
 impl EventEmitter<Leave> for FilePanel {}
+
+/// Somebody wants a terminal in this folder.
+pub struct OpenShell(pub RemotePath);
+
+impl EventEmitter<OpenShell> for FilePanel {}
 
 /// Which folder is wanted.
 enum Goal {
@@ -128,6 +156,13 @@ impl FilePanel {
                     this.go_as_typed(window, cx);
                 }
             }),
+            cx.observe_global_in::<Held>(window, |this, window, cx| {
+                let shows_hidden = settings::get(cx).shows_hidden;
+                if this.shows_hidden != shows_hidden {
+                    this.shows_hidden = shows_hidden;
+                    this.arrange(window, cx);
+                }
+            }),
         ];
         let mut this = Self {
             connection,
@@ -141,7 +176,15 @@ impl FilePanel {
             files: None,
             path: None,
             heading: None,
+            all: Vec::new(),
             items: Vec::new(),
+            sort: Sort::default(),
+            shows_hidden: settings::get(cx).shows_hidden,
+            room: Room::default(),
+            disk: None,
+            edits: Vec::new(),
+            viewed: Vec::new(),
+            next_edit: 0,
             picked: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
@@ -266,6 +309,7 @@ impl FilePanel {
             let _ = this.update_in(cx, |this, window, cx| {
                 match read {
                     Ok((files, path, items)) => {
+                        this.ask_for_room(&files, &path, cx);
                         this.files = Some(files);
                         this.arrive(path, items, pick, window, cx);
                     }
@@ -282,6 +326,19 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// How full the disk is. The list does not wait for it.
+    fn ask_for_room(&self, files: &Files, path: &RemotePath, cx: &mut Context<Self>) {
+        let asked = files.room(path);
+        cx.spawn(async move |this, cx| {
+            let disk = asked.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.disk = disk;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn complain(&mut self, error: &FileError) {
         self.is_unsupported = matches!(error, FileError::Unsupported) && self.path.is_none();
         if matches!(error, FileError::Lost) {
@@ -294,12 +351,13 @@ impl FilePanel {
     fn arrive(
         &mut self,
         path: RemotePath,
-        items: Vec<Item>,
+        all: Vec<Item>,
         pick: Option<Vec<u8>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_same = self.path.as_ref() == Some(&path);
+        let items = arranged(&all, self.sort, self.shows_hidden);
         // What was picked may be somewhere else in the list now.
         let is_new = pick.is_some();
         let names: HashSet<Vec<u8>> = match pick {
@@ -318,6 +376,7 @@ impl FilePanel {
         self.cursor = same.or(self.picked.first().copied()).unwrap_or_default();
         self.anchor = self.cursor;
         self.items = items;
+        self.all = all;
         self.is_unsupported = false;
         if !is_same || is_new {
             self.scroll
@@ -374,6 +433,9 @@ impl FilePanel {
         if item.opens() {
             // The way up leads back to a link, not to where it points.
             self.go(Goal::Folder(path.join(&item.name)), None, window, cx);
+        } else {
+            self.picked = [ix].into();
+            self.open_picked(How::View, window, cx);
         }
     }
 
@@ -525,38 +587,14 @@ impl FilePanel {
         cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
     }
 
-    fn menu(&self, menu: PopupMenu, view: &Entity<Self>) -> PopupMenu {
-        type Act = fn(&mut FilePanel, &mut Window, &mut Context<FilePanel>);
-        let item = |label: &'static str, act: Act| {
-            let view = view.clone();
-            PopupMenuItem::new(label)
-                .on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, window, cx)))
-        };
-        let count = self.picked.len();
-        menu.when(count > 0, |menu| {
-            menu.item(item("Download", |this, window, cx| {
-                this.download(false, window, cx);
-            }))
-            .item(item("Download to…", |this, window, cx| {
-                this.download(true, window, cx);
-            }))
-            .separator()
-        })
-        .item(item("Upload Files…", |this, window, cx| {
-            this.choose_uploads(false, window, cx);
-        }))
-        .item(item("Upload Folder…", |this, window, cx| {
-            this.choose_uploads(true, window, cx);
-        }))
-        .separator()
-        .when(count == 1, |menu| menu.item(item("Rename…", Self::rename)))
-        .item(item("New Folder…", Self::make_folder))
-        .item(item("Copy Path", |this, _, cx| this.copy_path(cx)))
-        .item(item("Refresh", Self::refresh))
-        .when(count > 0, |menu| {
-            menu.separator()
-                .item(item("Delete…", Self::ask_to_delete).danger())
-        })
+    /// Enter, or the first entry of the menu.
+    fn enter_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not always where the cursor is.
+        if self.picked.len() == 1
+            && let Some(ix) = self.picked.first().copied()
+        {
+            self.enter(ix, window, cx);
+        }
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -572,34 +610,10 @@ impl FilePanel {
         };
         let colors = cx.theme();
         let name = SharedString::from(shown(&item.name));
-        let is_file = item.kind == Kind::File;
-        let size = if is_file {
-            bytes(item.size)
-        } else {
-            String::new()
-        };
         let modified = item.modified.map(u64::from);
-        let date = modified.map(|at| day(at, now(), zone)).unwrap_or_default();
         let said = match modified.map(|at| minute_in(at, zone)) {
             Some(minute) => format!("{name}\n{minute}"),
             None => name.to_string(),
-        };
-        let kind = if item.opens() {
-            FileKind::Folder
-        } else {
-            FileKind::of(&name)
-        };
-        let icon = match item.kind {
-            Kind::Folder => IconName::Folder,
-            Kind::Link if item.leads_to_folder => IconName::FolderSymlink,
-            Kind::Link => IconName::FileSymlink,
-            Kind::File | Kind::Other => kind.icon(),
-        };
-        let note = || {
-            div()
-                .flex_none()
-                .text_size(theme::SMALL_TEXT)
-                .text_color(colors.muted_foreground)
         };
         let row = h_flex()
             .id(SharedString::from(format!("file {name}")))
@@ -627,10 +641,7 @@ impl FilePanel {
                     this.pick(ix, modifiers, cx);
                 }
             }))
-            .child(Icon::new(icon).flex_none().text_color(kind.color(cx)))
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(note().child(size))
-            .child(note().w(theme::DATE_WIDTH).text_right().child(date));
+            .children(self.render_cells(item, zone, cx));
         let row = match self.path.as_ref().filter(|_| item.opens()) {
             Some(path) => {
                 let folder = path.join(&item.name);
@@ -722,7 +733,13 @@ impl FilePanel {
     }
 
     fn render_foot(&self, cx: &App) -> Option<AnyElement> {
-        (!self.items.is_empty()).then(|| controls::foot("files foot", self.foot(), cx))
+        let hidden = self.all.len() - self.items.len();
+        let hidden = (hidden > 0).then(|| format!("{hidden} hidden"));
+        let free = self.disk.map(|(free, _)| format!("{} free", bytes(free)));
+        let told = Some(self.foot()).filter(|told| !told.is_empty());
+        let told: Vec<_> = [told, hidden, free].into_iter().flatten().collect();
+        let is_empty = told.is_empty() || self.path.is_none();
+        (!is_empty).then(|| controls::foot("files foot", told.join(", "), cx))
     }
 
     /// Instead of a list.
@@ -734,7 +751,11 @@ impl FilePanel {
         } else if self.reading.is_some() {
             return Some(div().id("reading files").test_support().into_any_element());
         } else if self.path.is_some() {
-            ("empty folder", "This folder is empty.")
+            if self.all.is_empty() {
+                ("empty folder", "This folder is empty.")
+            } else {
+                ("empty folder", "Only hidden files are in this folder.")
+            }
         } else {
             return None;
         };
@@ -827,7 +848,8 @@ impl Render for FilePanel {
         .size_full();
         let complaint = self.complaint.clone().filter(|_| !self.is_unsupported);
         let view = cx.entity();
-        let list = div()
+        let list = self
+            .listen(div(), cx)
             .id("file list")
             .test_support()
             .key_context(FILES)
@@ -858,25 +880,21 @@ impl Render for FilePanel {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
-                // Not always where the cursor is.
-                if this.picked.len() == 1
-                    && let Some(ix) = this.picked.first().copied()
-                {
-                    this.enter(ix, window, cx);
-                }
+                this.enter_picked(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FileParent, window, cx| this.go_up(window, cx)))
             .on_action(cx.listener(|this, _: &FileRename, window, cx| this.rename(window, cx)))
             .on_action(cx.listener(|this, _: &FileDelete, window, cx| {
                 this.ask_to_delete(window, cx);
             }))
+            .child(self.measure(cx))
             .children(loading)
             .child(rows)
             .child(Scrollbar::vertical(&self.scroll))
             .context_menu(move |menu, _, cx| {
                 let this = view.read(cx);
                 if this.files.is_some() && this.works(cx) {
-                    this.menu(menu, &view)
+                    this.menu(menu, &view, cx)
                 } else {
                     menu
                 }
@@ -912,10 +930,15 @@ impl Render for FilePanel {
                     .text_color(colors.muted_foreground)
                     .child(doing)
             }))
+            .when(!self.items.is_empty(), |panel| {
+                panel.child(self.render_heads(cx))
+            })
             .children(self.render_note(cx))
             .child(list)
+            .children(self.render_picked(cx))
             .children(self.render_foot(cx))
             .when(has_folder, |panel| panel.child(Self::render_drop_hint(cx)))
+            .children(self.render_edits(cx))
             .children(self.render_transfers(cx))
     }
 }

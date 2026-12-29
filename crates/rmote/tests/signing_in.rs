@@ -254,6 +254,8 @@ async fn saving_behind_a_locked_list_asks_for_the_master_password(cx: &mut TestA
     window.types("new", cx);
     window.keys("enter", cx);
     window.prompt(cx);
+    // The question before it fades away.
+    window.let_time_pass(cx);
     window.click("save it", cx);
     window.until_seen("master password", cx);
     window.types("master", cx);

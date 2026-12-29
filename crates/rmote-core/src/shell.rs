@@ -2,9 +2,9 @@
 
 use std::{
     env,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::windows::process::CommandExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
@@ -69,6 +69,22 @@ impl Program {
 fn system(file: &str) -> PathBuf {
     let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     PathBuf::from(root).join("System32").join(file)
+}
+
+/// Opens a file as text.
+pub fn edit(file: &Path) -> io::Result<()> {
+    Command::new(system("notepad.exe")).arg(file).spawn()?;
+    Ok(())
+}
+
+/// Windows asks with which program to open it.
+pub fn choose_program(file: &Path) -> io::Result<()> {
+    // It takes the rest of the line for the name, with the spaces and without quotes.
+    Command::new(system("rundll32.exe"))
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .raw_arg(file)
+        .spawn()?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

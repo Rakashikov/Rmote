@@ -51,6 +51,34 @@ pub fn name(
     window: &mut Window,
     cx: &mut App,
 ) {
+    ask([title, ok, before], wrong, panel, then, window, cx);
+}
+
+/// Where the files that are picked shall go.
+pub fn folder(
+    before: &str,
+    panel: &Entity<FilePanel>,
+    then: impl Fn(&mut FilePanel, String, &mut Window, &mut Context<FilePanel>) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let wrong = |folder: &str| folder.trim().is_empty().then_some("It needs a folder.");
+    let title = "Move to this folder of the server";
+    ask([title, "Move", before], wrong, panel, then, window, cx);
+}
+
+fn ask(
+    [title, ok, before]: [&str; 3],
+    wrong: fn(&str) -> Option<&'static str>,
+    panel: &Entity<FilePanel>,
+    then: impl Fn(&mut FilePanel, String, &mut Window, &mut Context<FilePanel>) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (title, ok) = (
+        SharedString::from(title.to_owned()),
+        SharedString::from(ok.to_owned()),
+    );
     let field = cx.new(|cx| InputState::new(window, cx).default_value(before.to_owned()));
     let first = field.clone();
     let complaint = Rc::new(RefCell::new(None));
@@ -62,8 +90,8 @@ pub fn name(
         dialog
             .confirm()
             .width(theme::QUESTION_WIDTH)
-            .title(title)
-            .ok_text(ok)
+            .title(title.clone())
+            .ok_text(ok.clone())
             .cancel_text("Cancel")
             .child(
                 v_flex()

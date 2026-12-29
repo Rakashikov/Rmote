@@ -39,7 +39,11 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
         "In the files of a server",
         &[
             ("Open, or go up one folder", "Enter, Backspace"),
+            ("Edit a file here", "F4"),
+            ("Download", "Ctrl+D"),
+            ("Cut, copy, and paste", "Ctrl+X, Ctrl+C, Ctrl+V"),
             ("Rename", "F2"),
+            ("Rights and properties", "Alt+Enter"),
             ("Refresh", "F5"),
             ("Pick everything", "Ctrl+A"),
             ("Delete", "Delete"),

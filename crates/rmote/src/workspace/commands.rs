@@ -7,9 +7,9 @@ use super::{End, Workspace};
 use crate::{
     actions::{
         self, About, Connect, Copy, CopyAddress, Disconnect, DownloadFiles, EditServer,
-        FileRefresh, Find, LargerText, MakeShortcut, NewConnection, NewFolder, OpenFiles,
+        FileRefresh, Find, LargerText, MakeShortcut, NewConnection, NewFile, NewFolder, OpenFiles,
         OpenSettingsFolder, Paste, Reach, Reconnect, SelectAll, ShowShortcuts, SmallerText,
-        ToggleFullScreen, ToggleServers, UploadFiles, UploadFolder,
+        ToggleFullScreen, ToggleHidden, ToggleServers, UploadFiles, UploadFolder,
     },
     file_panel::FilePanel,
     help,
@@ -45,6 +45,7 @@ impl Workspace {
             shows_servers: !self.servers_hidden,
             can_hide_files: self.can_hide_files(cx),
             shows_files: self.shows_files(),
+            shows_hidden: settings::get(cx).shows_hidden,
             is_full: window.is_fullscreen(),
         }
     }
@@ -121,6 +122,12 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &DownloadFiles, window, cx| {
             this.download_picked(window, cx);
+        }))
+        .on_action(|_: &ToggleHidden, _, cx| {
+            settings::change(cx, |choices| choices.shows_hidden = !choices.shows_hidden);
+        })
+        .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+            this.with_files(cx, |files, cx| files.make_file(window, cx));
         }))
         .on_action(cx.listener(|this, _: &NewFolder, window, cx| {
             this.with_files(cx, |files, cx| files.make_folder(window, cx));

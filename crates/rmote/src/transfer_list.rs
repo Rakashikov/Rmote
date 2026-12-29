@@ -26,7 +26,7 @@ use crate::{
     controls,
     effects::{self, Spot},
     file_panel::{FilePanel, bytes},
-    file_questions, theme,
+    file_questions, settings, theme,
 };
 
 /// Where downloads go, the same for every server. Empty until somebody chose.
@@ -238,30 +238,61 @@ impl FilePanel {
             Some(folder) => format!("Download to {}", folder.display()),
             None => "Download what is picked. RMote asks once where to".to_owned(),
         };
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id)
-                .ghost()
-                .flex_none()
-                .h(theme::SIDEBAR_FIELD)
-                .px_2()
-                .text_color(cx.theme().link)
-                .label(label)
-        };
+        let shows_hidden = settings::get(cx).shows_hidden;
+        let button = |id: &'static str, icon: IconName| controls::icon(id).icon(icon);
         h_flex()
             .flex_none()
             .child(
-                button("download", "Download")
-                    .disabled(!is_ready || self.picked().is_empty())
-                    .tooltip(whereto)
-                    .on_click(cx.listener(|this, _, window, cx| this.download(false, window, cx))),
+                button("make file", IconName::FilePlus)
+                    .disabled(!is_ready)
+                    .tooltip("New file")
+                    .on_click(cx.listener(|this, _, window, cx| this.make_file(window, cx))),
             )
             .child(
-                button("upload", "Upload")
+                button("make folder", IconName::FolderPlus)
                     .disabled(!is_ready)
-                    .tooltip("Choose files for this folder")
+                    .tooltip("New folder")
+                    .on_click(cx.listener(|this, _, window, cx| this.make_folder(window, cx))),
+            )
+            .child(
+                button(
+                    "hidden files",
+                    if shows_hidden {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    },
+                )
+                .tooltip(if shows_hidden {
+                    "Hide files that begin with a dot"
+                } else {
+                    "Show files that begin with a dot"
+                })
+                .on_click(|_, _, cx| {
+                    settings::change(cx, |choices| {
+                        choices.shows_hidden = !choices.shows_hidden;
+                    });
+                }),
+            )
+            .child(
+                button("refresh files", IconName::RefreshCw)
+                    .disabled(!self.connection.read(cx).works())
+                    .tooltip("Read the folder again (F5)")
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child(
+                button("upload", IconName::Upload)
+                    .disabled(!is_ready)
+                    .tooltip("Upload files into this folder")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.choose_uploads(false, window, cx)),
                     ),
+            )
+            .child(
+                button("download", IconName::Download)
+                    .disabled(!is_ready || self.picked().is_empty())
+                    .tooltip(whereto)
+                    .on_click(cx.listener(|this, _, window, cx| this.download(false, window, cx))),
             )
     }
 

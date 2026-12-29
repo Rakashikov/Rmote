@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     Address, Answer, Change, Direction, Entry, Host, Keep, Offer, Program, Question, Recent,
-    Settings, Status, Store, Through, Vault, VaultError, What, With,
+    RemotePath, Settings, Status, Store, Through, Vault, VaultError, What, With,
 };
 
 use crate::{
@@ -43,7 +43,7 @@ use crate::{
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     effects::{self, Cue, Effects, Spot},
-    file_panel::{FilePanel, Leave, bytes},
+    file_panel::{FilePanel, Leave, OpenShell, bytes},
     file_questions,
     intro::Intro,
     keeper::{self, Keeper},
@@ -82,6 +82,8 @@ pub struct Workspace {
     library: Entity<Library>,
     /// Servers that are open without being in the list.
     loose: Vec<Host>,
+    /// The next tab is a terminal in this folder of its server.
+    begin_in: Option<RemotePath>,
     /// Those that the user knows to be lost.
     lost: HashSet<EntityId>,
     /// Those that have had their light, and in which round.
@@ -325,6 +327,7 @@ impl Workspace {
             settings,
             library,
             loose: Vec::new(),
+            begin_in: None,
             lost: HashSet::new(),
             greeted: HashMap::new(),
             desktop: kept_desktop,
@@ -1107,6 +1110,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let begin_in = self.begin_in.take();
         let id = match &source {
             Source::Program(_) => system,
             Source::Server(connection) => connection.read(cx).host(),
@@ -1154,13 +1158,28 @@ impl Workspace {
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
                 // Another tab on this server stays what it is, also when the list says something new.
                 let is_sftp = other.map_or(is_sftp, |tab| tab.local.is_some());
-                local = other.and_then(|tab| tab.local.clone());
+                let is_sftp = is_sftp && begin_in.is_none();
+                local = other.and_then(|tab| tab.local.clone()).filter(|_| is_sftp);
                 let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
                     let wants = connection.read(cx).options().shows_files;
                     let is_shown = is_sftp || (self.shows_files() && wants);
                     let connection = connection.clone();
                     let downloads = self.downloads.clone();
-                    cx.new(|cx| FilePanel::new(connection, downloads, is_shown, window, cx))
+                    let source = Source::Server(connection.clone());
+                    let panel =
+                        cx.new(|cx| FilePanel::new(connection, downloads, is_shown, window, cx));
+                    // Once, however many tabs share it.
+                    let wants_shell =
+                        move |this: &mut Self,
+                              _: &Entity<FilePanel>,
+                              wanted: &OpenShell,
+                              window: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.begin_in = Some(wanted.0.clone());
+                            this.open_source(source.clone(), window, cx);
+                        };
+                    cx.subscribe_in(&panel, window, wants_shell).detach();
+                    panel
                 });
                 subscriptions.push(cx.subscribe_in(
                     &panel,
@@ -1183,7 +1202,13 @@ impl Workspace {
                 SharedString::default()
             }
         };
-        let terminal = cx.new(|cx| Terminal::start(source, options.unwrap_or_default(), cx));
+        let terminal = cx.new(|cx| {
+            let mut terminal = Terminal::start(source, options.unwrap_or_default(), cx);
+            if let Some(folder) = begin_in {
+                terminal.begin_in(folder);
+            }
+            terminal
+        });
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(
             &terminal,
@@ -1841,17 +1866,31 @@ impl Workspace {
             .id("save offer")
             .test_support()
             .flex_none()
-            .h(theme::LOST_HEIGHT)
+            .min_h(theme::LOST_HEIGHT)
+            .py_1()
             .pl(theme::TERMINAL_EDGE)
             .pr(theme::TERMINAL_EDGE)
-            .gap_3()
+            .gap_x_3()
+            // Beside wide files the buttons go below the words.
+            .flex_wrap()
             .bg(colors.muted)
             .border_b_1()
             .border_color(colors.border)
-            .child(div().flex_1().min_w_0().truncate().child(said))
-            .child(button("never save", never, Keep::Never).ghost())
-            .child(button("not now", "Not now", Keep::NotNow).ghost())
-            .child(button("save it", "Save", Keep::Yes).primary());
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(theme::NAME_LEAST)
+                    .truncate()
+                    .child(said),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(button("never save", never, Keep::Never).ghost())
+                    .child(button("not now", "Not now", Keep::NotNow).ghost())
+                    .child(button("save it", "Save", Keep::Yes).primary()),
+            );
         Some(bar.into_any_element())
     }
 
@@ -2110,6 +2149,13 @@ impl Render for Workspace {
         let sidebar = self.columns.read(cx).sizes().first().copied();
         let rest = width - sidebar.unwrap_or(self.sidebar_width) - theme::MIDDLE_LEAST;
         let files_most = rest.clamp(theme::FILES_LEAST, theme::FILES_MOST);
+        // Until somebody has moved the edge, a small window leaves the terminal more.
+        let files_width = if self.place.files_width.is_none() {
+            let most = rest + theme::MIDDLE_LEAST - theme::MIDDLE_USUAL;
+            self.files_width.min(most.max(theme::FILES_USUAL))
+        } else {
+            self.files_width
+        };
         // A group of their own: a panel that comes into sight later would lose its width.
         let middle = match files {
             Some(files) => h_resizable("file columns")
@@ -2117,7 +2163,7 @@ impl Render for Workspace {
                 .child(resizable_panel().child(middle))
                 .child(
                     resizable_panel()
-                        .size(self.files_width)
+                        .size(files_width)
                         .size_range(theme::FILES_LEAST..files_most)
                         .fixed()
                         .child(files),

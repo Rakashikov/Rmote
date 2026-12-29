@@ -16,7 +16,7 @@ use gpui_kit::{
     MouseUpEvent, PlatformInput, SharedString, TestAppContext, VisualTestContext,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use rmote::{actions::Quit, place::Place};
+use rmote::{actions::Quit, opener::How, place::Place};
 use rmote_core::{Change, State, Store, Transfer, Way};
 use server::sftp::Tree;
 use window::{Before, Fixture, prepare};
@@ -277,7 +277,7 @@ async fn the_width_of_the_panel_is_remembered(cx: &mut TestAppContext) {
         place.tabs.len() == 1 && place.files_width.is_some_and(|it| (it - wanted).abs() < 1.)
     };
     window.let_time_pass(cx);
-    window.until("the width", cx, |_| is_written(372.));
+    window.until("the width", cx, |_| is_written(470.));
     let place = Place {
         files_width: Some(450.),
         ..places.read().unwrap()
@@ -586,7 +586,7 @@ async fn downloads_ask_once_where_to(cx: &mut TestAppContext) {
     });
     // Another folder for once does not change that.
     window.right_click("file site", cx);
-    window.click_label("Download to…", cx);
+    window.click_label("Download To…", cx);
     window.until("the question", cx, |cx| cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| None);
     window.let_time_pass(cx);
@@ -896,4 +896,245 @@ async fn an_idle_window_closes_at_once(cx: &mut TestAppContext) {
     let (_before, window) = open(&home(), cx).await;
     window.until_file("notes.txt", cx);
     assert!(VisualTestContext::from_window(window.window, cx).simulate_close());
+}
+
+// More about a file, and more to do with it.
+
+/// A panel that has room for every column.
+async fn wide(tree: &Tree, cx: &mut TestAppContext) -> (Before, Fixture) {
+    prepare(cx);
+    let before = Before::new();
+    before.server.rule(|rules| rules.files = Some(tree.clone()));
+    fs::create_dir_all(before.files()).unwrap();
+    let place = Place {
+        files_width: Some(700.),
+        ..Place::default()
+    };
+    Store::new(before.files().join("session.json"))
+        .replace(&place)
+        .unwrap();
+    let window = before.open(cx).await;
+    window.befriend();
+    window.connect(cx);
+    window.prompt(cx);
+    window.until_file("notes.txt", cx);
+    window.let_time_pass(cx);
+    (before, window)
+}
+
+impl Fixture {
+    fn order(&self, names: &[&str], cx: &mut TestAppContext) -> Vec<String> {
+        let mut places: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let id = SharedString::from(format!("file {name}"));
+                let top = self.in_window(cx, |window, _| window.find(id).bounds().top());
+                (top, (*name).to_owned())
+            })
+            .collect();
+        places.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        places.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn choose(&self, name: &str, entry: &str, cx: &mut TestAppContext) {
+        self.right_click(SharedString::from(format!("file {name}")), cx);
+        self.click_label(entry, cx);
+        self.let_time_pass(cx);
+    }
+
+    fn opened(&self) -> Vec<(How, PathBuf)> {
+        self.opened.borrow().clone()
+    }
+}
+
+#[gpui_kit::test]
+async fn a_head_sorts(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/big.log", "1234567890");
+    tree.file("/home/me/a.txt", "1");
+    let (_before, window) = wide(&tree, cx).await;
+    let names = ["site", "a.txt", "big.log", "notes.txt"];
+    assert_eq!(window.order(&names, cx), names);
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.click("sort Size", cx);
+    // The largest first: that is what people look for.
+    let by_size = ["site", "big.log", "notes.txt", "a.txt"];
+    assert_eq!(window.order(&names, cx), by_size);
+    assert_eq!(window.picked(cx), ["notes.txt"], "it stays picked");
+    window.click("sort Size", cx);
+    assert_eq!(
+        window.order(&names, cx),
+        ["site", "a.txt", "notes.txt", "big.log"]
+    );
+}
+
+#[gpui_kit::test]
+async fn a_narrow_panel_drops_columns(cx: &mut TestAppContext) {
+    let (_before, window) = wide(&home(), cx).await;
+    for head in ["Name", "Size", "Type", "Changed", "Rights", "Owner"] {
+        assert!(window.sees(format!("sort {head}"), cx), "{head}");
+    }
+    let window = Fixture::open(cx).await;
+    window.server.rule(|rules| rules.files = Some(home()));
+    window.befriend();
+    window.connect(cx);
+    window.until_file("notes.txt", cx);
+    window.let_time_pass(cx);
+    assert!(window.sees("sort Size", cx));
+    assert!(!window.sees("sort Owner", cx));
+}
+
+#[gpui_kit::test]
+async fn hidden_files_hide(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/.bashrc", "1");
+    let (_before, window) = wide(&tree, cx).await;
+    window.until_file(".bashrc", cx);
+    window.click("hidden files", cx);
+    window.let_time_pass(cx);
+    assert!(!window.file(".bashrc", cx) && window.file("notes.txt", cx));
+    window.click("hidden files", cx);
+    window.until_file(".bashrc", cx);
+}
+
+#[gpui_kit::test]
+async fn a_picked_file_is_told_in_words(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.set_mode("/home/me/notes.txt", 0o640);
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.until_seen("picked file", cx);
+    window.click("picked file edit", cx);
+    window.until("the editor", cx, |_| !window.opened().is_empty());
+}
+
+#[gpui_kit::test]
+async fn cut_and_paste_moves(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("ctrl-x", cx);
+    window.enter("site", cx);
+    window.until_file("index.html", cx);
+    window.keys("ctrl-v", cx);
+    window.until_file("notes.txt", cx);
+    assert!(tree.has("/home/me/site/notes.txt") && !tree.has("/home/me/notes.txt"));
+    // It cannot be moved twice.
+    window.keys("ctrl-v", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("files complaint", cx));
+}
+
+#[gpui_kit::test]
+async fn copy_and_paste_copies(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("ctrl-c", cx);
+    window.keys("ctrl-v", cx);
+    window.until_file("notes (2).txt", cx);
+    window.keys("ctrl-v", cx);
+    window.until_file("notes (3).txt", cx);
+    assert!(tree.has("/home/me/notes.txt"));
+}
+
+#[gpui_kit::test]
+async fn the_menu_does_what_it_says(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.choose("notes.txt", "Make a Copy", cx);
+    window.until_file("notes (2).txt", cx);
+    window.choose("notes.txt", "New File…", cx);
+    window.fill("file name", "empty.conf", cx);
+    window.keys("enter", cx);
+    window.until_file("empty.conf", cx);
+    window.choose("site", "Pack Into an Archive", cx);
+    window.until_file("site.tar.gz", cx);
+    window.choose("notes.txt", "Move To…", cx);
+    window.fill("file name", "/home/me/site", cx);
+    window.keys("enter", cx);
+    window.until("the move", cx, |_| tree.has("/home/me/site/notes.txt"));
+    let before = window.count(cx);
+    window.until_file("site", cx);
+    window.choose("site", "Open in a New Terminal", cx);
+    assert_eq!(window.count(cx), before + 1);
+    let wanted = "cd '/home/me/site'";
+    window.until("the folder", cx, |_| {
+        let commands = window.server.commands();
+        commands.iter().any(|command| command.starts_with(wanted))
+    });
+}
+
+#[gpui_kit::test]
+async fn a_file_is_edited_here_and_goes_back(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("f4", cx);
+    window.until("the editor", cx, |_| !window.opened().is_empty());
+    let (how, file) = window.opened().remove(0);
+    assert_eq!(how, How::Edit);
+    assert_eq!(fs::read(&file).unwrap(), b"12345");
+    window.until_seen("edited files", cx);
+    fs::write(&file, "changed").unwrap();
+    window.until("the way back", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        tree.read("/home/me/notes.txt") == Some(b"changed".to_vec())
+    });
+    // Somebody else writes, too.
+    tree.rewrite("/home/me/notes.txt", b"theirs");
+    fs::write(&file, "mine again").unwrap();
+    window.until("the question", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        window.sees("send mine", cx)
+    });
+    assert_eq!(tree.read("/home/me/notes.txt"), Some(b"theirs".to_vec()));
+    window.click("send mine", cx);
+    window.until("mine", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        tree.read("/home/me/notes.txt") == Some(b"mine again".to_vec())
+    });
+    window.click("stop editing", cx);
+    window.until("the end", cx, |cx| {
+        !window.sees("edited files", cx) && !file.exists()
+    });
+}
+
+#[gpui_kit::test]
+async fn enter_opens_a_file_to_read(cx: &mut TestAppContext) {
+    let (_before, window) = wide(&home(), cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("enter", cx);
+    window.until("the program", cx, |_| !window.opened().is_empty());
+    let (how, file) = window.opened().remove(0);
+    assert_eq!(how, How::View);
+    assert!(fs::metadata(file).unwrap().permissions().readonly());
+    assert!(!window.sees("edited files", cx));
+}
+
+#[gpui_kit::test]
+async fn rights_can_be_ticked_or_typed(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("alt-enter", cx);
+    window.until_seen("properties", cx);
+    let number = |window: &Fixture, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| {
+            window.try_find("rights 644").is_some() || window.try_find("rights 744").is_some()
+        })
+    };
+    assert!(number(&window, cx));
+    // Owner, run.
+    window.click("right 0o100", cx);
+    assert!(window.sees("rights 744", cx));
+    window.fill("rights number", "9x", cx);
+    window.click("apply rights", cx);
+    assert!(window.sees("wrong rights", cx));
+    window.fill("rights number", "4711", cx);
+    assert!(window.sees("rights 4711", cx));
+    window.click("apply rights", cx);
+    window.until("the change", cx, |_| {
+        tree.mode("/home/me/notes.txt") == 0o4711
+    });
 }

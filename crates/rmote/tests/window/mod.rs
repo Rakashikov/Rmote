@@ -6,6 +6,7 @@
 )]
 
 use std::{
+    cell::RefCell,
     fs,
     path::PathBuf,
     rc::Rc,
@@ -22,6 +23,7 @@ use rmote::{
     actions,
     library::Kept,
     motion::Motion,
+    opener::{How, Opener},
     terminal::{State, Terminal},
     theme,
     workspace::Workspace,
@@ -40,6 +42,8 @@ pub struct Fixture {
     pub folder: Rc<tempfile::TempDir>,
     pub server: Rc<Server>,
     pub vault: Vault,
+    /// What went to other programs. None of them starts.
+    pub opened: Rc<RefCell<Vec<(How, PathBuf)>>>,
 }
 
 /// What is there before the window opens, and stays when it closes.
@@ -107,6 +111,14 @@ impl Before {
         }
         // Never the one of whoever runs the tests.
         kept.desktop = Some(self.folder.path().join("desktop"));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|cx| {
+            cx.set_global(Opener(Rc::new(move |how, file, _| {
+                seen.borrow_mut().push((how, file.to_owned()));
+                Ok(())
+            })));
+        });
         let (window, view) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -122,6 +134,7 @@ impl Before {
             folder: self.folder.clone(),
             server: self.server.clone(),
             vault: self.vault.clone(),
+            opened,
         }
     }
 }
@@ -175,6 +188,7 @@ impl Fixture {
             folder: self.folder.clone(),
             server: self.server.clone(),
             vault: self.vault.clone(),
+            opened: self.opened.clone(),
         }
     }
 

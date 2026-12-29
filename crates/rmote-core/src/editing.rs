@@ -94,6 +94,13 @@ impl Editing {
         &self.file
     }
 
+    /// For a look only: a program that saves is told that it cannot.
+    pub fn protect(&self) -> io::Result<()> {
+        let mut rights = fs::metadata(&self.file)?.permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(&self.file, rights)
+    }
+
     pub fn remote(&self) -> &RemotePath {
         &self.remote
     }
@@ -133,7 +140,16 @@ impl Editing {
         upload(files, &self.file, &self.remote, Clash::Replace, &told).await?;
         // Saved again meanwhile, it is new again.
         self.here = now;
-        self.there = there(files, &self.remote).await?;
+        let seen = there(files, &self.remote).await?;
+        self.there = if seen.size == now.size {
+            seen
+        } else {
+            // Somebody else was right behind. The next time it asks.
+            Stamp {
+                size: now.size,
+                time: None,
+            }
+        };
         Ok(Saved::Sent)
     }
 }

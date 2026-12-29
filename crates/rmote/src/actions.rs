@@ -61,6 +61,11 @@ actions!(
         FileRefresh,
         FileRename,
         FileDelete,
+        FileEdit,
+        FileCut,
+        FileCopy,
+        FilePaste,
+        FileProperties,
         FilesLeave,
         Duplicate,
         CloseTab,
@@ -81,7 +86,9 @@ actions!(
         UploadFiles,
         UploadFolder,
         DownloadFiles,
+        NewFile,
         NewFolder,
+        ToggleHidden,
         ShowShortcuts,
         OpenSettingsFolder,
         About
@@ -153,6 +160,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f5", FileRefresh, files),
         KeyBinding::new("f2", FileRename, files),
         KeyBinding::new("delete", FileDelete, files),
+        KeyBinding::new("f4", FileEdit, files),
+        KeyBinding::new("ctrl-d", DownloadFiles, files),
+        KeyBinding::new("ctrl-x", FileCut, files),
+        KeyBinding::new("ctrl-c", FileCopy, files),
+        KeyBinding::new("ctrl-v", FilePaste, files),
+        KeyBinding::new("alt-enter", FileProperties, files),
         KeyBinding::new("escape", FilesLeave, files),
         KeyBinding::new("f5", FileRefresh, Some("FilePath > Input")),
         KeyBinding::new("escape", FilesLeave, Some("FilePath > Input")),
@@ -177,6 +190,7 @@ pub struct Reach {
     pub shows_servers: bool,
     pub can_hide_files: bool,
     pub shows_files: bool,
+    pub shows_hidden: bool,
     pub is_full: bool,
 }
 
@@ -194,6 +208,7 @@ impl Default for Reach {
             shows_servers: true,
             can_hide_files: false,
             shows_files: true,
+            shows_hidden: true,
             is_full: false,
         }
     }
@@ -261,8 +276,11 @@ pub fn menus(reach: &Reach) -> [Menu; 6] {
             when(reach.has_files, "Upload Folder…", UploadFolder),
             when(reach.has_picked, "Download", DownloadFiles),
             line(),
+            when(reach.has_files, "New File…", NewFile),
             when(reach.has_files, "New Folder…", NewFolder),
+            line(),
             when(reach.has_files, "Refresh", FileRefresh),
+            when(reach.has_files, "Hidden Files", ToggleHidden).checked(reach.shows_hidden),
         ]),
         Menu::new("Help").items([
             MenuItem::action("Keyboard Shortcuts", ShowShortcuts),

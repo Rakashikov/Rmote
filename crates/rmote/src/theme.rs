@@ -49,9 +49,13 @@ pub const SIDEBAR_LEAST: Pixels = px(160.);
 pub const SIDEBAR_MOST: Pixels = px(420.);
 pub const SIDEBAR_HEADER: Pixels = px(36.);
 pub const SIDEBAR_FIELD: Pixels = px(26.);
-pub const FILES_WIDTH: Pixels = px(372.);
+pub const FILES_WIDTH: Pixels = px(470.);
 pub const FILES_LEAST: Pixels = px(240.);
 pub const FILES_MOST: Pixels = px(720.);
+/// In a small window.
+pub const FILES_USUAL: Pixels = px(372.);
+/// About sixty letters in a line.
+pub const MIDDLE_USUAL: Pixels = px(500.);
 /// What a panel beside the terminal has to leave of it.
 pub const MIDDLE_LEAST: Pixels = px(200.);
 /// How far a page goes in a list.
@@ -65,6 +69,18 @@ pub const TRANSFERS_MOST: usize = 5;
 pub const SPEEDS: usize = 16;
 pub const SPEEDS_WIDTH: Pixels = px(48.);
 pub const DATE_WIDTH: Pixels = px(56.);
+/// The columns of files on a server, with the gap before them. The name takes the rest.
+pub const NAME_LEAST: Pixels = px(184.);
+pub const SIZE_COLUMN: Pixels = px(72.);
+pub const TYPE_COLUMN: Pixels = px(80.);
+pub const CHANGED_COLUMN: Pixels = px(108.);
+pub const RIGHTS_COLUMN: Pixels = px(88.);
+pub const OWNER_COLUMN: Pixels = px(80.);
+pub const COLUMN_GAP: Pixels = px(8.);
+pub const PROPERTIES_WIDTH: Pixels = px(480.);
+pub const RIGHT_COLUMN: Pixels = px(88.);
+pub const FACT_LABEL: Pixels = px(76.);
+pub const SUBJECT_ICON: Pixels = px(36.);
 pub const SMALL_ICON: Pixels = px(12.);
 /// Between the title bar and a terminal on a server.
 pub const WIRE_HEIGHT: Pixels = px(36.);

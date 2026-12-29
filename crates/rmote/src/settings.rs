@@ -31,6 +31,8 @@ pub struct Choices {
     pub text: TextSize,
     /// Lower rows: more servers and files on the screen.
     pub is_compact: bool,
+    /// Files that begin with a dot.
+    pub shows_hidden: bool,
     /// Of terminals. `None` is the font that comes with RMote.
     pub font: Option<String>,
     /// In pixels.
@@ -49,6 +51,7 @@ impl Default for Choices {
             tone: Tone::Black,
             text: TextSize::Normal,
             is_compact: false,
+            shows_hidden: true,
             font: None,
             letters: 13,
             scheme: Scheme::default(),

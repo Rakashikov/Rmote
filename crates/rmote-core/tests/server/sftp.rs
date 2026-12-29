@@ -123,6 +123,10 @@ impl Tree {
 
     /// What `cp`, `mv` and `tar` would do. Tells how it ended, and what it says.
     pub fn run(&self, command: &[u8]) -> Option<(u32, Vec<u8>)> {
+        let is_known = [&b"cp "[..], b"mv ", b"tar "];
+        if !is_known.iter().any(|it| command.starts_with(it)) {
+            return None;
+        }
         let words = words(command);
         let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
         let mut inner = self.lock();

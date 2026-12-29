@@ -39,7 +39,7 @@ pub use remote_path::{RemotePath, safe_name, shown};
 pub use secret::Secret;
 pub use secrets::{Keep, Offer};
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Start, Status, Times};
-pub use shell::{Error, Program, Said, Shell, programs};
+pub use shell::{Error, Program, Said, Shell, choose_program, edit, programs};
 pub use shortcut::{OPEN, desktop, shortcut};
 pub use store::{Store, StoreError, Stored};
 pub use transfer::{Clash, Clashing, Outcome, Progress, Side, download, upload};

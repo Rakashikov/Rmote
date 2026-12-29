@@ -8,8 +8,8 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Error, FileError, Files, Host, Offer, Question, Route, Said,
-    Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
+    Address, Answer, Direction, Error, FileError, Files, Host, Offer, Question, RemotePath, Route,
+    Said, Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
 };
 use rmote_terminal::Size;
 
@@ -322,12 +322,15 @@ impl Connection {
         &self,
         size: Size,
         kind: &str,
+        folder: Option<&RemotePath>,
     ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
     {
+        // A command of the server would not belong into another folder.
+        let go = folder.and_then(RemotePath::command_to_go);
         let start = Start {
             kind: kind.to_owned(),
-            command: self.options.command.clone(),
-            stays_open: self.options.stays_open,
+            stays_open: go.is_some() || self.options.stays_open,
+            command: go.or_else(|| self.options.command.clone()),
             ..Start::new(size.columns, size.lines)
         };
         let shell = self.session.as_ref().map(|it| it.shell(start));

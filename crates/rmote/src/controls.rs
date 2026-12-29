@@ -8,10 +8,11 @@ use gpui_kit::{
     TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         tooltip::Tooltip,
+        v_flex,
     },
     div, fill,
     prelude::FluentBuilder as _,
@@ -65,6 +66,46 @@ pub fn kind_icon(what: &What) -> Option<IconName> {
         What::Sftp => Some(IconName::FolderOpen),
         What::Wsl(_) => Some(IconName::SquareTerminal),
     }
+}
+
+/// What a dialog is about: its picture, its name, and where it is.
+pub fn subject(
+    icon: IconName,
+    color: Hsla,
+    name: SharedString,
+    place: SharedString,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    h_flex()
+        .gap_3()
+        .p_3()
+        .rounded(colors.radius)
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.muted)
+        .child(
+            h_flex()
+                .flex_none()
+                .size(theme::SUBJECT_ICON)
+                .justify_center()
+                .rounded(theme::CHIP_RADIUS)
+                .bg(color.opacity(0.14))
+                .child(Icon::new(icon).text_color(color)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().font_semibold().child(name))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(place),
+                ),
+        )
 }
 
 /// A quiet line below a list.

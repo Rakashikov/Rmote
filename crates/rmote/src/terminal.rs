@@ -10,7 +10,7 @@ use futures_lite::future::or;
 use gpui_kit::{
     App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Program, Said, Scheme, Shell, TerminalOptions};
+use rmote_core::{Error, Program, RemotePath, Said, Scheme, Shell, TerminalOptions};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
@@ -85,6 +85,8 @@ const CALM: &[u8] =
 pub struct Terminal {
     source: Source,
     options: TerminalOptions,
+    /// Its shell on a server begins here.
+    folder: Option<RemotePath>,
     /// Lines that go to the program one after the other.
     pasting: Option<Task<()>>,
     /// The program knows that it is a paste, and waits for the end of it.
@@ -128,6 +130,7 @@ impl Terminal {
         Self {
             source,
             options,
+            folder: None,
             pasting: None,
             is_marked: false,
             computer: None,
@@ -160,6 +163,11 @@ impl Terminal {
     pub fn scheme(&self, cx: &App) -> Scheme {
         let own = self.options.colors;
         own.unwrap_or_else(|| settings::get(cx).scheme)
+    }
+
+    /// Before it has begun.
+    pub fn begin_in(&mut self, folder: RemotePath) {
+        self.folder = Some(folder);
     }
 
     fn dress(&self, cx: &App) {
@@ -361,9 +369,11 @@ impl Terminal {
             Source::Program(program) => cx
                 .background_executor()
                 .spawn(async move { Shell::start(&program, size.columns, size.lines) }),
-            Source::Server(connection) => cx
-                .background_executor()
-                .spawn(connection.read(cx).shell(size, &self.options.kind)),
+            Source::Server(connection) => cx.background_executor().spawn(
+                connection
+                    .read(cx)
+                    .shell(size, &self.options.kind, self.folder.as_ref()),
+            ),
         };
         cx.spawn(async move |this, cx| {
             let (shell, said) = match starting.await {

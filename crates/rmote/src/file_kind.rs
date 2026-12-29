@@ -70,6 +70,64 @@ impl FileKind {
     }
 }
 
+/// In a word, for a column.
+pub fn kind_name(name: &str) -> String {
+    let word = match FileKind::of(name) {
+        FileKind::Folder => "Folder",
+        FileKind::Picture => "Picture",
+        FileKind::Archive => "Archive",
+        FileKind::Code => "Code",
+        FileKind::Text => "Text",
+        FileKind::Film => "Video",
+        FileKind::Sound => "Sound",
+        FileKind::Key => "Key",
+        FileKind::Other => {
+            let ending = name.rsplit_once('.').filter(|(name, _)| !name.is_empty());
+            let ending = ending.map(|(_, ending)| ending.to_uppercase());
+            let short = ending.filter(|it| (1..=5).contains(&it.chars().count()));
+            return short.map_or_else(|| "File".to_owned(), |ending| format!("{ending} file"));
+        }
+    };
+    word.to_owned()
+}
+
+/// As `ls` writes them, without the kind.
+pub fn rights(mode: u32) -> String {
+    let special = [(0o4000, 's'), (0o2000, 's'), (0o1000, 't')];
+    let groups = special.into_iter().zip([6, 3, 0]);
+    let letters = groups.flat_map(|((bit, letter), shift)| {
+        let may = |right: u32| mode >> shift & right != 0;
+        let run = match (mode & bit != 0, may(1)) {
+            (true, true) => letter,
+            (true, false) => letter.to_ascii_uppercase(),
+            (false, true) => 'x',
+            (false, false) => '-',
+        };
+        let or = |is_so, letter| if is_so { letter } else { '-' };
+        [or(may(4), 'r'), or(may(2), 'w'), run]
+    });
+    letters.collect()
+}
+
+/// What one of the three groups may do, in words. Only the last three bits count.
+pub fn may(bits: u32, is_folder: bool) -> String {
+    let words = if is_folder {
+        ["look", "change", "go in"]
+    } else {
+        ["read", "change", "run"]
+    };
+    let can = [4, 2, 1].into_iter().zip(words);
+    let can: Vec<_> = can
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, word)| word)
+        .collect();
+    if can.is_empty() {
+        "nothing".to_owned()
+    } else {
+        can.join(", ")
+    }
+}
+
 /// What stands below a list: `2 folders, 14 files, 3.4 MB`.
 pub fn sum(items: impl IntoIterator<Item = (bool, u64)>) -> String {
     let (mut folders, mut files, mut size) = (0_usize, 0_usize, 0_u64);
@@ -122,6 +180,35 @@ mod tests {
             FileKind::Other,
         ];
         assert_eq!(names.map(FileKind::of), wanted);
+    }
+
+    #[test]
+    fn rights_are_written_like_ls() {
+        let modes = [0o644, 0o755, 0o4711, 0o4600, 0o1777, 0];
+        let wanted = [
+            "rw-r--r--",
+            "rwxr-xr-x",
+            "rws--x--x",
+            "rwS------",
+            "rwxrwxrwt",
+            "---------",
+        ];
+        assert_eq!(modes.map(rights), wanted);
+    }
+
+    #[test]
+    fn rights_are_said_in_words() {
+        assert_eq!(may(0o644 >> 6, false), "read, change");
+        assert_eq!(may(0o755, true), "look, go in");
+        assert_eq!(may(0o750, false), "nothing");
+    }
+
+    #[test]
+    fn a_column_names_the_kind() {
+        let names = ["a.png", "data.sqlite", "Makefile", ".bashrc", "x.verylong"];
+        let wanted = ["Picture", "File", "File", "File", "File"];
+        assert_eq!(names.map(kind_name), wanted);
+        assert_eq!(kind_name("a.db"), "DB file");
     }
 
     #[test]

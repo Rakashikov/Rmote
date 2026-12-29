@@ -82,6 +82,14 @@ async fn run(server: &Weak<Server>, command: Vec<u8>) -> Result<(), FileError> {
     ))
 }
 
+impl RemotePath {
+    /// What a shell has to be told to go there.
+    pub fn command_to_go(&self) -> Option<String> {
+        let command = [b"cd ", &*quoted(self.as_bytes())].concat();
+        String::from_utf8(command).ok()
+    }
+}
+
 impl Files {
     /// An empty one. Never replaces anything.
     pub fn make_file(
