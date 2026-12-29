@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, ElementId, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled as _,
-    TestSupportExt as _, Window,
+    IntoElement, ParentElement as _, Render, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         tooltip::Tooltip,
@@ -100,6 +100,110 @@ pub fn subject(
         )
 }
 
+/// A line of the page: what it is about on the left, the control on the right.
+pub fn setting(
+    title: &'static str,
+    hint: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme();
+    let hint: SharedString = hint.into();
+    h_flex()
+        .flex_none()
+        .min_h(theme::SETTING_HEIGHT)
+        .py_1p5()
+        .gap_4()
+        .border_b_1()
+        .border_color(colors.border)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().font_medium().child(title))
+                .when(!hint.is_empty(), |text| {
+                    text.child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .child(hint),
+                    )
+                }),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// One of the names at the left of a dialog.
+pub struct Page {
+    pub id: SharedString,
+    pub icon: IconName,
+    pub label: &'static str,
+    pub is_shown: bool,
+    /// Something in it is not as usual.
+    pub is_marked: bool,
+    pub note: Option<SharedString>,
+    pub pick: Box<dyn Fn(&mut App)>,
+}
+
+/// The pages of a dialog, one below the other. The mark slides between them.
+pub fn pages(slider: &Slider, pages: impl IntoIterator<Item = Page>, cx: &App) -> AnyElement {
+    let colors = cx.theme();
+    let back = colors.list_active;
+    let pages: Vec<_> = pages
+        .into_iter()
+        .map(|page| {
+            let pick = page.pick;
+            h_flex()
+                .id(page.id)
+                .test_support()
+                .relative()
+                .h(theme::CONTROL_HEIGHT)
+                .px_2p5()
+                .gap_2()
+                .cursor_pointer()
+                .rounded(theme::CHIP_RADIUS)
+                .text_color(if page.is_shown {
+                    colors.foreground
+                } else {
+                    colors.muted_foreground
+                })
+                .hover(|row| row.text_color(colors.foreground))
+                .on_click(move |_, _, cx| pick(cx))
+                .when(page.is_shown, |row| row.child(slider.target()))
+                .child(Icon::new(page.icon))
+                .child(div().flex_1().child(page.label))
+                .children(page.note.map(|note| {
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(note)
+                }))
+                .children(page.is_marked.then(|| mark(page.label, cx)))
+        })
+        .collect();
+    v_flex()
+        .flex_none()
+        .w(theme::SETTINGS_NAV)
+        .gap_0p5()
+        .relative()
+        .child(slider.mark(move |bounds, window| {
+            window.paint_quad(fill(bounds, back).corner_radii(theme::CHIP_RADIUS));
+        }))
+        .children(pages)
+        .into_any_element()
+}
+
+fn mark(label: &str, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id(SharedString::from(format!("mark {label}")))
+        .test_support()
+        .flex_none()
+        .size(theme::MARK_WIDTH * 2.)
+        .rounded_full()
+        .bg(cx.theme().primary)
+}
+
 /// A quiet line below a list.
 pub fn foot(id: &'static str, text: String, cx: &App) -> AnyElement {
     h_flex()
@@ -145,7 +249,6 @@ pub struct Segment {
     id: SharedString,
     label: SharedString,
     is_chosen: bool,
-    is_marked: bool,
     pick: OnPick,
 }
 
@@ -160,21 +263,8 @@ impl Segment {
             id: label.clone(),
             label,
             is_chosen,
-            is_marked: false,
             pick: Rc::new(pick),
         }
-    }
-
-    /// When its label is taken by something else in the same window.
-    pub fn named(mut self, id: impl Into<SharedString>) -> Self {
-        self.id = id.into();
-        self
-    }
-
-    /// With a dot: there is something behind it.
-    pub fn marked(mut self, is_marked: bool) -> Self {
-        self.is_marked = is_marked;
-        self
     }
 }
 
@@ -211,17 +301,6 @@ impl RenderOnce for Segments {
         let color = colors.secondary_active;
         let choices = self.choices.into_iter().map(|choice| {
             let pick = choice.pick;
-            let mark = choice.is_marked.then(|| {
-                div()
-                    .id(SharedString::from(format!("mark {}", choice.label)))
-                    .test_support()
-                    .absolute()
-                    .top_1()
-                    .right_1()
-                    .size(theme::MARK_WIDTH * 2.)
-                    .rounded_full()
-                    .bg(colors.primary)
-            });
             let button = Button::new(choice.id)
                 .ghost()
                 .h(theme::SEGMENT_HEIGHT)
@@ -243,7 +322,6 @@ impl RenderOnce for Segments {
                 .when(!is_wide, |place| place.flex_none())
                 .when(choice.is_chosen, |place| place.child(slider.target()))
                 .child(button)
-                .children(mark)
         });
         let choices: Vec<_> = choices.collect();
         h_flex()

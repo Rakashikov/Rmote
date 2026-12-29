@@ -56,7 +56,6 @@ use crate::{
     questions, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
-    start::grid,
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
@@ -942,14 +941,17 @@ impl Workspace {
             .spawn(async { rmote_core::programs() });
         cx.spawn(async move |this, cx| {
             let programs = reading.await;
-            let _ = this.update(cx, |this, cx| {
-                this.programs.clone_from(&programs);
-                this.sidebar
-                    .update(cx, |sidebar, cx| sidebar.set_programs(programs, cx));
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.set_programs(programs, cx));
         })
         .detach();
+    }
+
+    /// What can be started on this computer.
+    pub fn set_programs(&mut self, programs: Vec<Program>, cx: &mut Context<Self>) {
+        self.programs.clone_from(&programs);
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_programs(programs, cx));
+        cx.notify();
     }
 
     /// How many tabs there are.
@@ -2284,7 +2286,6 @@ impl Render for Workspace {
             .text_color(colors.foreground)
             .text_sm()
             .children(self.effects.read(cx).aurora(self.is_on_start(), cx))
-            .children(self.is_on_start().then(|| grid(cx)))
             .child(
                 TitleBar::new().h(theme::TITLE_BAR_HEIGHT).child(
                     h_flex()

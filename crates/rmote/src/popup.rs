@@ -1,7 +1,7 @@
 //! What the questions of RMote are made of: what it is about, and answers that say what they do.
 
 use gpui_kit::{
-    AnyElement, App, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _,
+    AnyElement, App, ElementId, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _,
     assets::IconName,
     component::{ActiveTheme as _, Icon, StyledExt as _, button::Button, h_flex, v_flex},
     div,
@@ -22,19 +22,20 @@ pub fn tile(icon: IconName, color: Hsla) -> impl IntoElement + use<> {
 
 /// An answer that says what comes of it. A click is enough.
 pub fn choice(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon: IconName,
-    label: &'static str,
+    label: impl Into<SharedString>,
     text: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
     let colors = cx.theme();
+    let label = label.into();
     Button::new(id)
         .outline()
         .w_full()
         .h(theme::CHOICE_HEIGHT)
         .px_3()
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .child(
             h_flex()
                 .w_full()

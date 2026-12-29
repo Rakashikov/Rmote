@@ -399,10 +399,10 @@ async fn a_new_server_is_saved_and_opened(cx: &mut TestAppContext) {
     window.click("new connection", cx);
     window.until_seen("host", cx);
     window.types(&format!("me@127.0.0.1:{}", window.server.port), cx);
-    window.click("part Bookmark", cx);
+    window.click("part In the list", cx);
     window.fill("name", "web-01", cx);
     window.fill("folder", "Production", cx);
-    window.click("part Sign-in", cx);
+    window.click("part Connection", cx);
     window.click("Password", cx);
     window.click("host", cx);
     window.presses("enter", cx);
@@ -471,8 +471,9 @@ async fn another_address_does_not_get_the_old_password(cx: &mut TestAppContext) 
     window.right_click(row(&web), cx);
     window.click_label("Edit…", cx);
     window.until_seen("host", cx);
-    window.click("part Bookmark", cx);
+    window.click("part In the list", cx);
     window.fill("name", "db-01", cx);
+    window.click("part Connection", cx);
     window.fill("user", "you", cx);
     window.presses("enter", cx);
     window.until("nothing", cx, |_| {

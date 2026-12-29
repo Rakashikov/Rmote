@@ -110,21 +110,26 @@ impl Workspace {
                     .text_color(colors.muted_foreground)
                     .child(self.facts(cx)),
             );
-        div().relative().size_full().overflow_hidden().child(
-            self.arriving()
-                .page(v_flex())
-                .id("start")
-                .key_context(START)
-                .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
-                    this.leave_start(window, cx);
-                }))
-                .size_full()
-                .overflow_y_scroll()
-                .items_center()
-                .child(div().flex_1())
-                .child(column)
-                .child(div().flex_1()),
-        )
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(grid())
+            .child(
+                self.arriving()
+                    .page(v_flex())
+                    .id("start")
+                    .key_context(START)
+                    .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
+                        this.leave_start(window, cx);
+                    }))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .items_center()
+                    .child(div().flex_1())
+                    .child(column)
+                    .child(div().flex_1()),
+            )
     }
 
     /// What there is altogether.
@@ -285,34 +290,33 @@ impl Workspace {
     }
 }
 
-/// The same grid as behind the graph of RGit. Light wanders through it.
-pub(crate) fn grid(cx: &App) -> impl IntoElement + use<> {
-    let flow = (motion::is_vivid(cx) && motion::is_awake(cx))
-        .then(|| (motion::clock().as_secs_f32() / 14.).fract());
+/// How much is seen of a dot that is so far from the middle, 1 being the end of the patch.
+fn glimmer(away: f32) -> f32 {
+    0.09 * (1. - away).max(0.).powi(2)
+}
+
+/// A faint patch of the grid behind the graph of RGit. It stands still: behind words, dots that
+/// move or shine only flicker.
+fn grid() -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| {
+        |bounds, (), window, _| {
             let step = theme::GRID_STEP;
             let middle = bounds.center();
-            let far = f32::from(bounds.size.width).hypot(f32::from(bounds.size.height)) / 2.;
+            let (wide, high) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let (wide, high) = ((wide / 2.).max(1.), (high / 2.).max(1.));
             let mut y = bounds.top() + step / 2.;
             while y < bounds.bottom() {
                 let mut x = bounds.left() + step / 2.;
                 while x < bounds.right() {
-                    let away = f32::from(x - middle.x).hypot(f32::from(y - middle.y)) / far;
-                    // Quiet behind the words.
-                    let mut light = 0.05 + 0.13 * away;
-                    let mut color = theme::bright();
-                    if let Some(flow) = flow {
-                        let place = f32::from(x) * 0.007 + f32::from(y) * 0.011;
-                        let near = (place - flow * std::f32::consts::TAU).sin().max(0.).powi(6);
-                        light += near * 0.4 * away;
-                        if near > 0.2 {
-                            color = theme::light(f32::from(x + y) / 420.);
-                        }
+                    let across = f32::from(x - middle.x) / wide;
+                    let light = glimmer(across.hypot(f32::from(y - middle.y) / high));
+                    if light > 0.01 {
+                        // On whole pixels all of them look the same.
+                        let at = point(x.round(), y.round());
+                        let dot = Bounds::new(at, size(theme::GRID_DOT, theme::GRID_DOT));
+                        window.paint_quad(fill(dot, theme::bright().opacity(light)));
                     }
-                    let dot = Bounds::new(point(x, y), size(theme::GRID_DOT, theme::GRID_DOT));
-                    window.paint_quad(fill(dot, color.opacity(light)));
                     x += step;
                 }
                 y += step;
@@ -353,6 +357,14 @@ pub(crate) fn ago(at: u64, now: u64, zone: &TimeZone) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed setup must fail the test")]
 mod tests {
+    #[test]
+    fn the_dots_are_faint_and_end_before_the_edge() {
+        assert!(super::glimmer(0.) < 0.1);
+        assert!(super::glimmer(0.5) < super::glimmer(0.));
+        assert_eq!(super::glimmer(1.).to_bits(), 0_f32.to_bits());
+        assert_eq!(super::glimmer(1.4).to_bits(), 0_f32.to_bits());
+    }
+
     use super::*;
 
     #[test]

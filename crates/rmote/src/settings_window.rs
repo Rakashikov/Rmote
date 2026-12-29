@@ -6,15 +6,14 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, WindowExt as _,
         button::Button,
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
         v_flex,
     },
-    div, fill,
-    prelude::FluentBuilder as _,
+    div,
 };
 use rmote_core::{Policy, Scheme};
 use rmote_terminal::Ink;
@@ -99,40 +98,6 @@ fn choice(
     Segment::new(label, is_chosen, move |_, cx| settings::change(cx, set))
 }
 
-/// A line of the page: what it is about on the left, the control on the right.
-fn setting(
-    title: &'static str,
-    hint: impl Into<SharedString>,
-    control: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
-    let colors = cx.theme();
-    let hint: SharedString = hint.into();
-    h_flex()
-        .flex_none()
-        .min_h(theme::SETTING_HEIGHT)
-        .py_1p5()
-        .gap_4()
-        .border_b_1()
-        .border_color(colors.border)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_medium().child(title))
-                .when(!hint.is_empty(), |text| {
-                    text.child(
-                        div()
-                            .text_size(theme::SMALL_TEXT)
-                            .text_color(colors.muted_foreground)
-                            .child(hint),
-                    )
-                }),
-        )
-        .child(div().flex_none().child(control))
-        .into_any_element()
-}
-
 fn toggle(
     title: &'static str,
     hint: &'static str,
@@ -147,7 +112,7 @@ fn toggle(
             let is_on = *is_on;
             settings::change(cx, move |choices| set(choices, is_on));
         });
-    setting(title, hint, switch, cx)
+    controls::setting(title, hint, switch, cx)
 }
 
 impl SettingsView {
@@ -175,41 +140,25 @@ impl SettingsView {
     }
 
     fn render_nav(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let back = cx.theme().list_active;
-        v_flex()
-            .flex_none()
-            .w(theme::SETTINGS_NAV)
-            .gap_0p5()
-            .relative()
-            .child(self.slider.mark(move |bounds, window| {
-                window.paint_quad(fill(bounds, back).corner_radii(theme::CHIP_RADIUS));
-            }))
-            .children(Section::ALL.map(|section| {
-                let is_shown = self.section == section;
-                let colors = cx.theme();
-                h_flex()
-                    .id(section.name())
-                    .test_support()
-                    .relative()
-                    .h(theme::CONTROL_HEIGHT)
-                    .px_2p5()
-                    .gap_2()
-                    .cursor_pointer()
-                    .rounded(theme::CHIP_RADIUS)
-                    .text_color(if is_shown {
-                        colors.foreground
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .hover(|row| row.text_color(colors.foreground))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let view = cx.entity();
+        let sections = Section::ALL.map(|section| {
+            let view = view.clone();
+            controls::Page {
+                id: section.name().into(),
+                icon: section.icon(),
+                label: section.name(),
+                is_shown: self.section == section,
+                is_marked: false,
+                note: None,
+                pick: Box::new(move |cx| {
+                    view.update(cx, |this, cx| {
                         this.section = section;
                         cx.notify();
-                    }))
-                    .when(is_shown, |row| row.child(self.slider.target()))
-                    .child(Icon::new(section.icon()))
-                    .child(section.name())
-            }))
+                    });
+                }),
+            }
+        });
+        controls::pages(&self.slider, sections, cx)
     }
 
     fn general(choices: &Choices, cx: &App) -> Vec<AnyElement> {
@@ -283,27 +232,27 @@ impl SettingsView {
             .disabled(!choices.has_own_look())
             .on_click(|_, _, cx| settings::change(cx, Choices::reset_look));
         vec![
-            setting(
+            controls::setting(
                 "Accent",
                 "Marks, links and the main button",
                 h_flex().gap_1().children(accents),
                 cx,
             ),
-            setting("Background", "", controls::segments("tone", tones), cx),
-            setting("Text size", "", controls::segments("text size", texts), cx),
-            setting(
+            controls::setting("Background", "", controls::segments("tone", tones), cx),
+            controls::setting("Text size", "", controls::segments("text size", texts), cx),
+            controls::setting(
                 "Rows",
                 "Of servers, files and passwords",
                 controls::segments("rows", rows),
                 cx,
             ),
-            setting(
+            controls::setting(
                 "Animations",
                 choices.animations.about(),
                 controls::segments("animations", motions),
                 cx,
             ),
-            setting("Reset appearance", "Everything on this page", reset, cx),
+            controls::setting("Reset appearance", "Everything on this page", reset, cx),
         ]
     }
 
@@ -372,10 +321,10 @@ impl SettingsView {
         });
         vec![
             render_sample(choices, cx),
-            setting("Font", "", font, cx),
-            setting("Size of letters", "", size, cx),
-            setting("Colours", "", controls::segments("scheme", schemes), cx),
-            setting(
+            controls::setting("Font", "", font, cx),
+            controls::setting("Size of letters", "", size, cx),
+            controls::setting("Colours", "", controls::segments("scheme", schemes), cx),
+            controls::setting(
                 "Cursor",
                 "Until a program chooses its own",
                 controls::segments("cursor", cursors),
@@ -425,14 +374,14 @@ impl SettingsView {
                 let _ = workspace.update(cx, |this, cx| this.show_passwords(window, cx));
             });
         vec![
-            setting(
+            controls::setting(
                 "Save passwords",
                 "After a sign-in that worked",
                 controls::segments("save passwords", policies),
                 cx,
             ),
-            setting("Save passphrases of SSH keys", "", phrases, cx),
-            setting(
+            controls::setting("Save passphrases of SSH keys", "", phrases, cx),
+            controls::setting(
                 "Passwords and credentials",
                 match count {
                     0 => "Nothing is saved yet".to_owned(),

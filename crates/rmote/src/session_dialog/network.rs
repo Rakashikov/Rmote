@@ -8,7 +8,7 @@ use gpui_kit::{
 use rmote_core::ProxyKind;
 
 use super::{Field, SessionForm};
-use crate::theme;
+use crate::{controls, theme};
 
 impl SessionForm {
     pub(super) fn render_network(&self, cx: &Context<Self>) -> Div {
@@ -20,7 +20,13 @@ impl SessionForm {
             (Some(ProxyKind::Socks5), "SOCKS5"),
             (Some(ProxyKind::Http), "HTTP"),
         ];
-        let set = |this: &mut Self, kind| this.proxy = kind;
+        let kinds = Self::choose(
+            "proxy",
+            kinds,
+            self.proxy,
+            |this, kind| this.proxy = kind,
+            cx,
+        );
         let port = self.field(
             "proxy port",
             "Port",
@@ -29,47 +35,65 @@ impl SessionForm {
             cx,
         );
         v_flex()
-            .gap_3()
-            .child(self.field(
-                "through",
-                "Go through another server (jump host)",
-                Some(Field::Through),
-                Input::new(&fields.through).suffix(hosts),
-                cx,
-            ))
-            .child(Self::faint(
-                "Choose one of your servers, or type an address such as me@jump:22.",
-                cx,
-            ))
+            .child(self.render_road(cx))
             .child(
                 v_flex()
+                    .py_3()
                     .gap_1()
-                    .child(Self::faint("Proxy", cx))
-                    .child(Self::choose("proxy", kinds, self.proxy, set, cx)),
+                    .child(self.field(
+                        "through",
+                        "Go through another server",
+                        Some(Field::Through),
+                        Input::new(&fields.through).suffix(hosts),
+                        cx,
+                    ))
+                    .child(Self::small(
+                        "When this one cannot be reached directly (jump host). One of your servers, or an address such as me@jump:22",
+                        cx,
+                    )),
             )
+            .child(controls::setting(
+                "Use a proxy",
+                "Usually in a company network",
+                kinds,
+                cx,
+            ))
             .when(self.proxy.is_some(), |part| {
                 part.child(
-                    Self::row()
+                    v_flex()
+                        .py_3()
+                        .gap_3()
+                        .child(
+                            Self::row()
+                                .child(self.field(
+                                    "proxy host",
+                                    "Proxy host",
+                                    Some(Field::Proxy),
+                                    Input::new(&fields.proxy),
+                                    cx,
+                                ))
+                                .child(port.flex_none().w(theme::PORT_WIDTH)),
+                        )
                         .child(self.field(
-                            "proxy host",
-                            "Proxy host",
-                            Some(Field::Proxy),
-                            Input::new(&fields.proxy),
+                            "proxy user",
+                            "User of the proxy",
+                            None,
+                            Input::new(&fields.proxy_user),
                             cx,
                         ))
-                        .child(port.flex_none().w(theme::PORT_WIDTH)),
+                        .child(Self::small(
+                            "RMote asks for its password when it is needed",
+                            cx,
+                        )),
                 )
-                .child(self.field(
-                    "proxy user",
-                    "User of the proxy",
-                    None,
-                    Input::new(&fields.proxy_user),
-                    cx,
-                ))
-                .child(Self::faint(
-                    "RMote asks for its password when it is needed.",
-                    cx,
-                ))
             })
+            .child(Self::switch(
+                "compression",
+                "Compress",
+                "Helps only on slow lines",
+                self.draft.options.ssh.compression,
+                |this, is_on| this.draft.options.ssh.compression = is_on,
+                cx,
+            ))
     }
 }

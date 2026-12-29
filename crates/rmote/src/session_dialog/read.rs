@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui_kit::{App, Context, Entity, SharedString, Window, component::input::InputState};
 use rmote_core::{Address, AddressError, Host, Network, Proxy, TERM, Through, Way, What, Wsl};
 
-use super::{Choice, Field, Kind, SessionForm, Wrong};
+use super::{Choice, Field, Kind, SessionForm, Who, Wrong};
 
 /// Windows copies a path together with quotation marks.
 fn path(text: &str) -> Option<PathBuf> {
@@ -29,7 +29,7 @@ impl SessionForm {
         }
         if let Some(user) = address.user {
             Self::write(&self.fields.user, user, window, cx);
-            self.names_user = true;
+            self.who = Who::User;
             self.credential = None;
         }
         if address.port != 22 {
@@ -49,7 +49,10 @@ impl SessionForm {
                 _ => What::Ssh,
             };
             host.address = self.read_address(cx)?;
-            host.credential = self.credential.filter(|_| self.names_user);
+            host.credential = self.credential.filter(|_| self.who == Who::Credential);
+            if self.who == Who::Credential && host.credential.is_none() {
+                return Err((Field::User, "Choose a credential".into()));
+            }
             host.way = self.read_way(cx)?;
             host.options.network = self.read_network(cx)?;
             host.options.ssh.command = Self::some(&self.fields.command, cx);
@@ -120,9 +123,9 @@ impl SessionForm {
         }
         let port = Self::port(&Self::text(&self.fields.port, cx), 22, Field::Port)?;
         let user = Self::some(&self.fields.user, cx);
-        let user = user.filter(|_| self.names_user && self.credential.is_none());
-        if user.is_none() && self.names_user && self.credential.is_none() {
-            return Err((Field::User, "Enter a name, or choose a credential".into()));
+        let user = user.filter(|_| self.who == Who::User);
+        if user.is_none() && self.who == Who::User {
+            return Err((Field::User, "Enter a name".into()));
         }
         Self::address(&host, port, user, (Field::Host, Field::User))
     }
@@ -133,7 +136,7 @@ impl SessionForm {
             Choice::Password => Way::Password,
             Choice::Agent => Way::Agent,
             // The credential knows better.
-            Choice::Key if self.names_user && self.credential.is_some() => Way::Any,
+            Choice::Key if self.who == Who::Credential => Way::Any,
             Choice::Key => match path(&Self::text(&self.fields.key, cx)) {
                 Some(path) => Way::Key(path),
                 None => return Err((Field::Key, "Choose the file of the key".into())),
@@ -153,8 +156,12 @@ impl SessionForm {
             number.map(Some).ok_or_else(|| (wrong, said().into()))
         };
         let terminal = &mut host.options.terminal;
-        terminal.font = Self::some(&fields.font, cx);
-        terminal.size = number(&fields.size, 6, 72, Field::Size)?;
+        if self.has_own_look {
+            terminal.font = Self::some(&fields.font, cx);
+            terminal.size = number(&fields.size, 6, 72, Field::Size)?;
+        } else {
+            (terminal.font, terminal.size, terminal.colors) = (None, None, None);
+        }
         terminal.paste_delay = number(&fields.delay, 0, 10_000, Field::Delay)?.filter(|it| *it > 0);
         terminal.kind = Self::some(&fields.term, cx).unwrap_or_else(|| TERM.to_owned());
         terminal.log = path(&Self::text(&fields.log, cx));

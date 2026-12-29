@@ -7,12 +7,27 @@ use gpui_kit::{
     component::{ActiveTheme as _, Icon, h_flex},
     div,
 };
-use rmote_core::{Host, ProxyKind, SshOptions, TerminalOptions, Way};
+use rmote_core::{ProxyKind, SshOptions, TerminalOptions};
 
 use super::{Kind, Part, SessionForm};
 use crate::theme;
 
 impl SessionForm {
+    /// How the server calls itself, as far as anybody knows yet.
+    pub(super) fn name_there(&self, cx: &App) -> String {
+        let (field, usual) = if self.kind == Kind::Wsl {
+            (&self.fields.system, "WSL")
+        } else {
+            (&self.fields.host, "server")
+        };
+        let name = Self::text(field, cx);
+        if name.is_empty() {
+            usual.to_owned()
+        } else {
+            name
+        }
+    }
+
     /// Who stands on it, this computer not counted.
     fn stops(&self, cx: &App) -> Vec<(IconName, String)> {
         let fields = &self.fields;
@@ -111,24 +126,24 @@ impl SessionForm {
         let fields = &self.fields;
         let has = |field| !Self::text(field, cx).is_empty();
         match part {
-            Part::Ssh => {
-                let is_usual = |host: &Host| {
-                    let plain = SshOptions {
-                        command: None,
-                        ..host.options.ssh.clone()
-                    };
-                    plain == SshOptions::default()
-                };
-                has(&fields.command)
-                    || !is_usual(&self.draft)
-                    || !matches!(self.read_way(cx), Ok(Way::Any))
-            }
+            // It is the first one, and full of answers.
+            Part::Connection => false,
             Part::Terminal => {
                 let mut host = self.draft.clone();
+                let ssh = SshOptions {
+                    compression: false,
+                    command: None,
+                    ..host.options.ssh.clone()
+                };
                 self.read_terminal(&mut host, cx).is_err()
                     || host.options.terminal != TerminalOptions::default()
+                    || self.kind == Kind::Ssh
+                        && (has(&fields.command) || ssh != SshOptions::default())
             }
-            Part::Network => has(&fields.through) || self.proxy.is_some(),
+            Part::Network => {
+                let compression = self.draft.options.ssh.compression;
+                has(&fields.through) || self.proxy.is_some() || compression
+            }
             Part::Bookmark => {
                 let mark = &self.draft.options.bookmark;
                 has(&fields.folder)

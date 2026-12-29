@@ -36,19 +36,20 @@ fn edit(window: &Fixture, host: &Host, cx: &mut TestAppContext) {
 }
 
 fn saved(window: &Fixture, cx: &mut TestAppContext) -> Host {
-    window.click("save", cx);
+    let is_new = window.sees("go", cx);
+    window.click(if is_new { "go" } else { "save" }, cx);
     window.let_time_pass(cx);
-    assert!(!window.sees("save", cx), "the dialog stayed");
+    assert!(!window.sees("session form", cx), "the dialog stayed");
     window.hosts(cx).hosts().last().unwrap().clone()
 }
 
 #[gpui_kit::test]
-async fn an_address_alone_is_enough(cx: &mut TestAppContext) {
+async fn kept_is_saved_and_connects(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = open(&before, cx).await;
     begin(&window, cx);
     window.types(&format!("127.0.0.1:{}", window.server.port), cx);
-    window.click("save and connect", cx);
+    window.click("go", cx);
     window.until_seen("user name", cx);
     window.types("me", cx);
     window.keys("enter", cx);
@@ -73,14 +74,19 @@ async fn a_name_is_kept_only_with_the_tick(cx: &mut TestAppContext) {
     // Leaving the field takes it apart, and ticks the box.
     window.click("port", cx);
     window.until_seen("user", cx);
-    window.click("specify user", cx);
+    window.click("Ask me each time", cx);
     assert!(!window.sees("user", cx));
     assert_eq!(saved(&window, cx).address.to_string(), "web");
+}
+
+#[gpui_kit::test]
+async fn this_user_needs_a_name(cx: &mut TestAppContext) {
+    let window = open(&Before::new(), cx).await;
     begin(&window, cx);
     window.types("db", cx);
-    window.click("specify user", cx);
-    // A tick without a name says nothing.
-    window.click("save", cx);
+    window.click("This user", cx);
+    // Without a name that says nothing.
+    window.click("go", cx);
     assert!(window.sees("wrong field", cx));
     window.fill("user", "you", cx);
     saved(&window, cx);
@@ -101,15 +107,16 @@ async fn a_credential_is_chosen_and_seen_again(cx: &mut TestAppContext) {
     let window = open(&before, cx).await;
     begin(&window, cx);
     window.types("web", cx);
-    window.click("specify user", cx);
-    window.click("credentials", cx);
-    window.click_label("Work (me)", cx);
-    window.until_seen("credential", cx);
+    window.click("Saved credential", cx);
+    // None is chosen yet.
+    window.click("go", cx);
+    assert!(window.sees("wrong field", cx));
+    window.click("credential Work", cx);
     let host = saved(&window, cx);
     assert_eq!(host.credential, Some(id));
     assert_eq!(host.address.user, None);
     edit(&window, &host, cx);
-    assert!(window.sees("credential", cx));
+    assert!(window.sees("credential Work", cx));
     assert_eq!(saved(&window, cx), host);
 }
 
@@ -119,19 +126,18 @@ async fn a_credential_is_made_without_leaving(cx: &mut TestAppContext) {
     let window = open(&before, cx).await;
     begin(&window, cx);
     window.types(&format!("127.0.0.1:{}", window.server.port), cx);
-    window.click("specify user", cx);
-    window.click("credentials", cx);
-    window.click_label("New credential…", cx);
+    window.click("Saved credential", cx);
+    window.click("new credential", cx);
     window.until_seen("fresh name", cx);
     window.fill("fresh name", "Work", cx);
     window.fill("fresh user", "me", cx);
     // What was begun is not lost in silence.
-    window.click("save and connect", cx);
+    window.click("go", cx);
     assert!(window.sees("wrong field", cx));
     window.fill("fresh password", "right", cx);
     window.click("add credential", cx);
-    window.until_seen("credential", cx);
-    window.click("save and connect", cx);
+    window.until_seen("credential Work", cx);
+    window.click("go", cx);
     window.prompt(cx);
     let hosts = window.hosts(cx);
     let id = hosts.hosts()[0].credential.unwrap();
@@ -152,8 +158,9 @@ async fn another_kind_keeps_what_was_typed(cx: &mut TestAppContext) {
     let window = open(&Before::new(), cx).await;
     begin(&window, cx);
     window.types("web", cx);
-    window.click("part Bookmark", cx);
+    window.click("part In the list", cx);
     window.fill("name", "mine", cx);
+    window.click("part Connection", cx);
     window.click("WSL", cx);
     window.until_seen("system", cx);
     assert!(!window.sees("host", cx));
@@ -171,16 +178,17 @@ async fn a_mistake_opens_its_own_part(cx: &mut TestAppContext) {
     begin(&window, cx);
     window.types("web", cx);
     window.click("part Terminal", cx);
+    window.click("Own", cx);
     window.fill("font size", "900", cx);
-    window.click("part Bookmark", cx);
-    window.click("save", cx);
+    window.click("part In the list", cx);
+    window.click("go", cx);
     assert!(window.sees("font size", cx));
     assert!(window.sees("wrong field", cx));
     window.fill("font size", "15", cx);
     window.click("part Network", cx);
     window.fill("through", "me@", cx);
-    window.click("part Bookmark", cx);
-    window.click("save", cx);
+    window.click("part In the list", cx);
+    window.click("go", cx);
     assert!(window.sees("through", cx));
     assert!(window.sees("wrong field", cx));
 }
@@ -242,14 +250,15 @@ async fn a_change_brings_everything_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_visit_without_saving_leaves_the_list_alone(cx: &mut TestAppContext) {
+async fn not_kept_is_not_saved(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = open(&before, cx).await;
     begin(&window, cx);
     window.types(&format!("me@127.0.0.1:{}", window.server.port), cx);
-    window.click("part Sign-in", cx);
+    window.click("part Terminal", cx);
     window.fill("command", "top", cx);
-    window.click("only connect", cx);
+    window.click("keeps", cx);
+    window.click("go", cx);
     window.until_seen("password", cx);
     window.types("right", cx);
     window.keys("enter", cx);
@@ -258,39 +267,9 @@ async fn a_visit_without_saving_leaves_the_list_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_visit_without_saving_goes_as_it_was_typed(cx: &mut TestAppContext) {
-    let before = Before::new();
-    let host = before.host("web-01", None);
-    let window = open(&before, cx).await;
-    edit(&window, &host, cx);
-    window.click("part Sign-in", cx);
-    window.fill("command", "top", cx);
-    window.click("only connect", cx);
-    window.until_seen("password", cx);
-    window.types("right", cx);
-    window.keys("enter", cx);
-    window.until("the command", cx, |_| window.server.commands() == ["top"]);
-    window.let_time_pass(cx);
-    window.until("the end of it", cx, |cx| {
-        let terminal = window.terminal(cx);
-        terminal.read_with(cx, |terminal, _| {
-            matches!(terminal.state(), rmote::terminal::State::Ended { .. })
-        })
-    });
-    // Also the next time: by now the list has noted the visit.
-    window.keys("enter", cx);
-    window.until("the command again", cx, |_| {
-        window.server.commands() == ["top", "top"]
-    });
-    assert_eq!(window.hosts(cx).hosts(), [host]);
-}
-
-#[gpui_kit::test]
 async fn tab_goes_from_field_to_field(cx: &mut TestAppContext) {
     let window = open(&Before::new(), cx).await;
     begin(&window, cx);
-    window.click("part Bookmark", cx);
-    window.click("host", cx);
     window.types("web", cx);
     window.keys("tab", cx);
     window.keys("ctrl-a", cx);
@@ -313,31 +292,91 @@ async fn everything_is_in_reach_in_a_small_window(cx: &mut TestAppContext) {
         })
     };
     // The buttons are always there, the rest comes by scrolling.
-    assert!(inside("save", cx));
+    assert!(inside("go", cx));
     let turn = |by: f32| ScrollDelta::Pixels(point(px(0.), px(by)));
     window.in_window(cx, |window, cx| {
-        window.scroll("host", turn(-4000.), cx);
+        window.scroll("terminal picture", turn(-4000.), cx);
+    });
+    window.click("old servers", cx);
+    window.in_window(cx, |window, cx| {
+        window.scroll("old servers", turn(-4000.), cx);
     });
     assert!(inside("backspace", cx));
     window.in_window(cx, |window, cx| {
         window.scroll("backspace", turn(4000.), cx);
     });
-    assert!(inside("host", cx));
+    assert!(inside("terminal picture", cx));
+}
+
+/// Saved only: opening it would start the real one.
+fn system(window: &Fixture, cx: &mut TestAppContext) -> Host {
+    let mut host = Host::new("linux".to_owned(), "WSL".parse().unwrap());
+    host.what = What::Wsl(Wsl::default());
+    window.change(Change::Put(host.clone()), cx);
+    edit(window, &host, cx);
+    host
 }
 
 #[gpui_kit::test]
-async fn a_system_of_this_computer_is_opened(cx: &mut TestAppContext) {
+async fn a_system_of_this_computer_is_typed(cx: &mut TestAppContext) {
     let window = open(&Before::new(), cx).await;
-    begin(&window, cx);
-    window.click("WSL", cx);
-    window.until_seen("system", cx);
+    system(&window, cx);
     window.fill("system", "Debian", cx);
     window.fill("system user", "root", cx);
     let host = saved(&window, cx);
     let What::Wsl(wsl) = &host.what else {
         panic!("not a system: {:?}", host.what);
     };
-    assert_eq!(host.name, "Debian");
     let arguments = Program::wsl(wsl).args;
     assert!(arguments.iter().any(|it| it == "Debian"), "{arguments:?}");
+}
+
+#[gpui_kit::test]
+async fn a_system_is_chosen_with_one_click(cx: &mut TestAppContext) {
+    let window = open(&Before::new(), cx).await;
+    let found = ["Debian", "Ubuntu"].map(|name| {
+        Program::wsl(&Wsl {
+            system: Some(name.to_owned()),
+            ..Wsl::default()
+        })
+    });
+    window.in_window(cx, |_, cx| {
+        window
+            .view
+            .update(cx, |view, cx| view.set_programs(found.to_vec(), cx));
+    });
+    system(&window, cx);
+    assert!(!window.sees("system", cx));
+    window.click("system Ubuntu", cx);
+    let host = saved(&window, cx);
+    let What::Wsl(wsl) = &host.what else {
+        panic!("not a system: {:?}", host.what);
+    };
+    assert_eq!(wsl.system.as_deref(), Some("Ubuntu"));
+}
+
+#[gpui_kit::test]
+async fn an_old_server_is_only_saved(cx: &mut TestAppContext) {
+    let before = Before::new();
+    let host = before.host("web-01", None);
+    let window = open(&before, cx).await;
+    edit(&window, &host, cx);
+    assert!(!window.sees("go", cx) && !window.sees("keeps", cx));
+    window.click("part In the list", cx);
+    window.fill("name", "web-02", cx);
+    assert_eq!(saved(&window, cx).name, "web-02");
+    assert_eq!(window.count(cx), 0);
+}
+
+#[gpui_kit::test]
+async fn the_picture_shows_the_colour(cx: &mut TestAppContext) {
+    let window = open(&Before::new(), cx).await;
+    begin(&window, cx);
+    window.types("web", cx);
+    window.click("part In the list", cx);
+    assert!(window.sees("picture usual", cx));
+    window.click("Rose", cx);
+    assert!(window.sees("picture Rose", cx));
+    window.click("Like the folder", cx);
+    assert!(window.sees("picture usual", cx));
 }

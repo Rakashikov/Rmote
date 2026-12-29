@@ -82,6 +82,7 @@ pub const COLUMN_GAP: Pixels = px(8.);
 pub const PROPERTIES_WIDTH: Pixels = px(480.);
 pub const RIGHT_COLUMN: Pixels = px(88.);
 pub const FACT_LABEL: Pixels = px(76.);
+pub const CARD_WIDTH: Pixels = px(192.);
 /// An answer in two lines.
 pub const CHOICE_HEIGHT: Pixels = px(54.);
 pub const PROGRESS_HEIGHT: Pixels = px(5.);
@@ -97,8 +98,10 @@ pub const WIRE_GAP: Pixels = px(5.);
 pub const LOST_HEIGHT: Pixels = px(46.);
 /// Fits a fingerprint in one line.
 pub const QUESTION_WIDTH: Pixels = px(520.);
-/// The smallest window is a little wider.
-pub const SESSION_WIDTH: Pixels = px(600.);
+pub const SESSION_WIDTH: Pixels = px(820.);
+pub const SESSION_HEIGHT: Pixels = px(470.);
+/// The title and the buttons of a dialog, and the air around it.
+pub const DIALOG_FRAME: Pixels = px(190.);
 /// The settings: sections on the left, one of them on the right.
 pub const SETTINGS_WIDTH: Pixels = px(760.);
 pub const SETTINGS_HEIGHT: Pixels = px(430.);

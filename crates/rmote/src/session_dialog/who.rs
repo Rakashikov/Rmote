@@ -1,25 +1,23 @@
 //! Who signs in: whoever is typed each time, a name, or a credential.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, TestSupportExt as _, Window,
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Window,
     assets::IconName,
     component::{
         ActiveTheme as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
         notification::Notification,
         v_flex,
     },
-    div,
     prelude::FluentBuilder as _,
 };
 use rmote_core::{Credential, Entry, Secret, VaultError, With};
 
-use super::{Field, SessionForm};
-use crate::{controls, theme, unlock};
+use super::{Choice, Field, SessionForm, Who};
+use crate::{controls, popup, unlock};
 
 /// A credential that is being made, without leaving the dialog.
 pub(super) struct Fresh {
@@ -91,7 +89,7 @@ impl SessionForm {
             let _ = this.update_in(cx, |this, window, cx| match kept {
                 Ok(_) => {
                     this.credential = Some(credential.id);
-                    this.names_user = true;
+                    this.who = Who::Credential;
                     this.fresh = None;
                     this.wrong = None;
                     this.fields
@@ -121,106 +119,155 @@ impl SessionForm {
     }
 
     pub(super) fn render_who(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let set = |this: &mut Self, is_on: bool| {
-            this.names_user = is_on;
-            if !is_on {
+        let set = |this: &mut Self, who: Who| {
+            this.who = who;
+            if who != Who::Credential {
                 this.fresh = None;
             }
         };
-        let tick = Self::tick("specify user", "Specify username", self.names_user, set, cx);
-        let is_named = self.names_user && self.fresh.is_none();
+        let whos = [
+            (Who::Asked, "Ask me each time"),
+            (Who::User, "This user"),
+            (Who::Credential, "Saved credential"),
+        ];
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Self::faint("Who signs in", cx))
+                    .child(Self::choose("who", whos, self.who, set, cx)),
+            )
+            .map(|part| match self.who {
+                Who::Asked => part.child(Self::small(
+                    "RMote asks for the name, and offers those that it knows here",
+                    cx,
+                )),
+                Who::User => part.child(self.field(
+                    "user",
+                    "User name",
+                    Some(Field::User),
+                    Input::new(&self.fields.user),
+                    cx,
+                )),
+                Who::Credential => part.child(match &self.fresh {
+                    Some(fresh) => self.render_fresh(fresh, cx).into_any_element(),
+                    None => self.render_credentials(cx).into_any_element(),
+                }),
+            })
+            .when(self.who != Who::Credential, |part| {
+                part.child(self.render_proof(cx))
+            })
+    }
+
+    fn render_credentials(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let workspace = self.workspace.upgrade();
+        let mut all: Vec<_> = workspace
+            .iter()
+            .flat_map(|workspace| workspace.read(cx).rules(cx).credentials())
+            .map(|one| {
+                (
+                    one.id,
+                    one.name.clone(),
+                    format!("Signs in as {}", one.user),
+                )
+            })
+            .collect();
+        if let Some(id) = self.credential
+            && !all.iter().any(|(one, ..)| *one == id)
+        {
+            let hint = "It was deleted. Choose another one".to_owned();
+            all.push((id, "A credential that is gone".to_owned(), hint));
+        }
+        let is_empty = all.is_empty();
+        let cards = all.into_iter().map(|(id, name, hint)| {
+            let label = SharedString::from(format!("credential {name}"));
+            popup::choice(label, IconName::User, name, hint, cx)
+                .when(self.credential == Some(id), |button| {
+                    controls::lit(button, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.credential = Some(id);
+                    this.wrong = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let wrong = self.wrong.as_ref();
+        let wrong = wrong.filter(|(field, _)| *field == Field::User);
         v_flex()
             .gap_2()
-            .child(tick)
-            .when(!self.names_user, |who| {
-                who.child(Self::faint(
-                    "RMote asks who signs in, and offers the names that it knows here.",
+            .when(is_empty, |part| {
+                part.child(Self::small(
+                    "There is none yet. One sign-in can serve many servers",
                     cx,
                 ))
             })
-            .when(is_named, |who| who.child(self.render_name(cx)))
-            .children(
-                self.fresh
-                    .as_ref()
-                    .map(|fresh| self.render_fresh(fresh, cx)),
+            .when(!is_empty, |part| part.child(Self::cards(cards)))
+            .children(wrong.map(|wrong| Self::complaint(wrong, cx)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("new credential")
+                            .icon(IconName::Plus)
+                            .label("New credential")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.begin_fresh(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("manage passwords")
+                            .ghost()
+                            .label("Passwords…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let _ = this.workspace.update(cx, |workspace, cx| {
+                                    workspace.show_passwords(window, cx);
+                                });
+                            })),
+                    ),
             )
     }
 
-    fn render_name(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let workspace = self.workspace.upgrade();
-        let keeper = workspace.map(|workspace| workspace.read(cx).keeper().clone());
-        let rules = keeper.map(|keeper| keeper.read(cx).rules().clone());
-        let all: Vec<_> = rules
-            .iter()
-            .flat_map(|rules| rules.credentials())
-            .map(|one| (one.id, one.name.clone(), one.user.clone()))
-            .collect();
-        let chosen = self.credential.map(|id| {
-            all.iter().find(|(one, ..)| *one == id).map_or_else(
-                || "A credential that is gone".to_owned(),
-                |(_, name, user)| format!("{name} ({user})"),
-            )
-        });
-        let form = cx.entity();
-        let menu = controls::icon("credentials")
-            .icon(IconName::ChevronDown)
-            .tooltip("Credentials")
-            .dropdown_menu(move |menu, _, _| {
-                let one = |id: Option<u64>, label: String| {
-                    let form = form.clone();
-                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        form.update(cx, |form, cx| {
-                            form.credential = id;
-                            form.wrong = None;
-                            cx.notify();
-                        });
-                    })
-                };
-                let menu = all.iter().fold(menu, |menu, (id, name, user)| {
-                    menu.item(one(Some(*id), format!("{name} ({user})")))
-                });
-                let menu = if all.is_empty() {
-                    menu
-                } else {
-                    menu.separator()
-                };
-                let form = form.clone();
-                menu.item(one(None, "Only a name".to_owned())).item(
-                    PopupMenuItem::new("New credential…").on_click(move |_, window, cx| {
-                        form.update(cx, |form, cx| form.begin_fresh(window, cx));
-                    }),
+    fn render_proof(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let said = match self.choice {
+            Choice::Any => "Your keys first, then a password",
+            Choice::Agent => "The keys that the agent of Windows already holds",
+            Choice::Key => "RMote asks for its passphrase when there is one",
+            Choice::Password => "The saved one, or RMote asks when it connects",
+        };
+        let choices = [
+            (Choice::Any, "Whatever works"),
+            (Choice::Key, "Key"),
+            (Choice::Password, "Password"),
+            (Choice::Agent, "Agent"),
+        ];
+        let set = |this: &mut Self, choice| this.choice = choice;
+        let key = self.fields.key.clone();
+        v_flex()
+            .gap_1()
+            .child(Self::faint("Proves it with", cx))
+            .child(Self::choose("way", choices, self.choice, set, cx))
+            .child(Self::small(said, cx))
+            .when(self.choice == Choice::Key, |way| {
+                way.child(
+                    h_flex()
+                        .items_end()
+                        .gap_2()
+                        .child(self.field(
+                            "key file",
+                            "Private key",
+                            Some(Field::Key),
+                            Input::new(&self.fields.key),
+                            cx,
+                        ))
+                        .child(Button::new("browse").label("Browse…").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.browse(&key, "Choose a private key", window, cx);
+                            },
+                        ))),
                 )
-            });
-        let input = match chosen {
-            Some(chosen) => div()
-                .id("credential")
-                .test_support()
-                .h(theme::CONTROL_HEIGHT)
-                .flex()
-                .items_center()
-                .child(SharedString::from(chosen))
-                .into_any_element(),
-            None => Input::new(&self.fields.user).into_any_element(),
-        };
-        let label = if self.credential.is_some() {
-            "Credential"
-        } else {
-            "User"
-        };
-        h_flex()
-            .items_end()
-            .gap_2()
-            .child(self.field("user", label, Some(Field::User), input, cx))
-            .child(menu)
-            .child(
-                Button::new("manage passwords")
-                    .label("Passwords…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let _ = this.workspace.update(cx, |workspace, cx| {
-                            workspace.show_passwords(window, cx);
-                        });
-                    })),
-            )
+            })
     }
 
     fn render_fresh(&self, fresh: &Fresh, cx: &Context<Self>) -> impl IntoElement + use<> {

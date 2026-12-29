@@ -4,7 +4,6 @@
 mod bookmark;
 mod network;
 mod read;
-mod ssh;
 mod terminal;
 mod way;
 mod who;
@@ -14,17 +13,18 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
-    TestSupportExt as _, WeakEntity, Window,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
+        button::Button,
         checkbox::Checkbox,
         dialog::DialogFooter,
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        switch::Switch,
         v_flex,
     },
     div,
@@ -34,8 +34,8 @@ use rmote_core::{Address, Host, ProxyKind, Through, Way, What};
 
 use crate::{
     controls::{self, Segment},
-    motion::Entrance,
-    theme,
+    motion::{Entrance, Slider},
+    popup, theme,
     workspace::Workspace,
 };
 pub(crate) use terminal::FONTS;
@@ -49,20 +49,39 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    const ALL: [(Self, &str); 3] = [(Self::Ssh, "SSH"), (Self::Sftp, "SFTP"), (Self::Wsl, "WSL")];
+    const ALL: [(Self, IconName, &str, &str); 3] = [
+        (
+            Self::Ssh,
+            IconName::SquareTerminal,
+            "SSH",
+            "Terminal and files",
+        ),
+        (Self::Sftp, IconName::FolderOpen, "SFTP", "Only files"),
+        (
+            Self::Wsl,
+            IconName::Monitor,
+            "WSL",
+            "Linux on this computer",
+        ),
+    ];
 
     fn parts(self) -> &'static [Part] {
         match self {
-            Self::Ssh => &[Part::Ssh, Part::Terminal, Part::Network, Part::Bookmark],
-            Self::Sftp => &[Part::Ssh, Part::Network, Part::Bookmark],
-            Self::Wsl => &[Part::Terminal, Part::Bookmark],
+            Self::Ssh => &[
+                Part::Connection,
+                Part::Terminal,
+                Part::Network,
+                Part::Bookmark,
+            ],
+            Self::Sftp => &[Part::Connection, Part::Network, Part::Bookmark],
+            Self::Wsl => &[Part::Connection, Part::Terminal, Part::Bookmark],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
-    Ssh,
+    Connection,
     Terminal,
     Network,
     Bookmark,
@@ -71,12 +90,29 @@ enum Part {
 impl Part {
     fn name(self) -> &'static str {
         match self {
-            Self::Ssh => "Sign-in",
+            Self::Connection => "Connection",
             Self::Terminal => "Terminal",
             Self::Network => "Network",
-            Self::Bookmark => "Bookmark",
+            Self::Bookmark => "In the list",
         }
     }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Connection => IconName::Server,
+            Self::Terminal => IconName::SquareTerminal,
+            Self::Network => IconName::Waypoints,
+            Self::Bookmark => IconName::Bookmark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// Whoever is typed when it connects.
+    Asked,
+    User,
+    Credential,
 }
 
 /// Without the path, which has a field of its own.
@@ -104,13 +140,11 @@ enum Field {
 }
 
 impl Field {
-    /// `None` when it is always in sight.
-    fn part(self) -> Option<Part> {
+    fn part(self) -> Part {
         match self {
-            Self::Host | Self::Port | Self::User | Self::Fresh => None,
-            Self::Key => Some(Part::Ssh),
-            Self::Size | Self::Delay => Some(Part::Terminal),
-            Self::Through | Self::Proxy | Self::ProxyPort => Some(Part::Network),
+            Self::Host | Self::Port | Self::User | Self::Fresh | Self::Key => Part::Connection,
+            Self::Size | Self::Delay => Part::Terminal,
+            Self::Through | Self::Proxy | Self::ProxyPort => Part::Network,
         }
     }
 }
@@ -150,8 +184,7 @@ pub struct SessionForm {
     part: Part,
     fields: Fields,
     choice: Choice,
-    /// The user name is not asked for each time.
-    names_user: bool,
+    who: Who,
     credential: Option<u64>,
     /// A credential that is being made.
     fresh: Option<Fresh>,
@@ -159,17 +192,15 @@ pub struct SessionForm {
     proxy: Option<ProxyKind>,
     /// What is ticked or chosen. The texts in it are old.
     draft: Host,
+    /// Colours and letters that are not those of the settings.
+    has_own_look: bool,
+    shows_old: bool,
+    /// A new one goes into the list.
+    keeps: bool,
     wrong: Option<Wrong>,
+    slider: Slider,
     entrance: Entrance<Part>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// What happens to what was filled in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
-    Save,
-    SaveAndOpen,
-    Open,
 }
 
 /// `address` is already known when somebody has been there.
@@ -226,23 +257,34 @@ fn show(
     });
     let first = form.read(cx).fields.host.clone();
     let workspace = workspace.clone();
-    window.open_alert_dialog(cx, move |dialog, _, _| {
-        let (saved, left) = (form.clone(), workspace.clone());
-        let usual = if is_new { End::SaveAndOpen } else { End::Save };
-        let button = |id: &'static str, label: &'static str, end: End| {
-            let form = form.clone();
-            let button = Button::new(id).label(label);
-            let button = if end == usual {
-                button.primary()
-            } else {
-                button
-            };
-            button.on_click(move |_, window, cx| {
-                if form.update(cx, |form, cx| form.finish(end, window, cx)) {
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let (saved, left, form) = (form.clone(), workspace.clone(), form.clone());
+        let state = form.read(cx);
+        let label = match (is_new, state.kind) {
+            (false, _) => "Save",
+            (true, Kind::Wsl) => "Open",
+            (true, _) => "Connect",
+        };
+        let clicked = form.clone();
+        let done = controls::main_action(if is_new { "go" } else { "save" })
+            .label(label)
+            .on_click(move |_, window, cx| {
+                if clicked.update(cx, |form, cx| form.finish(window, cx)) {
                     window.close_dialog(cx);
                 }
-            })
-        };
+            });
+        let keeps = is_new.then(|| {
+            let form = form.clone();
+            Checkbox::new("keeps")
+                .label("Keep it in the list")
+                .checked(state.keeps)
+                .on_click(move |is_on, _, cx| {
+                    form.update(cx, |form, cx| {
+                        form.keeps = *is_on;
+                        cx.notify();
+                    });
+                })
+        });
         let cancelled = left.clone();
         dialog
             .confirm()
@@ -255,6 +297,8 @@ fn show(
             .child(form.clone())
             .footer(
                 DialogFooter::new()
+                    .children(keeps)
+                    .child(div().flex_1())
                     .child(
                         Button::new("cancel")
                             .label("Cancel")
@@ -265,15 +309,9 @@ fn show(
                                 });
                             }),
                     )
-                    .child(button("only connect", "Connect without saving", End::Open))
-                    .child(button("save", "Save", End::Save))
-                    .child(button(
-                        "save and connect",
-                        "Save and connect",
-                        End::SaveAndOpen,
-                    )),
+                    .child(done),
             )
-            .on_ok(move |_, window, cx| saved.update(cx, |form, cx| form.finish(usual, window, cx)))
+            .on_ok(move |_, window, cx| saved.update(cx, |form, cx| form.finish(window, cx)))
             .on_cancel(move |_, window, cx| {
                 left.update(cx, |workspace, cx| workspace.focus_active(window, cx));
                 true
@@ -326,6 +364,11 @@ impl SessionForm {
         let proxy_place = proxy.as_ref().map(|proxy| proxy.address.clone());
         let number = |number: Option<u16>| number.map(|it| it.to_string()).unwrap_or_default();
         let terminal = &options.terminal;
+        let has_own_look =
+            terminal.font.is_some() || terminal.size.is_some() || terminal.colors.is_some();
+        let shows_old = terminal.backspace_is_h
+            || terminal.paste_delay.is_some()
+            || terminal.kind != rmote_core::TERM;
         let log = terminal.log.as_ref().map(|path| path.display().to_string());
         let mut field = |hint: &'static str, text: String| {
             cx.new(|cx| {
@@ -407,12 +450,20 @@ impl SessionForm {
             part: kind.parts()[0],
             fields,
             choice,
-            names_user: place.user.is_some() || draft.credential.is_some(),
+            who: match (&draft.credential, &place.user) {
+                (Some(_), _) => Who::Credential,
+                (None, Some(_)) => Who::User,
+                (None, None) => Who::Asked,
+            },
             credential: draft.credential,
             fresh: None,
             proxy: proxy.map(|proxy| proxy.kind),
             draft,
+            has_own_look,
+            shows_old,
+            keeps: true,
             wrong: None,
+            slider: Slider::default(),
             entrance: Entrance::default(),
             _subscriptions: subscriptions,
         }
@@ -434,7 +485,7 @@ impl SessionForm {
     }
 
     /// Whether the dialog may close.
-    fn finish(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Somebody has begun a credential, and would lose it.
         if self.fresh.is_some() && self.kind != Kind::Wsl {
             self.fail(
@@ -454,12 +505,12 @@ impl SessionForm {
                 return false;
             }
         };
-        let before = self.before.take();
+        let (before, keeps) = (self.before.take(), self.keeps);
         let _ = self.workspace.update(cx, |workspace, cx| {
-            if end != End::Open {
+            if keeps {
                 workspace.put_host(before.as_ref(), host.clone(), cx);
             }
-            if end == End::Save {
+            if before.is_some() {
                 workspace.focus_active(window, cx);
             } else {
                 workspace.open_new(host, window, cx);
@@ -469,9 +520,9 @@ impl SessionForm {
     }
 
     fn fail(&mut self, wrong: Wrong, cx: &mut Context<Self>) {
-        if let Some(part) = wrong.0.part() {
-            self.part = part;
-        }
+        self.part = wrong.0.part();
+        // What is folded away could not be put right.
+        self.shows_old |= wrong.0 == Field::Delay;
         self.wrong = Some(wrong);
         cx.notify();
     }
@@ -542,25 +593,38 @@ impl SessionForm {
             .child(text.clone())
     }
 
-    fn tick(
+    /// A quiet word below a field.
+    fn small(text: impl Into<SharedString>, cx: &App) -> Div {
+        Self::faint(text, cx).text_size(theme::SMALL_TEXT)
+    }
+
+    /// Two or three in a row.
+    fn cards(cards: impl Iterator<Item = AnyElement>) -> Div {
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(cards.map(|card| div().flex_none().w(theme::CARD_WIDTH).child(card)))
+    }
+
+    fn switch(
         id: &'static str,
-        label: &'static str,
+        title: &'static str,
+        hint: &'static str,
         is_on: bool,
         set: impl Fn(&mut Self, bool) + 'static,
         cx: &Context<Self>,
     ) -> AnyElement {
         let form = cx.entity();
-        Checkbox::new(id)
-            .label(label)
+        let switch = Switch::new(id)
+            .accessibility_label(title)
             .checked(is_on)
             .on_click(move |is_on, _, cx| {
                 form.update(cx, |form, cx| {
                     set(form, *is_on);
-                    form.wrong = None;
                     cx.notify();
                 });
-            })
-            .into_any_element()
+            });
+        controls::setting(title, hint, switch, cx)
     }
 
     /// One of a few.
@@ -609,10 +673,28 @@ impl SessionForm {
             })
     }
 
-    fn render_main(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_connection(&self, cx: &Context<Self>) -> Div {
+        let kinds = Kind::ALL.map(|(kind, icon, label, hint)| {
+            popup::choice(label, icon, label, hint, cx)
+                .when(self.kind == kind, |button| controls::lit(button, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.become_a(kind);
+                    this.wrong = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let part = v_flex().gap_3().child(Self::cards(kinds.into_iter()));
         if self.kind == Kind::Wsl {
-            return self.render_wsl(cx).into_any_element();
+            return part.child(self.render_wsl(cx));
         }
+        let host = self.field(
+            "host",
+            "Server",
+            Some(Field::Host),
+            Input::new(&self.fields.host),
+            cx,
+        );
         let port = self.field(
             "port",
             "Port",
@@ -620,37 +702,37 @@ impl SessionForm {
             Input::new(&self.fields.port),
             cx,
         );
-        v_flex()
-            .gap_3()
-            .child(
-                Self::row()
-                    .child(self.field(
-                        "host",
-                        "Host",
-                        Some(Field::Host),
-                        Input::new(&self.fields.host),
-                        cx,
-                    ))
-                    .child(port.flex_none().w(theme::PORT_WIDTH)),
-            )
-            .child(self.render_who(cx))
-            .into_any_element()
+        part.child(
+            Self::row()
+                .child(host.child(Self::small(
+                    "An address or a name. user@server:port works too",
+                    cx,
+                )))
+                .child(port.flex_none().w(theme::PORT_WIDTH)),
+        )
+        .child(self.render_who(cx))
+        .child(self.render_road(cx))
     }
 
     fn render_parts(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let form = cx.entity();
         let parts = self.kind.parts().iter().map(|part| {
-            let (part, form) = (*part, form.clone());
-            Segment::new(part.name(), self.part == part, move |_, cx| {
-                form.update(cx, |form, cx| {
-                    form.part = part;
-                    cx.notify();
-                });
-            })
-            .named(format!("part {}", part.name()))
-            .marked(self.is_changed(part, cx))
+            let (part, form) = (*part, cx.entity());
+            controls::Page {
+                id: format!("part {}", part.name()).into(),
+                icon: part.icon(),
+                label: part.name(),
+                is_shown: self.part == part,
+                is_marked: self.is_changed(part, cx),
+                note: None,
+                pick: Box::new(move |cx| {
+                    form.update(cx, |form, cx| {
+                        form.part = part;
+                        cx.notify();
+                    });
+                }),
+            }
         });
-        controls::segments("parts", parts).wide()
+        controls::pages(&self.slider, parts, cx)
     }
 }
 
@@ -658,32 +740,37 @@ impl Render for SessionForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.entrance.update(self.part, window, cx);
         let part = match self.part {
-            Part::Ssh => self.render_ssh(cx),
+            Part::Connection => self.render_connection(cx),
             Part::Terminal => self.render_terminal(window, cx),
             Part::Network => self.render_network(cx),
             Part::Bookmark => self.render_bookmark(cx),
         };
+        // The buttons stay in sight, however small the window is.
+        let room = window.viewport_size().height - theme::DIALOG_FRAME;
         v_flex()
             .id("session form")
             .test_support()
-            .gap_4()
+            .gap_3()
             .text_sm()
-            .child(Self::choose(
-                "kind",
-                Kind::ALL,
-                self.kind,
-                Self::become_a,
+            .child(Self::small(
+                "Only the server is needed. Everything else can stay as it is",
                 cx,
             ))
-            .child(self.render_main(cx))
-            .child(self.render_road(cx))
-            .child(self.render_parts(cx))
-            .child(self.entrance.page(part))
-            .when(self.kind == Kind::Sftp, |form| {
-                form.child(Self::faint(
-                    "It opens the files of the server, without a terminal.",
-                    cx,
-                ))
-            })
+            .child(
+                h_flex()
+                    .h(theme::SESSION_HEIGHT.min(room))
+                    .items_start()
+                    .gap_5()
+                    .child(self.render_parts(cx))
+                    .child(
+                        v_flex()
+                            .id(self.part.name())
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .child(self.entrance.page(part)),
+                    ),
+            )
     }
 }

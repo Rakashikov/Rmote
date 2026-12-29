@@ -146,8 +146,9 @@ async fn the_way_is_drawn_as_it_is_typed(cx: &mut TestAppContext) {
     window.fill("through", "me@jump", cx);
     assert!(window.sees("way me@jump", cx));
     assert!(window.sees("mark Network", cx));
-    assert!(!window.sees("mark Terminal", cx) && !window.sees("mark SSH", cx));
+    assert!(!window.sees("mark Terminal", cx));
     window.click("part Terminal", cx);
+    window.click("Own", cx);
     window.click("Light", cx);
     assert!(window.sees("mark Terminal", cx));
 }
