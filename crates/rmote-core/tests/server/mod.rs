@@ -52,6 +52,8 @@ pub struct Rules {
     pub health: Option<&'static str>,
     /// What it says when RMote asks for its shell. Then it can mark its commands as well.
     pub shell: Option<&'static str>,
+    /// What the unseen shell answers, a letter for the kind before each. Without it there is no bash.
+    pub completes: Option<Completes>,
     /// Before anybody types.
     pub prompt: &'static str,
     /// How long the shell takes for the hidden line.
@@ -81,6 +83,7 @@ impl Default for Rules {
             files: None,
             health: None,
             shell: None,
+            completes: None,
             prompt: "$ ",
             thinks: Duration::ZERO,
             ignores_hooks: false,
@@ -98,6 +101,9 @@ enum Line {
     Cut,
 }
 
+/// The words, and which of them is being typed.
+pub type Completes = fn(&[String], usize) -> Vec<String>;
+
 struct Shared {
     key: Mutex<PrivateKey>,
     rules: Mutex<Rules>,
@@ -112,6 +118,10 @@ struct Shared {
     /// How often RMote has asked for the shell, and typed its hidden line.
     questions: AtomicUsize,
     hooks: AtomicUsize,
+    /// What the unseen shells were asked, and how many of them began and are still there.
+    asked: Mutex<Vec<Vec<String>>>,
+    helpers: AtomicUsize,
+    open_helpers: AtomicUsize,
     /// Where others went through here.
     ways: Mutex<Vec<String>>,
     /// What the shells were told about their windows.
@@ -145,6 +155,9 @@ impl Server {
             ways: Mutex::default(),
             questions: AtomicUsize::new(0),
             hooks: AtomicUsize::new(0),
+            asked: Mutex::default(),
+            helpers: AtomicUsize::new(0),
+            open_helpers: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
             open_shells: AtomicUsize::new(0),
         });
@@ -230,6 +243,18 @@ impl Server {
 
     pub fn questions(&self) -> usize {
         self.shared.questions.load(Ordering::SeqCst)
+    }
+
+    pub fn asked(&self) -> Vec<Vec<String>> {
+        self.shared.asked.lock().unwrap().clone()
+    }
+
+    pub fn helpers(&self) -> usize {
+        self.shared.helpers.load(Ordering::SeqCst)
+    }
+
+    pub fn open_helpers(&self) -> usize {
+        self.shared.open_helpers.load(Ordering::SeqCst)
     }
 
     pub fn hooks(&self) -> usize {
@@ -496,6 +521,21 @@ impl server::Handler for Guest {
     ) -> Result<(), Self::Error> {
         let ran = self.rules.files.as_ref().and_then(|tree| tree.run(command));
         let command = String::from_utf8_lossy(command).into_owned();
+        if command == "exec bash --norc --noprofile" {
+            self.shared.helpers.fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel)?;
+            let channel = self.channels.remove(&channel).unwrap();
+            match self.rules.completes {
+                Some(answer) => {
+                    tokio::spawn(helper(channel, self.shared.clone(), answer));
+                }
+                None => {
+                    let _ = channel.exit_status(127).await;
+                    let _ = channel.close().await;
+                }
+            }
+            return Ok(());
+        }
         // RMote asks every server how it is. That is no command of the user.
         let ran = if command == "sh" {
             let said = self.rules.health.map(|said| (0, said.as_bytes().to_vec()));
@@ -571,6 +611,59 @@ impl server::Handler for Guest {
         }
         Ok(())
     }
+}
+
+/// Plays the script that completes. A word `hangs` never gets an answer, and `late` a late one.
+async fn helper(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Completes) {
+    shared.open_helpers.fetch_add(1, Ordering::SeqCst);
+    let (mut heard, mut is_ready) = (String::new(), false);
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => heard += &String::from_utf8_lossy(&data),
+            ChannelMsg::Close | ChannelMsg::Signal { .. } => break,
+            _ => continue,
+        }
+        if !is_ready {
+            let Some(at) = heard.find("__rmote_serve; exit\n") else {
+                continue;
+            };
+            heard.drain(..at + "__rmote_serve; exit\n".len());
+            is_ready = true;
+            // What a login shell may say comes first.
+            let _ = channel
+                .data_bytes(b"hello\r\nrmote-ready\x001\0".to_vec())
+                .await;
+        }
+        while let Some(end) = heard.find('\n') {
+            let line: String = heard.drain(..=end).collect();
+            let fields: Vec<_> = line.trim().split(' ').collect();
+            let words: Vec<_> = fields[4..].iter().map(|word| plain(word)).collect();
+            shared.asked.lock().unwrap().push(words.clone());
+            if words.iter().any(|word| word == "hangs") {
+                continue;
+            }
+            if words.iter().any(|word| word == "late") {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            let said = answer(&words, fields[2].parse().unwrap());
+            let mut told = format!("#{}\0{}\0", fields[0], said.len());
+            for one in said {
+                told += &format!("{one}\0");
+            }
+            let _ = channel.data_bytes(told.into_bytes()).await;
+        }
+    }
+    shared.open_helpers.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn plain(word: &str) -> String {
+    let mut parts = word[1..].split("\\x");
+    let mut bytes = parts.next().unwrap().as_bytes().to_vec();
+    for part in parts {
+        bytes.push(u8::from_str_radix(&part[..2], 16).unwrap());
+        bytes.extend(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).unwrap()
 }
 
 /// Knows `echo`, `cd`, `fail`, `flood` and `exit`, and shows what is typed. Marks its commands when it

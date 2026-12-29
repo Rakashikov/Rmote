@@ -1,6 +1,7 @@
 //! Starts shells and talks to servers. No window, and nothing about what is on the screen.
 
 mod address;
+mod completion;
 mod confirm;
 mod editing;
 mod file_work;
@@ -28,6 +29,7 @@ mod transfers;
 mod vault;
 
 pub use address::{Address, AddressError};
+pub use completion::{Asked, Helper, Offered};
 pub use confirm::Confirmed;
 pub use editing::{Editing, Saved};
 pub use files::{FileError, Files, Inside, Item, Kind};

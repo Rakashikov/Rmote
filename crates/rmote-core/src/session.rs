@@ -29,7 +29,9 @@ use tokio::{
 
 use crate::{
     Address, Credential, Entry, Error, FileError, Files, Hop, Known, KnownHosts, Offer, Proxy,
-    Route, Said, Secret, Shell, TERM, Vault, Way, With, file_work, files,
+    Route, Said, Secret, Shell, TERM, Vault, Way, With,
+    completion::{self, Helper},
+    file_work, files,
     health::{self, Health},
     remote,
     route::{self, Line, Refusal},
@@ -251,6 +253,10 @@ enum Order {
         command: String,
         answer: oneshot::Sender<Option<Vec<u8>>>,
     },
+    /// The same.
+    Helper {
+        begun: oneshot::Sender<Option<Helper>>,
+    },
 }
 
 type Opened = (Shell, Receiver<Said>);
@@ -375,6 +381,13 @@ impl Session {
         let command = command.to_owned();
         let _ = self.orders.send(Order::Ask { command, answer });
         async move { said.await.unwrap_or(None) }
+    }
+
+    /// Somebody there who knows what a command line can go on with. `None` when there is no bash.
+    pub fn helper(&self) -> impl Future<Output = Option<Helper>> + Send + use<> {
+        let (begun, helper) = oneshot::channel();
+        let _ = self.orders.send(Order::Helper { begun });
+        async move { helper.await.unwrap_or(None) }
     }
 
     /// They wait while there is no connection.
@@ -592,7 +605,8 @@ impl Worker {
                         | Order::Shell { .. }
                         | Order::Files { .. }
                         | Order::Look { .. }
-                        | Order::Ask { .. },
+                        | Order::Ask { .. }
+                        | Order::Helper { .. },
                     ) => {}
                 }
             }
@@ -633,7 +647,8 @@ impl Worker {
                     | Order::Shell { .. }
                     | Order::Files { .. }
                     | Order::Look { .. }
-                    | Order::Ask { .. },
+                    | Order::Ask { .. }
+                    | Order::Helper { .. },
                 ) => {}
             }
         }
@@ -1102,6 +1117,14 @@ impl Worker {
                             let asking = file_work::answer(&server, command.into_bytes(), SAID);
                             let said = timeout(PATIENCE, asking).await;
                             let _ = answer.send(said.ok().and_then(Result::ok).map(|it| it.1));
+                        });
+                    }
+                    Some(Order::Helper { begun }) => {
+                        let server = Arc::downgrade(&server);
+                        let open: completion::Open =
+                            Box::new(move || Box::pin(completion::open(server.clone())));
+                        tokio::spawn(async move {
+                            let _ = begun.send(Helper::begin(open).await);
                         });
                     }
                     Some(Order::Answer(_) | Order::Reconnect) => {}

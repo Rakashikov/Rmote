@@ -16,9 +16,9 @@ use std::{
 
 use async_channel::{Receiver, TryRecvError};
 use rmote_core::{
-    Address, Agent, Answer, Credential, Entry, Keep, KnownHosts, Offer, Passwords, Policy,
-    Question, Route, Said, Secret, Session, Settings, Shell, Start, Status, Times, Vault, Way,
-    With,
+    Address, Agent, Answer, Asked, Credential, Entry, Helper, Keep, KnownHosts, Offer, Passwords,
+    Policy, Question, Route, Said, Secret, Session, Settings, Shell, Start, Status, Times, Vault,
+    Way, With,
 };
 use russh::keys::{
     Algorithm, PrivateKey, PublicKey,
@@ -1797,4 +1797,103 @@ fn a_router_does_not_know_how_it_is() {
     let mut talk = Client::friend_of(&server).connect();
     talk.password();
     assert_eq!(futures_lite::future::block_on(talk.session.health()), None);
+}
+
+fn completing(answer: server::Completes) -> Server {
+    Server::start(Rules {
+        completes: Some(answer),
+        ..Rules::default()
+    })
+}
+
+fn waits_for(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < PATIENCE, "{what} did not come");
+        std::thread::sleep(ms(10));
+    }
+}
+
+fn asked(line: &str) -> Asked {
+    let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+    Asked {
+        at: words.len() - 1,
+        words,
+        ..Asked::default()
+    }
+}
+
+fn helper(server: &Server) -> (Talk, Option<Helper>) {
+    let mut talk = Client::friend_of(server).connect();
+    talk.password();
+    talk.works();
+    let helper = futures_lite::future::block_on(talk.session.helper());
+    (talk, helper)
+}
+
+fn complete(helper: &Helper, line: &str) -> Option<Vec<String>> {
+    let said = futures_lite::future::block_on(helper.complete(asked(line)))?;
+    Some(said.into_iter().map(|one| one.text).collect())
+}
+
+#[test]
+fn a_command_line_is_completed_beside_the_terminal() {
+    let server = completing(|words, at| {
+        assert_eq!((words[0].as_str(), at), ("cat", 1));
+        ["f/etc/", "w/etc/hosts ", "wother", "w/etc/hosts"]
+            .map(str::to_owned)
+            .to_vec()
+    });
+    let (_talk, helper) = helper(&server);
+    let helper = helper.unwrap();
+    assert!(helper.has_rules());
+    // Only what goes on with the word, and each once.
+    assert_eq!(
+        complete(&helper, "cat /e").unwrap(),
+        ["/etc/", "/etc/hosts"]
+    );
+    assert_eq!(server.asked(), [["cat", "/e"]]);
+    assert_eq!(server.commands(), Vec::<String>::new());
+    drop(helper);
+    waits_for("the end of it", || server.open_helpers() == 0);
+}
+
+#[test]
+fn a_late_answer_belongs_to_nobody() {
+    let server = completing(|words, _| vec![format!("w{}x", words[1])]);
+    let (_talk, helper) = helper(&server);
+    let helper = helper.unwrap();
+    assert_eq!(complete(&helper, "a late"), None);
+    assert_eq!(complete(&helper, "a b").unwrap(), ["bx"]);
+}
+
+#[test]
+fn a_hanging_rule_ends_the_helper_and_not_the_terminal() {
+    let server = completing(|words, _| vec![format!("w{}x", words[1])]);
+    let (mut talk, helper) = helper(&server);
+    let helper = helper.unwrap();
+    for _ in 0..4 {
+        assert_eq!(complete(&helper, "a hangs"), None);
+    }
+    waits_for("the end of them", || server.open_helpers() == 0);
+    // It has begun three times anew, and never again.
+    assert_eq!(server.helpers(), 4);
+    assert_eq!(complete(&helper, "a b"), None);
+    assert_eq!(server.helpers(), 4);
+    talk.stays(ms(200));
+}
+
+#[test]
+fn a_server_without_bash_is_asked_once() {
+    let server = Server::start(Rules::default());
+    let (_talk, helper) = helper(&server);
+    assert!(helper.is_none());
+    assert_eq!(server.helpers(), 1);
+}
+
+#[test]
+fn many_answers_are_cut() {
+    let server = completing(|_, _| (0..2000).map(|ix| format!("wx{ix}")).collect());
+    let (_talk, helper) = helper(&server);
+    assert_eq!(complete(&helper.unwrap(), "a x").unwrap().len(), 300);
 }
