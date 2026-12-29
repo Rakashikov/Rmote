@@ -19,9 +19,8 @@ use rmote_core::Recent;
 use crate::{
     actions::{CloseStart, START},
     controls::{Dot, dot},
-    host_dialog,
     logo::logo,
-    theme,
+    session_dialog, theme,
     workspace::{Workspace, now},
 };
 
@@ -165,7 +164,7 @@ impl Workspace {
                 let (view, saved) = (view.clone(), saved.clone());
                 menu.item(
                     PopupMenuItem::new("Save to the List…").on_click(move |_, window, cx| {
-                        host_dialog::add(Some(saved.clone()), &view, window, cx);
+                        session_dialog::add(Some(saved.clone()), &view, window, cx);
                     }),
                 )
             })

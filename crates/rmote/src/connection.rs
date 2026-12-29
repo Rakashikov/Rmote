@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Error, FileError, Files, Host, Offer, Question, Said, Session, Settings,
-    Shell, Status, Transfer, Transfers,
+    Address, Answer, Error, FileError, Files, Host, Offer, Question, Route, Said, Session,
+    Settings, Shell, SshOptions, Start, Status, Transfer, Transfers,
 };
+use rmote_terminal::Size;
 
 use crate::{controls::Dot, transfer_list::Moved};
 
@@ -20,6 +21,7 @@ pub struct Connection {
     /// `None` while it sleeps.
     session: Option<Session>,
     settings: Settings,
+    options: SshOptions,
     status: Status,
     /// How many times it has begun to work.
     round: usize,
@@ -43,10 +45,10 @@ pub struct StatusChanged;
 impl EventEmitter<StatusChanged> for Connection {}
 
 impl Connection {
-    /// `host` is its number and its name in the list, if it is there.
+    /// `host` is what the list says of it, if it is there.
     pub fn open(
         address: Address,
-        host: Option<(u64, String)>,
+        host: Option<Host>,
         settings: Settings,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -56,11 +58,12 @@ impl Connection {
     }
 
     /// Remembered from last time. It sends nothing until the user wants it.
-    pub fn asleep(address: Address, host: Option<(u64, String)>, settings: Settings) -> Self {
-        let name = host.as_ref().map_or(&address.host, |(_, name)| name);
+    pub fn asleep(address: Address, host: Option<Host>, settings: Settings) -> Self {
+        let name = host.as_ref().map_or(&address.host, |host| &host.name);
         Self {
             name: name.clone().into(),
-            host: host.map(|(id, _)| id),
+            host: host.as_ref().map(|host| host.id),
+            options: host.map(|host| host.options.ssh).unwrap_or_default(),
             address,
             session: None,
             settings,
@@ -142,7 +145,15 @@ impl Connection {
 
     pub fn question(&self) -> Option<&Question> {
         match &self.status {
-            Status::Asks(question) => Some(question),
+            Status::Asks { question, .. } => Some(question),
+            _ => None,
+        }
+    }
+
+    /// Who asks, when it is not the server itself.
+    pub fn asked_by(&self) -> Option<SharedString> {
+        match &self.status {
+            Status::Asks { by, .. } => by.clone().map(SharedString::from),
             _ => None,
         }
     }
@@ -180,8 +191,12 @@ impl Connection {
         }
     }
 
-    /// The server was edited in the list. One that works stays where it is: programs run there.
-    pub fn adopt(&mut self, host: &Host, cx: &mut Context<Self>) {
+    pub fn options(&self) -> &SshOptions {
+        &self.options
+    }
+
+    /// The server was edited in the list, or one on the way to it. One that works stays where it is: programs run there.
+    pub fn adopt(&mut self, host: &Host, route: Route, cx: &mut Context<Self>) {
         let is_elsewhere = self.address != host.address;
         let is_busy = self.transfers.iter().any(|one| !one.state.is_over());
         // What waits for the other machine must not vanish, and must not go to this one.
@@ -192,17 +207,29 @@ impl Connection {
             return;
         }
         self.rename(&host.name, cx);
-        let is_same_way =
-            self.settings.way == host.way && self.settings.credential == host.credential;
+        if self.options != host.options.ssh {
+            self.options = host.options.ssh.clone();
+            cx.notify();
+        }
+        let before = (
+            &self.settings.way,
+            self.settings.credential,
+            &self.settings.route,
+            self.settings.compression,
+        );
+        let compression = host.options.ssh.compression;
+        let is_same_way = before == (&host.way, host.credential, &route, compression);
         if !is_elsewhere && is_same_way {
             return;
         }
-        self.settings.credential = host.credential;
         self.address = host.address.clone();
+        self.settings.credential = host.credential;
         self.settings.way = host.way.clone();
+        self.settings.route = route;
+        self.settings.compression = compression;
         match &self.session {
             Some(session) if self.works() || is_busy => {
-                session.sign_in_by(host.way.clone(), host.credential);
+                session.settle(self.settings.clone());
             }
             _ => self.sleep(cx),
         }
@@ -263,11 +290,17 @@ impl Connection {
 
     pub fn shell(
         &self,
-        columns: u16,
-        lines: u16,
+        size: Size,
+        kind: &str,
     ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
     {
-        let shell = self.session.as_ref().map(|it| it.shell(columns, lines));
+        let start = Start {
+            kind: kind.to_owned(),
+            command: self.options.command.clone(),
+            stays_open: self.options.stays_open,
+            ..Start::new(size.columns, size.lines)
+        };
+        let shell = self.session.as_ref().map(|it| it.shell(start));
         async move {
             match shell {
                 Some(shell) => shell.await,
@@ -341,7 +374,7 @@ impl Connection {
         match &self.status {
             Status::Works { .. } => self.note(),
             Status::Connecting | Status::SigningIn => "connecting".into(),
-            Status::Asks(_) => "waiting".into(),
+            Status::Asks { .. } => "waiting".into(),
             Status::Lost { .. } => "lost".into(),
             Status::Refused { .. } | Status::Closed => SharedString::default(),
         }
@@ -359,7 +392,7 @@ impl Connection {
                 0 => "<1 ms".into(),
                 time => format!("{time} ms").into(),
             },
-            Status::Asks(_) => "Waiting for you".into(),
+            Status::Asks { .. } => "Waiting for you".into(),
             Status::Lost { .. } => "No answer".into(),
             Status::Refused { .. } | Status::Closed => "Not connected".into(),
         }

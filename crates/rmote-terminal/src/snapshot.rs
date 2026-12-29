@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::words;
+
 /// In cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -109,6 +111,8 @@ pub struct Modes {
     pub alt_screen: bool,
     pub alternate_scroll: bool,
     pub reports_focus: bool,
+    /// Not the program but the user wants it: `^H` for the key that deletes a letter.
+    pub backspace_is_h: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,4 +128,11 @@ pub struct Snapshot {
     /// How many lines there are above the screen.
     pub history: usize,
     pub modes: Modes,
+}
+
+impl Snapshot {
+    /// Words such as `error` get a colour where the program gave none.
+    pub fn color_words(&mut self) {
+        self.rows.iter_mut().for_each(words::color);
+    }
 }

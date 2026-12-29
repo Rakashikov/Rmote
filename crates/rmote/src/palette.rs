@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use rmote_core::Program;
 
-use crate::{actions::Find, host_dialog, theme, workspace::Workspace};
+use crate::{actions::Find, session_dialog, theme, workspace::Workspace};
 
 #[derive(Clone)]
 enum Act {
@@ -152,7 +152,7 @@ impl Workspace {
 
 fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpui_kit::App) {
     if let Act::NewConnection = act {
-        host_dialog::add(None, view, window, cx);
+        session_dialog::add(None, view, window, cx);
         return;
     }
     view.update(cx, |this, cx| {

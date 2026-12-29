@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     point, px, rgb, rgba, size,
 };
-use rmote_core::Color;
+use rmote_core::{Color, Scheme};
 use rmote_terminal::{Colors, Ink};
 
 use crate::place::WindowPlace;
@@ -71,6 +71,8 @@ pub const WIRE_GAP: Pixels = px(5.);
 pub const LOST_HEIGHT: Pixels = px(46.);
 /// Fits a fingerprint in one line.
 pub const QUESTION_WIDTH: Pixels = px(520.);
+/// The smallest window is a little wider.
+pub const SESSION_WIDTH: Pixels = px(600.);
 pub const START_WIDTH: Pixels = px(440.);
 pub const START_LOGO: Pixels = px(84.);
 pub const RECENT_HEIGHT: Pixels = px(50.);
@@ -117,29 +119,76 @@ const INKS: [u32; 16] = [
     0xa4f0c4, 0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
 ];
 
+/// Of a terminal.
+struct Paint {
+    paper: u32,
+    text: u32,
+    inks: [u32; 16],
+    is_light: bool,
+}
+
+const SOLARIZED: [u32; 16] = [
+    0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5, 0x586e75,
+    0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0xfdf6e3,
+];
+
+const fn paint(scheme: Scheme) -> Paint {
+    match scheme {
+        Scheme::Rmote => Paint {
+            paper: BACKGROUND,
+            text: TEXT,
+            inks: INKS,
+            is_light: false,
+        },
+        Scheme::Light => Paint {
+            paper: 0xfafbfc,
+            text: 0x1b1f27,
+            inks: [
+                0x1b1f27, 0xc4392b, 0x1f8a4c, 0x9a6700, 0x3457d5, 0xa03fa8, 0x0b7a9e, 0x6b7280,
+                0x4b5261, 0xd9483a, 0x2a9d5c, 0xb07a00, 0x4a6cf0, 0xb555bd, 0x1590b8, 0x8a93a3,
+            ],
+            is_light: true,
+        },
+        Scheme::SolarizedDark => Paint {
+            paper: 0x002b36,
+            text: 0x93a1a1,
+            inks: SOLARIZED,
+            is_light: false,
+        },
+        Scheme::SolarizedLight => Paint {
+            paper: 0xfdf6e3,
+            text: 0x586e75,
+            inks: SOLARIZED,
+            is_light: true,
+        },
+    }
+}
+
 /// What programs hear when they ask for the colours.
-pub fn terminal_colors() -> Colors {
+pub fn terminal_colors(scheme: Scheme) -> Colors {
+    let paint = paint(scheme);
     let parts = |color: u32| {
         let [_, red, green, blue] = color.to_be_bytes();
         [red, green, blue]
     };
     Colors {
-        foreground: parts(TEXT),
-        background: parts(BACKGROUND),
-        palette: INKS.map(parts),
+        foreground: parts(paint.text),
+        background: parts(paint.paper),
+        palette: paint.inks.map(parts),
     }
 }
 
 /// `is_on_window` is for letters without a paper of their own: dark ones would drown in the dark
 /// background, so they are lifted. Papers, and letters on them, stay as the program wants them.
-pub fn ink(ink: Ink, is_on_window: bool) -> Hsla {
+pub fn ink(ink: Ink, is_on_window: bool, scheme: Scheme) -> Hsla {
+    let paint = paint(scheme);
     let color = match ink {
-        Ink::Foreground => return rgb(TEXT).into(),
-        Ink::Background => return rgb(BACKGROUND).into(),
+        Ink::Foreground => return rgb(paint.text).into(),
+        Ink::Background => return rgb(paint.paper).into(),
         Ink::Rgb(red, green, blue) => u32::from_be_bytes([0, red, green, blue]),
         // Black letters are grey on the window, but black paper is black.
-        Ink::Palette(0) if !is_on_window => FIELD,
-        Ink::Palette(ix @ 0..=15) => INKS[usize::from(ix)],
+        Ink::Palette(0) if !is_on_window && scheme == Scheme::Rmote => FIELD,
+        Ink::Palette(ix @ 0..=15) => paint.inks[usize::from(ix)],
         // A cube of six shades each.
         Ink::Palette(ix @ 16..=231) => {
             let ix = u32::from(ix) - 16;
@@ -152,15 +201,23 @@ pub fn ink(ink: Ink, is_on_window: bool) -> Hsla {
     if !is_on_window {
         return color;
     }
-    Hsla {
-        l: color.l.max(0.42),
-        ..color
-    }
+    // The same for light ones on a light window.
+    let l = if paint.is_light {
+        color.l.min(0.5)
+    } else {
+        color.l.max(0.42)
+    };
+    Hsla { l, ..color }
 }
 
 /// A line of the terminal, a little airier than code.
-pub fn terminal_row_height() -> Pixels {
-    px((f32::from(CODE_SIZE) * 11. / 6.).round())
+pub fn terminal_row_height(letters: Pixels) -> Pixels {
+    px((f32::from(letters) * 11. / 6.).round())
+}
+
+/// Of the letters of a terminal. Very small and very large ones would leave nothing to see.
+pub fn letter_size(wanted: Option<u16>) -> Pixels {
+    wanted.map_or(CODE_SIZE, |size| px(f32::from(size.clamp(6, 72))))
 }
 
 /// Behind selected text.
@@ -342,14 +399,17 @@ mod tests {
 
     #[test]
     fn dark_letters_can_be_read() {
-        assert!(ink(Ink::Rgb(0, 0, 80), true).l >= 0.42);
-        assert!(ink(Ink::Palette(16), true).l >= 0.42);
+        assert!(ink(Ink::Rgb(0, 0, 80), true, Scheme::Rmote).l >= 0.42);
+        assert!(ink(Ink::Palette(16), true, Scheme::Rmote).l >= 0.42);
     }
 
     #[test]
     fn papers_and_letters_on_them_stay_dark() {
-        assert!(ink(Ink::Rgb(0, 0, 80), false).l < 0.2);
-        assert!(ink(Ink::Palette(0), false).l < 0.1);
-        assert_eq!(ink(Ink::Background, true), rgb(BACKGROUND).into());
+        assert!(ink(Ink::Rgb(0, 0, 80), false, Scheme::Rmote).l < 0.2);
+        assert!(ink(Ink::Palette(0), false, Scheme::Rmote).l < 0.1);
+        assert_eq!(
+            ink(Ink::Background, true, Scheme::Rmote),
+            rgb(BACKGROUND).into()
+        );
     }
 }

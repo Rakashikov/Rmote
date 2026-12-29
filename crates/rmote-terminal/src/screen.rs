@@ -88,6 +88,11 @@ pub enum ScreenEvent {
     Title(Option<String>),
     Copy(String),
     Bell,
+    /// Where the shell is, on which computer, as the shell says.
+    Folder {
+        computer: String,
+        path: Vec<u8>,
+    },
 }
 
 /// Keeps what the terminal says until the bytes are read.
@@ -160,7 +165,15 @@ impl Screen {
                 parser.advance(&mut Limited::new(term, bytes), piece);
             });
         }
-        self.heard()
+        let folder = self.commands.folder();
+        let mut events = self.heard();
+        events.extend(folder.and_then(|address| read_folder(&address)));
+        events
+    }
+
+    /// The colours that programs hear of from now on.
+    pub fn set_colors(&mut self, colors: Colors) {
+        self.colors = colors;
     }
 
     /// A program can ask to show its picture only when it is finished. Until when at most.
@@ -286,6 +299,7 @@ impl Screen {
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
             alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
             reports_focus: mode.contains(TermMode::FOCUS_IN_OUT),
+            backspace_is_h: false,
         }
     }
 
@@ -391,6 +405,33 @@ impl Screen {
             })
             .collect()
     }
+}
+
+/// `file://computer/path`, where odd bytes are written as `%20`.
+fn read_folder(address: &[u8]) -> Option<ScreenEvent> {
+    let rest = address.strip_prefix(b"file://")?;
+    let start = rest.iter().position(|byte| *byte == b'/')?;
+    let (computer, coded) = rest.split_at(start);
+    let digit = |byte: Option<&u8>| char::from(*byte?).to_digit(16);
+    let mut path = Vec::with_capacity(coded.len());
+    let mut at = 0;
+    while let Some(byte) = coded.get(at) {
+        let two = (digit(coded.get(at + 1)), digit(coded.get(at + 2)));
+        match two {
+            (Some(high), Some(low)) if *byte == b'%' => {
+                path.push(u8::try_from(high * 16 + low).ok()?);
+                at += 3;
+            }
+            _ => {
+                path.push(*byte);
+                at += 1;
+            }
+        }
+    }
+    Some(ScreenEvent::Folder {
+        computer: String::from_utf8_lossy(computer).into_owned(),
+        path,
+    })
 }
 
 /// An expression that finds exactly this text.
@@ -606,6 +647,45 @@ mod tests {
         let runs = snapshot.rows[0].runs.iter();
         let seen: Vec<_> = runs.map(|run| (run.column, run.width)).collect();
         assert_eq!(seen, [(0, 1), (1, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn the_shell_tells_where_it_is() {
+        let events = screen().feed(b"\x1b]7;file://web-01/home/me/a%20b%2\x07$ ");
+        let wanted = ScreenEvent::Folder {
+            computer: "web-01".to_owned(),
+            path: b"/home/me/a b%2".to_vec(),
+        };
+        assert_eq!(events, [wanted]);
+        assert_eq!(screen().feed(b"\x1b]7;nonsense\x07"), []);
+    }
+
+    #[test]
+    fn words_get_a_colour_where_there_is_none() {
+        let mut screen = Screen::new(Size::new(80, 4), Colors::default());
+        screen.feed(b"2 Errors, [ok] errorless \x1b[34merror\x1b[0m WARN \x1b[1mfail\x1b[0med\r\n");
+        screen.feed("ошибка error漢".as_bytes());
+        let mut snapshot = screen.snapshot();
+        let before: Vec<_> = snapshot.rows.iter().map(Row::text).collect();
+        snapshot.color_words();
+        let after: Vec<_> = snapshot.rows.iter().map(Row::text).collect();
+        assert_eq!(before, after);
+        let colored = |row: usize| -> Vec<_> {
+            let runs = snapshot.rows[row].runs.iter();
+            let is_colored = |run: &&Run| run.style.ink != Ink::Foreground;
+            runs.filter(is_colored)
+                .map(|run| (&*run.text, run.column, run.style.ink))
+                .collect()
+        };
+        let [red, green, yellow, blue] = [1, 2, 3, 4].map(Ink::Palette);
+        let wanted = [
+            ("Errors", 2, red),
+            ("ok", 11, green),
+            ("error", 25, blue),
+            ("WARN", 31, yellow),
+        ];
+        assert_eq!(colored(0), wanted);
+        assert_eq!(colored(1), []);
     }
 
     #[test]

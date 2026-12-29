@@ -7,13 +7,10 @@ use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg}
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Error, Said,
+    Error, Said, Start,
     session::Server,
     shell::{PIECE, PIECES},
 };
-
-/// What programs may expect of the terminal. The local ones hear the same.
-const TERM: &str = "xterm-256color";
 
 enum Order {
     Write(Vec<u8>),
@@ -43,8 +40,7 @@ impl Remote {
 pub async fn open(
     server: Arc<Server>,
     name: String,
-    columns: u16,
-    lines: u16,
+    start: Start,
 ) -> Result<(Remote, Receiver<Said>), Error> {
     let failed = |reason: String| Error::NotStarted {
         name: name.clone(),
@@ -56,12 +52,21 @@ pub async fn open(
         Err(error @ russh::Error::ChannelOpenFailure(_)) => return Err(failed(error.to_string())),
         Err(_) => return Err(Error::Lost),
     };
-    let (columns, lines) = (columns.into(), lines.into());
+    let (columns, lines) = (start.columns.into(), start.lines.into());
+    let command = start.command.filter(|command| !command.trim().is_empty());
     let asked = async {
         channel
-            .request_pty(false, TERM, columns, lines, 0, 0, &[])
+            .request_pty(false, &start.kind, columns, lines, 0, 0, &[])
             .await?;
-        channel.request_shell(true).await
+        match command {
+            // On a line of its own, whatever the command ends with.
+            Some(command) if start.stays_open => {
+                let both = format!("{command}\nexec \"$SHELL\" -l");
+                channel.exec(true, both).await
+            }
+            Some(command) => channel.exec(true, command).await,
+            None => channel.request_shell(true).await,
+        }
     };
     asked.await.map_err(|_| Error::Lost)?;
     // Somebody may be greeted before the shell is confirmed.

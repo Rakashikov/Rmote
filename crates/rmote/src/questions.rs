@@ -28,7 +28,8 @@ pub fn ask(
     window: &mut Window,
     cx: &mut App,
 ) -> DialogId {
-    let name = connection.read(cx).name();
+    let name = connection.read(cx);
+    let name = name.asked_by().unwrap_or_else(|| name.name());
     let asked = Asked {
         connection: connection.clone(),
         back,

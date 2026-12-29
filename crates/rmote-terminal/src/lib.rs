@@ -4,6 +4,7 @@ mod keys;
 mod limits;
 mod screen;
 mod snapshot;
+mod words;
 
 /// The window must get its turn while output pours in, so this lock is a fair one.
 pub use alacritty_terminal::sync::FairMutex;

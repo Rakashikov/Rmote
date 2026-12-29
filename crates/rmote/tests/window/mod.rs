@@ -25,7 +25,9 @@ use rmote::{
     theme,
     workspace::Workspace,
 };
-use rmote_core::{Agent, Change, Host, Hosts, KnownHosts, Settings, Store, Times, Vault, Way};
+use rmote_core::{
+    Agent, Change, Host, Hosts, KnownHosts, Route, Settings, Store, Times, Vault, Way,
+};
 use rmote_terminal::Row;
 use russh::keys::{Algorithm, ssh_key::LineEnding};
 
@@ -94,6 +96,8 @@ impl Before {
             vault: self.vault.clone(),
             way: Way::Any,
             credential: None,
+            route: Route::default(),
+            compression: false,
         };
         let kept = Kept::read(&self.files());
         let (window, view) = cx

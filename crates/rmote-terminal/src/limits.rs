@@ -159,10 +159,17 @@ fn is_mark(letter: char) -> bool {
     unicode_width::UnicodeWidthChar::width(letter) == Some(0)
 }
 
-/// Watches for commands that do not end. The parser would keep all of them.
+/// Bytes of a folder that a shell tells. Longer ones are no paths.
+const FOLDER: usize = 8 * 1024;
+
+/// Watches for commands that do not end. The parser would keep all of them. Also hears in which
+/// folder the shell is, which the terminal itself does not know.
 #[derive(Default)]
 pub struct Commands {
     state: State,
+    /// The beginning of the command, as long as it may tell a folder.
+    said: Vec<u8>,
+    folder: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -176,6 +183,31 @@ enum State {
 }
 
 impl Commands {
+    /// The last one since somebody asked, such as `file://web-01/home/me`.
+    pub fn folder(&mut self) -> Option<Vec<u8>> {
+        self.folder.take()
+    }
+
+    fn listen(&mut self, before: usize, bytes: &[u8], is_end: bool) {
+        const SIGN: &[u8] = b"7;";
+        if before == 0 {
+            self.said.clear();
+        }
+        // Whatever is something else already is not kept.
+        let is_first = self.said.len() == before;
+        if is_first && before + bytes.len() <= FOLDER {
+            self.said.extend_from_slice(bytes);
+            let length = self.said.len().min(SIGN.len());
+            if self.said[..length] == SIGN[..length] {
+                if is_end && let Some(folder) = self.said.strip_prefix(SIGN) {
+                    self.folder = Some(folder.to_vec());
+                }
+                return;
+            }
+        }
+        self.said.clear();
+    }
+
     /// Calls `pass_on` with what is fine, in as few parts as possible.
     pub fn filter<'a>(&mut self, bytes: &'a [u8], mut pass_on: impl FnMut(&'a [u8])) {
         // What is fine and not passed on yet starts here.
@@ -204,6 +236,7 @@ impl Commands {
                     let ends = |byte: &u8| matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b);
                     let end = rest.iter().position(ends);
                     let length = end.unwrap_or(rest.len());
+                    self.listen(before, &rest[..length], end.is_some());
                     let kept = length.min(COMMAND.saturating_sub(before));
                     if kept < length {
                         if fine < at + kept {
@@ -244,6 +277,28 @@ mod tests {
         assert_eq!(filtered(&[text]), text);
         let single: Vec<&[u8]> = text.chunks(1).collect();
         assert_eq!(filtered(&single), text);
+    }
+
+    #[test]
+    fn the_folder_is_heard_however_it_is_cut() {
+        let text: &[u8] = b"a\x1b]7;file://web/home/me\x1b\\b\x1b]0;7;no\x07";
+        for size in 1..text.len() {
+            let mut commands = Commands::default();
+            for piece in text.chunks(size) {
+                commands.filter(piece, |_| {});
+            }
+            assert_eq!(
+                commands.folder().as_deref(),
+                Some(&b"file://web/home/me"[..])
+            );
+            assert_eq!(commands.folder(), None);
+        }
+        let mut commands = Commands::default();
+        commands.filter(
+            &[b"\x1b]7;", &*vec![b'x'; 2 * FOLDER], b"\x07"].concat(),
+            |_| {},
+        );
+        assert_eq!(commands.folder(), None);
     }
 
     #[test]

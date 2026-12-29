@@ -5,9 +5,11 @@ mod files;
 mod hosts;
 mod known_hosts;
 mod lock;
+mod options;
 mod passwords;
 mod remote;
 mod remote_path;
+mod route;
 mod secret;
 mod secrets;
 mod session;
@@ -22,11 +24,15 @@ pub use address::{Address, AddressError};
 pub use files::{FileError, Files, Inside, Item, Kind};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};
+pub use options::{
+    Bookmark, Hop, Network, Options, Proxy, ProxyKind, Route, Scheme, SshOptions, TERM,
+    TerminalOptions, Through, What, Wsl,
+};
 pub use passwords::{AskMaster, Credential, Keeping, Passwords, Policy, With};
 pub use remote_path::{RemotePath, safe_name, shown};
 pub use secret::Secret;
 pub use secrets::{Keep, Offer};
-pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Status, Times};
+pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Start, Status, Times};
 pub use shell::{Error, Program, Said, Shell, programs};
 pub use store::{Store, StoreError, Stored};
 pub use transfer::{Clash, Clashing, Outcome, Progress, Side, download, upload};

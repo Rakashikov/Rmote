@@ -198,6 +198,15 @@ impl FilePanel {
         self.go(folder.map_or(Goal::Home, Goal::Folder), None, window, cx);
     }
 
+    /// The terminal went there. Nobody waits for it, so it does not disturb whoever works here.
+    pub fn follow_shell(&mut self, path: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let path = RemotePath::new(path);
+        let is_there = self.heading.as_ref().or(self.path.as_ref()) == Some(&path);
+        if self.is_shown && !is_there && self.doing.is_none() {
+            self.go(Goal::Folder(path), None, window, cx);
+        }
+    }
+
     /// `pick` is a name to stand on there.
     fn go(
         &mut self,

@@ -130,7 +130,7 @@ impl Fixture {
     /// Clicks twice on the first word of the row with this text.
     fn double_click(&self, text: &str, modifiers: Modifiers, cx: &mut TestAppContext) {
         let line = self.rows(cx).iter().position(|row| row == text).unwrap();
-        let down = theme::terminal_row_height() * (line as f32 + 0.5);
+        let down = theme::terminal_row_height(theme::letter_size(None)) * (line as f32 + 0.5);
         let place = point(theme::TERMINAL_EDGE + px(12.), theme::TERMINAL_TOP + down);
         let options = ClickOptions::new()
             .with_offset(place)
@@ -564,7 +564,7 @@ async fn selecting_ends_with_the_button(cx: &mut TestAppContext) {
         .position(|row| row == "one two three");
     let y = theme::TITLE_BAR_HEIGHT
         + theme::TERMINAL_TOP
-        + theme::terminal_row_height() * (line.unwrap() as f32 + 0.5);
+        + theme::terminal_row_height(theme::letter_size(None)) * (line.unwrap() as f32 + 0.5);
     let place = |x: f32| point(px(x), y);
     window.in_window(cx, |window, cx| {
         let down = gpui_kit::MouseDownEvent {

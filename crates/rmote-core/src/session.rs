@@ -16,6 +16,7 @@ use async_channel::{Receiver, Sender};
 use russh::{
     Disconnect, Preferred,
     client::{self, DisconnectReason, Handle},
+    compression,
     keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate},
 };
 use tokio::{
@@ -27,8 +28,9 @@ use tokio::{
 };
 
 use crate::{
-    Address, Credential, Error, FileError, Files, Known, KnownHosts, Offer, Said, Secret, Shell,
-    Vault, Way, With, files, remote,
+    Address, Credential, Entry, Error, FileError, Files, Hop, Known, KnownHosts, Offer, Proxy,
+    Route, Said, Secret, Shell, TERM, Vault, Way, With, files, remote,
+    route::{self, Line, Refusal},
     secrets::Secrets,
     transfers::{self, Transfers},
 };
@@ -51,6 +53,8 @@ pub struct Settings {
     pub way: Way,
     /// The number of the one in the vault to sign in with. It counts more than the way and the name.
     pub credential: Option<u64>,
+    pub route: Route,
+    pub compression: bool,
 }
 
 /// Who keeps the keys that are unlocked already.
@@ -99,6 +103,8 @@ impl Settings {
             vault: Vault::of_the_user(),
             way: Way::Any,
             credential: None,
+            route: Route::default(),
+            compression: false,
         })
     }
 }
@@ -113,7 +119,11 @@ pub enum Status {
         answers_in: Option<Duration>,
     },
     /// Goes on with [`Session::answer`].
-    Asks(Question),
+    Asks {
+        question: Question,
+        /// Not the server itself, but one on the way there.
+        by: Option<String>,
+    },
     Lost {
         reason: String,
         /// When it tries again.
@@ -210,8 +220,7 @@ enum Order {
     Close,
     /// Is dropped without an answer when there is no connection.
     Shell {
-        columns: u16,
-        lines: u16,
+        start: Start,
         opened: oneshot::Sender<Result<Opened, Error>>,
     },
     /// The same.
@@ -221,13 +230,36 @@ enum Order {
 }
 
 type Opened = (Shell, Receiver<Said>);
-/// How to sign in, and with which credential.
-type Ways = (Way, Option<u64>);
+
+/// What runs in a terminal of a server, and how large it is.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub columns: u16,
+    pub lines: u16,
+    /// What programs may expect, such as `xterm-256color`.
+    pub kind: String,
+    /// Instead of a shell.
+    pub command: Option<String>,
+    /// A shell follows the command.
+    pub stays_open: bool,
+}
+
+impl Start {
+    pub fn new(columns: u16, lines: u16) -> Self {
+        Self {
+            columns,
+            lines,
+            kind: TERM.to_owned(),
+            command: None,
+            stays_open: false,
+        }
+    }
+}
 
 /// Ends with everything in it when it is dropped.
 pub struct Session {
     orders: mpsc::UnboundedSender<Order>,
-    way: Arc<Mutex<Ways>>,
+    wanted: Arc<Mutex<Settings>>,
     offers: Receiver<Offer>,
     transfers: Transfers,
 }
@@ -235,7 +267,7 @@ pub struct Session {
 impl Session {
     /// Never waits. The status tells how it goes.
     pub fn connect(address: Address, settings: Settings) -> (Self, Receiver<Status>) {
-        let way = Arc::new(Mutex::new((settings.way.clone(), settings.credential)));
+        let wanted = Arc::new(Mutex::new(settings.clone()));
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
         let (offering, offers) = async_channel::unbounded();
@@ -243,20 +275,15 @@ impl Session {
         match net() {
             Some(net) => {
                 let worker = Worker {
-                    user: address.user.clone().unwrap_or_default(),
-                    address,
-                    typed: None,
-                    last: None,
-                    credential: None,
-                    secrets: Secrets::new(settings.vault.clone(), offering),
-                    all: (settings.keys.clone(), settings.agent.clone()),
-                    way: way.clone(),
+                    me: Me::new(address, &settings.vault, &offering),
+                    by: None,
+                    hops: Vec::new(),
+                    gate: None,
+                    offering,
+                    wanted: wanted.clone(),
                     settings,
                     orders: ordered,
                     told,
-                    late: None,
-                    given: None,
-                    passed: 0,
                     transfers: transfers.shared(),
                 };
                 net.spawn(worker.run());
@@ -268,7 +295,7 @@ impl Session {
         }
         let this = Self {
             orders,
-            way,
+            wanted,
             offers,
             transfers,
         };
@@ -276,8 +303,8 @@ impl Session {
     }
 
     /// From the next time on. What is there now stays.
-    pub fn sign_in_by(&self, way: Way, credential: Option<u64>) {
-        *self.way.lock().unwrap_or_else(PoisonError::into_inner) = (way, credential);
+    pub fn settle(&self, settings: Settings) {
+        *self.wanted.lock().unwrap_or_else(PoisonError::into_inner) = settings;
     }
 
     /// What the user may want to remember. One listener gets each of them.
@@ -297,15 +324,10 @@ impl Session {
     /// One more terminal in this connection. Only when it works.
     pub fn shell(
         &self,
-        columns: u16,
-        lines: u16,
+        start: Start,
     ) -> impl Future<Output = Result<Opened, Error>> + Send + use<> {
         let (opened, answer) = oneshot::channel();
-        let _ = self.orders.send(Order::Shell {
-            columns,
-            lines,
-            opened,
-        });
+        let _ = self.orders.send(Order::Shell { start, opened });
         async move { answer.await.unwrap_or(Err(Error::Lost)) }
     }
 
@@ -358,27 +380,80 @@ pub(crate) enum Stop {
 
 pub(crate) type Server = Handle<Ears>;
 
-pub(crate) struct Worker {
+/// What there is to know about one server while signing in there. Those in between have their own.
+pub(crate) struct Me {
     pub(crate) address: Address,
     pub(crate) user: String,
-    pub(crate) settings: Settings,
+    pub(crate) way: Way,
+    pub(crate) keys: Vec<PathBuf>,
+    pub(crate) agent: Agent,
     pub(crate) secrets: Secrets,
     /// Who signs in, if the user had to say it. Stays as long as the connection comes back.
     pub(crate) typed: Option<String>,
     /// The one before.
     pub(crate) last: Option<String>,
     pub(crate) credential: Option<Credential>,
-    way: Arc<Mutex<Ways>>,
-    /// Every key and the agent, whether the way uses them or not.
-    all: (Vec<PathBuf>, Agent),
-    orders: mpsc::UnboundedReceiver<Order>,
-    told: Sender<Status>,
     /// Given when the server had already hung up. The next connection uses it.
     late: Option<(Question, Answer)>,
     /// The last answer, until the server has said something to it.
     pub(crate) given: Option<(Question, Answer)>,
     /// How many keys earlier connections have tried. A server takes only a few in each.
     pub(crate) passed: usize,
+}
+
+impl Me {
+    fn new(address: Address, vault: &Vault, offering: &Sender<Offer>) -> Self {
+        Self {
+            user: address.user.clone().unwrap_or_default(),
+            address,
+            way: Way::Any,
+            keys: Vec::new(),
+            agent: Agent::None,
+            secrets: Secrets::new(vault.clone(), offering.clone()),
+            typed: None,
+            last: None,
+            credential: None,
+            late: None,
+            given: None,
+            passed: 0,
+        }
+    }
+
+    /// The next attempt is a wish of the user.
+    fn begin_anew(&mut self) {
+        self.last = self.typed.take().or(self.last.take());
+        self.secrets.begin_anew();
+    }
+}
+
+/// A server on the way.
+struct Passage {
+    hop: Hop,
+    me: Me,
+    line: Option<(Arc<Server>, oneshot::Receiver<Loss>)>,
+}
+
+/// The proxy, and its password as long as one attempt goes on.
+struct Gate {
+    proxy: Proxy,
+    me: Me,
+    secret: Option<Secret>,
+}
+
+pub(crate) struct Worker {
+    /// The server that is spoken to now: the last one, or one on the way.
+    pub(crate) me: Me,
+    /// The name of the one on the way.
+    by: Option<String>,
+    /// The nearest first.
+    hops: Vec<Passage>,
+    gate: Option<Gate>,
+    pub(crate) settings: Settings,
+    /// Counts from the next attempt on.
+    wanted: Arc<Mutex<Settings>>,
+    offering: Sender<Offer>,
+    orders: mpsc::UnboundedReceiver<Order>,
+    told: Sender<Status>,
     transfers: Arc<transfers::Shared>,
 }
 
@@ -399,8 +474,13 @@ impl Worker {
                 Err(stop) => stop,
             };
             if !matches!(stop, Stop::Again) {
-                self.late = None;
-                self.passed = 0;
+                for me in self.everybody() {
+                    me.late = None;
+                    me.passed = 0;
+                }
+                if let Some(gate) = &mut self.gate {
+                    gate.secret = None;
+                }
             }
             let next = match stop {
                 Stop::Again => continue,
@@ -429,10 +509,20 @@ impl Worker {
         }
     }
 
-    /// The next attempt is a wish of the user.
+    fn everybody(&mut self) -> impl Iterator<Item = &mut Me> {
+        let hops = self.hops.iter_mut().map(|passage| &mut passage.me);
+        let gate = self.gate.iter_mut().map(|gate| &mut gate.me);
+        hops.chain(gate).chain([&mut self.me])
+    }
+
     fn begin_anew(&mut self) {
-        self.last = self.typed.take().or(self.last.take());
-        self.secrets.begin_anew();
+        for me in self.everybody() {
+            me.begin_anew();
+        }
+        // Without the last one there is no use for those on the way.
+        for passage in &mut self.hops {
+            passage.line = None;
+        }
     }
 
     pub(crate) fn tell(&self, status: Status) {
@@ -483,7 +573,10 @@ impl Worker {
     }
 
     async fn ask(&mut self, question: &Question) -> Result<Answer, Stop> {
-        self.tell(Status::Asks(question.clone()));
+        self.tell(Status::Asks {
+            question: question.clone(),
+            by: self.by.clone(),
+        });
         loop {
             match self.orders.recv().await {
                 None | Some(Order::Close | Order::Answer(Answer::Cancel)) => {
@@ -496,7 +589,8 @@ impl Worker {
     }
 
     pub(crate) fn has_late(&self, question: &Question) -> bool {
-        self.late
+        self.me
+            .late
             .as_ref()
             .is_some_and(|(asked, _)| asked.is_like(question))
     }
@@ -505,31 +599,29 @@ impl Worker {
     /// connection, once.
     pub(crate) async fn ask_beside(
         &mut self,
-        server: &Server,
+        server: Option<&Server>,
         question: Question,
     ) -> Result<Answer, Stop> {
-        self.given = None;
-        if let Some((_, answer)) = self.late.take_if(|(asked, _)| asked.is_like(&question)) {
+        self.me.given = None;
+        if let Some((_, answer)) = self.me.late.take_if(|(asked, _)| asked.is_like(&question)) {
             return Ok(answer);
         }
         let answer = self.ask(&question).await?;
-        if server.is_closed() {
-            self.late = Some((question, answer));
+        if server.is_some_and(Server::is_closed) {
+            self.me.late = Some((question, answer));
             return Err(Stop::Again);
         }
-        self.tell(Status::SigningIn);
-        self.given = Some((question, answer.clone()));
+        self.tell(match server {
+            Some(_) => Status::SigningIn,
+            None => Status::Connecting,
+        });
+        self.me.given = Some((question, answer.clone()));
         Ok(answer)
     }
 
     /// Whoever wants only one of them gets only that.
-    async fn choose_way(&mut self) -> Result<(), Stop> {
-        let ways = {
-            let ways = self.way.lock().unwrap_or_else(PoisonError::into_inner);
-            ways.clone()
-        };
-        let (mut way, credential) = ways;
-        self.credential = match credential {
+    async fn choose_way(&mut self, mut way: Way, credential: Option<u64>) -> Result<(), Stop> {
+        self.me.credential = match credential {
             // Looked up every time: the user may have changed it.
             Some(id) => {
                 let vault = self.settings.vault.clone();
@@ -541,7 +633,7 @@ impl Worker {
             }
             None => None,
         };
-        match &self.credential {
+        match &self.me.credential {
             Some(Credential {
                 with: With::Key(file),
                 ..
@@ -549,36 +641,126 @@ impl Worker {
             Some(_) => way = Way::Password,
             None => {}
         }
-        if way != self.settings.way {
-            self.passed = 0;
-            self.late = None;
+        if way != self.me.way {
+            self.me.passed = 0;
+            self.me.late = None;
         }
-        let (mut keys, mut agent) = self.all.clone();
+        let (mut keys, mut agent) = (self.settings.keys.clone(), self.settings.agent.clone());
         match &way {
             Way::Any => {}
             Way::Key(file) => (keys, agent) = (vec![file.clone()], Agent::None),
             Way::Agent => keys.clear(),
             Way::Password => (keys, agent) = (Vec::new(), Agent::None),
         }
-        self.settings.keys = keys;
-        self.settings.agent = agent;
-        self.settings.way = way;
+        self.me.keys = keys;
+        self.me.agent = agent;
+        self.me.way = way;
         Ok(())
     }
 
+    /// Takes over what the user has changed since the last attempt.
+    fn look_at_wishes(&mut self) {
+        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        self.settings.clone_from(&wanted);
+        drop(wanted);
+        let (vault, offering) = (&self.settings.vault, &self.offering);
+        let hops = &self.settings.route.hops;
+        if !self.hops.iter().map(|passage| &passage.hop).eq(hops) {
+            let passage = |hop: &Hop| Passage {
+                hop: hop.clone(),
+                me: Me::new(hop.address.clone(), vault, offering),
+                line: None,
+            };
+            self.hops = hops.iter().map(passage).collect();
+        }
+        let proxy = self.settings.route.proxy.as_ref();
+        if self.gate.as_ref().map(|gate| &gate.proxy) != proxy {
+            self.gate = proxy.map(|proxy| Gate {
+                proxy: proxy.clone(),
+                me: Me::new(proxy.address.clone(), vault, offering),
+                secret: None,
+            });
+            for passage in &mut self.hops {
+                passage.line = None;
+            }
+        }
+        // Behind one that is gone there is nothing any more.
+        let mut is_open = true;
+        for passage in &mut self.hops {
+            let line = passage.line.take();
+            passage.line = line.filter(|(server, _)| is_open && !server.is_closed());
+            is_open = passage.line.is_some();
+        }
+    }
+
+    /// All the way: first to those in between, as far as they are not there still.
     async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
         self.tell(Status::Connecting);
-        self.choose_way().await?;
-        let (mut server, mut lost) = self.open().await?;
+        self.look_at_wishes();
+        if let Some(problem) = &self.settings.route.problem {
+            return Err(Stop::Refused(problem.clone()));
+        }
+        let mut before = None;
+        for ix in 0..self.hops.len() {
+            if self.hops[ix].line.is_none() {
+                let hop = self.hops[ix].hop.clone();
+                self.by = Some(hop.name);
+                std::mem::swap(&mut self.me, &mut self.hops[ix].me);
+                let done = self.arrive(before, hop.way, hop.credential).await;
+                std::mem::swap(&mut self.me, &mut self.hops[ix].me);
+                self.by = None;
+                let (server, lost) = match done {
+                    Ok(done) => done,
+                    Err(stop) => return Err(self.blame(stop).await),
+                };
+                self.hops[ix].line = Some((Arc::new(server), lost));
+                self.tell(Status::Connecting);
+            }
+            let Passage { hop, line, .. } = &self.hops[ix];
+            let line = line.as_ref();
+            before = line.map(|(server, _)| (hop.name.clone(), server.clone()));
+        }
+        let (way, credential) = (self.settings.way.clone(), self.settings.credential);
+        match self.arrive(before, way, credential).await {
+            Ok(done) => Ok(done),
+            Err(stop) => Err(self.blame(stop).await),
+        }
+    }
+
+    /// When one on the way is gone, everything behind it seems to be gone.
+    async fn blame(&mut self, stop: Stop) -> Stop {
+        let Stop::Failed(reason) = stop else {
+            return stop;
+        };
+        for passage in &mut self.hops {
+            if let Some((_, lost)) = &mut passage.line
+                && let Ok(loss) = timeout(GONE, lost).await
+            {
+                passage.line = None;
+                let gone = || format!("{} closed the connection", passage.hop.name);
+                return Stop::Failed(loss.map_or_else(|_| gone(), |loss| loss.reason));
+            }
+        }
+        Stop::Failed(reason)
+    }
+
+    async fn arrive(
+        &mut self,
+        before: Option<(String, Arc<Server>)>,
+        way: Way,
+        credential: Option<u64>,
+    ) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
+        self.choose_way(way, credential).await?;
+        let (mut server, mut lost) = self.open(before).await?;
         self.tell(Status::SigningIn);
         let result = self.sign_in(&mut server).await;
-        let given = self.given.take();
+        let given = self.me.given.take();
         if let Err(stop) = result {
             return Err(self.why(stop, given, &mut lost).await);
         }
-        self.late = None;
-        self.passed = 0;
-        self.secrets.settle().await;
+        self.me.late = None;
+        self.me.passed = 0;
+        self.me.secrets.settle().await;
         Ok((server, lost))
     }
 
@@ -598,7 +780,7 @@ impl Worker {
             // It may have been gone before the answer came. An answer that was kept already has
             // had its second chance.
             Ok(_) if given.is_some() => {
-                self.late = given;
+                self.me.late = given;
                 Stop::Again
             }
             Ok(Ok(Loss { reason, .. })) => Stop::Failed(reason),
@@ -607,8 +789,11 @@ impl Worker {
     }
 
     /// Gets as far as the key of the server, and no further if it is not the right one.
-    async fn open(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
-        let Address { host, port, .. } = self.address.clone();
+    async fn open(
+        &mut self,
+        before: Option<(String, Arc<Server>)>,
+    ) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
+        let Address { host, port, .. } = self.me.address.clone();
         let known_hosts = self.settings.known_hosts.clone();
         let kinds = {
             let (known_hosts, host) = (known_hosts.clone(), host.clone());
@@ -618,6 +803,15 @@ impl Worker {
         let kinds = kinds.map_err(|error| Stop::Refused(unreadable(&error)))?;
         let mut config = client::Config::default();
         config.preferred = preferred(&kinds);
+        config.preferred.compression = Cow::Borrowed(if self.settings.compression {
+            &[
+                compression::ZLIB_LEGACY,
+                compression::ZLIB,
+                compression::NONE,
+            ]
+        } else {
+            &[compression::NONE]
+        });
         config.keepalive_interval = Some(self.settings.times.alive);
         config.keepalive_max = UNANSWERED;
         config.nodelay = true;
@@ -635,7 +829,33 @@ impl Worker {
             shown: shown.clone(),
             lost: Some(lost),
         };
+        let way: Option<Box<dyn Line>> = match (before, self.gate.take()) {
+            (Some((name, before)), gate) => {
+                self.gate = gate;
+                let opening = before.channel_open_direct_tcpip(&*host, port.into(), "127.0.0.1", 0);
+                let opening = timeout(self.settings.times.connect, opening);
+                match self.unless_closed(opening).await? {
+                    Ok(Ok(channel)) => Some(Box::new(channel.into_stream())),
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
+                        return Err(Stop::Failed(format!("{name} does not reach {host}")));
+                    }
+                    Ok(Err(error)) => return Err(Stop::Failed(self.words(&error))),
+                    Err(_) => {
+                        return Err(Stop::Failed(format!("{host} did not answer in time")));
+                    }
+                }
+            }
+            (None, Some(gate)) => {
+                let (gate, stream) = self.pass(gate, &host, port).await;
+                self.gate = Some(gate);
+                Some(Box::new(stream?))
+            }
+            (None, None) => None,
+        };
         let connecting = timeout(self.settings.times.connect, async {
+            if let Some(way) = way {
+                return client::connect_stream(config, way, ears).await;
+            }
             let stream = TcpStream::connect((host.as_str(), port)).await?;
             stream.set_nodelay(true)?;
             client::connect_stream(config, stream, ears).await
@@ -647,6 +867,71 @@ impl Worker {
             (_, Some(shown)) => Err(self.judge(shown).await),
             (Ok(Err(error)), None) => Err(Stop::Failed(self.words(&error))),
             (Err(_), None) => Err(Stop::Failed(format!("{host} did not answer in time"))),
+        }
+    }
+
+    /// Through the proxy. It may want a password of its own.
+    async fn pass(
+        &mut self,
+        mut gate: Gate,
+        host: &str,
+        port: u16,
+    ) -> (Gate, Result<TcpStream, Stop>) {
+        let by = self.by.replace(gate.proxy.address.host.clone());
+        std::mem::swap(&mut self.me, &mut gate.me);
+        let passed = self.pass_as_guest(&gate.proxy, &mut gate.secret, host, port);
+        let passed = passed.await;
+        std::mem::swap(&mut self.me, &mut gate.me);
+        self.by = by;
+        (gate, passed)
+    }
+
+    async fn pass_as_guest(
+        &mut self,
+        proxy: &Proxy,
+        kept: &mut Option<Secret>,
+        host: &str,
+        port: u16,
+    ) -> Result<TcpStream, Stop> {
+        let name = &proxy.address.host;
+        let entry = Entry::password(&proxy.address);
+        let mut is_again = false;
+        loop {
+            if let (Some(user), None) = (&proxy.address.user, &kept) {
+                let was_kept = self.me.secrets.is_wrong(&entry);
+                let question = Question::Password {
+                    user: user.clone(),
+                    is_again: is_again && !was_kept,
+                    was_kept,
+                };
+                *kept = Some(self.secret(None, &entry, question).await?);
+            }
+            let reaching = route::reach(proxy, kept.as_ref(), host, port);
+            let reaching = timeout(self.settings.times.connect, reaching);
+            return match self.unless_closed(reaching).await? {
+                Ok(Ok(stream)) => {
+                    self.me.secrets.settle().await;
+                    Ok(stream)
+                }
+                Ok(Err(Refusal::Login)) if kept.take().is_some() => {
+                    self.me.secrets.was_wrong();
+                    is_again = true;
+                    continue;
+                }
+                Ok(Err(Refusal::Login)) => Err(Stop::Refused(format!(
+                    "The proxy {name} wants a user name and a password"
+                ))),
+                Ok(Err(Refusal::Says(said))) => Err(Stop::Failed(format!(
+                    "The proxy {name} does not help: {said}"
+                ))),
+                Ok(Err(Refusal::Failed(error))) => {
+                    let said = words(&error.into(), name, proxy.address.port);
+                    Err(Stop::Failed(format!("Proxy: {said}")))
+                }
+                Err(_) => Err(Stop::Failed(format!(
+                    "The proxy {name} did not answer in time"
+                ))),
+            };
         }
     }
 
@@ -666,7 +951,7 @@ impl Worker {
             Ok(Known::Revoked) => {
                 return Stop::Refused(format!(
                     "The key of {} was revoked in known_hosts",
-                    self.address.host
+                    self.me.address.host
                 ));
             }
             // Is not kept, or the connection would have gone on.
@@ -674,13 +959,13 @@ impl Worker {
             Err(reason) => return Stop::Refused(reason),
         };
         // It was meant for the server with the other key.
-        self.late = None;
+        self.me.late = None;
         match self.ask(&question).await {
             Ok(Answer::Trust) => {}
             Ok(_) => return Stop::Closed,
             Err(stop) => return stop,
         }
-        let Address { host, port, .. } = self.address.clone();
+        let Address { host, port, .. } = self.me.address.clone();
         let known_hosts = self.settings.known_hosts.clone();
         let written = aside(move || {
             if is_new {
@@ -710,8 +995,9 @@ impl Worker {
         loop {
             tokio::select! {
                 reason = &mut lost => {
-                    let gone = || format!("{} closed the connection", self.address.host);
-                    return Stop::Failed(reason.map_or_else(|_| gone(), |loss| loss.reason));
+                    let gone = || format!("{} closed the connection", self.me.address.host);
+                    let reason = reason.map_or_else(|_| gone(), |loss| loss.reason);
+                    return self.blame(Stop::Failed(reason)).await;
                 }
                 Some(time) = times.recv() => {
                     self.tell(Status::Works { answers_in: Some(time) });
@@ -726,11 +1012,11 @@ impl Worker {
                         let _ = timeout(Duration::from_secs(1), bye).await;
                         return Stop::Closed;
                     }
-                    Some(Order::Shell { columns, lines, opened }) => {
-                        let (server, name) = (server.clone(), self.address.host.clone());
+                    Some(Order::Shell { start, opened }) => {
+                        let (server, name) = (server.clone(), self.me.address.host.clone());
                         // The server may take its time. The session goes on meanwhile.
                         tokio::spawn(async move {
-                            let open = remote::open(server, name, columns, lines).await;
+                            let open = remote::open(server, name, start).await;
                             let open = open.map(|(remote, said)| (Shell::from(remote), said));
                             let _ = opened.send(open);
                         });
@@ -749,7 +1035,7 @@ impl Worker {
     }
 
     pub(crate) fn words(&self, error: &russh::Error) -> String {
-        words(error, &self.address.host, self.address.port)
+        words(error, &self.me.address.host, self.me.address.port)
     }
 }
 

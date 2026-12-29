@@ -17,7 +17,8 @@ use std::{
 use async_channel::{Receiver, TryRecvError};
 use rmote_core::{
     Address, Agent, Answer, Credential, Entry, Keep, KnownHosts, Offer, Passwords, Policy,
-    Question, Said, Secret, Session, Settings, Shell, Status, Times, Vault, Way, With,
+    Question, Route, Said, Secret, Session, Settings, Shell, Start, Status, Times, Vault, Way,
+    With,
 };
 use russh::keys::{
     Algorithm, PrivateKey, PublicKey,
@@ -62,6 +63,8 @@ impl Client {
                 vault: Vault::in_memory(),
                 way: Way::Any,
                 credential: None,
+                route: Route::default(),
+                compression: false,
             },
             folder,
             address: Address {
@@ -148,14 +151,14 @@ impl Talk {
             if is_it(&status) {
                 return status;
             }
-            let is_end = matches!(status, Status::Refused { .. } | Status::Asks(_));
+            let is_end = matches!(status, Status::Refused { .. } | Status::Asks { .. });
             assert!(!is_end, "{what} did not come: {:#?}", self.seen);
         }
     }
 
     fn question(&mut self) -> Question {
-        match self.until("a question", |status| matches!(status, Status::Asks(_))) {
-            Status::Asks(question) => question,
+        match self.until("a question", |status| matches!(status, Status::Asks { .. })) {
+            Status::Asks { question, .. } => question,
             _ => unreachable!(),
         }
     }
@@ -330,7 +333,7 @@ fn too_many_wrong_passwords_end_it() {
     let mut answers = 0;
     loop {
         match talk.next() {
-            Status::Asks(_) => talk.says("wrong"),
+            Status::Asks { .. } => talk.says("wrong"),
             Status::Refused { .. } => break,
             _ => continue,
         }
@@ -651,7 +654,7 @@ fn a_shell_that_was_just_opening_is_lost_and_not_refused() {
     server.hang_up();
     talk.lost();
     talk.works();
-    let shell = talk.session.shell(80, 24);
+    let shell = talk.session.shell(Start::new(80, 24));
     wait_for("the shell", || {
         server.offers().contains(&"shell".to_owned())
     });
@@ -696,7 +699,7 @@ fn an_agent_signs_in() {
 /// What nobody was asked for.
 fn only_wants(talk: &mut Talk) {
     talk.works();
-    let is_question = |status: &Status| matches!(status, Status::Asks(_));
+    let is_question = |status: &Status| matches!(status, Status::Asks { .. });
     assert!(!talk.seen.iter().any(is_question), "{:#?}", talk.seen);
 }
 
@@ -1429,7 +1432,8 @@ struct Open {
 
 impl Open {
     fn at(talk: &Talk) -> Self {
-        let (shell, said) = futures_lite::future::block_on(talk.session.shell(80, 24)).unwrap();
+        let (shell, said) =
+            futures_lite::future::block_on(talk.session.shell(Start::new(80, 24))).unwrap();
         Self {
             shell,
             said,
@@ -1581,7 +1585,7 @@ fn a_broken_connection_says_lost() {
     server.hang_up();
     assert_eq!(open.end(), Said::Lost);
     talk.lost();
-    assert!(futures_lite::future::block_on(talk.session.shell(80, 24)).is_err());
+    assert!(futures_lite::future::block_on(talk.session.shell(Start::new(80, 24))).is_err());
     talk.works();
     Open::at(&talk).until("$ ");
 }
@@ -1631,4 +1635,64 @@ fn a_password_refused_within_one_exchange_is_not_remembered() {
     talk.says("right");
     talk.works();
     only_wants(&mut client.connect());
+}
+
+// What a server starts.
+
+fn all_of(said: &Receiver<Said>) -> String {
+    let mut all = String::new();
+    while let Ok(said) = futures_lite::future::block_on(said.recv()) {
+        match said {
+            Said::Bytes(bytes) => all.push_str(&String::from_utf8_lossy(&bytes)),
+            _ => break,
+        }
+    }
+    all
+}
+
+#[test]
+fn a_command_runs_instead_of_a_shell() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server);
+    let mut talk = client.connect();
+    talk.password();
+    let mut start = Start::new(80, 24);
+    start.kind = "vt100".to_owned();
+    start.command = Some("top -b # once".to_owned());
+    let run = |start: &Start| {
+        let shell = talk.session.shell(start.clone());
+        let (_shell, said) = futures_lite::future::block_on(shell).unwrap();
+        all_of(&said)
+    };
+    assert_eq!(run(&start), "ran top -b # once\r\n");
+    start.stays_open = true;
+    run(&start);
+    let after = "top -b # once\nexec \"$SHELL\" -l";
+    assert_eq!(server.commands(), ["top -b # once", after]);
+    assert_eq!(server.sizes()[0], "vt100 80x24");
+    // Nothing is no command.
+    start.command = Some("  ".to_owned());
+    let shell = talk.session.shell(start);
+    let _shell = futures_lite::future::block_on(shell).unwrap();
+    assert_eq!(server.commands().len(), 2);
+}
+
+#[test]
+fn words_are_pressed_together_only_on_wish() {
+    let server = Server::start(Rules {
+        only_compressed: true,
+        ..Rules::default()
+    });
+    let mut client = Client::friend_of(&server);
+    assert!(client.connect().refused().contains("too old or too new"));
+    client.settings.compression = true;
+    let mut talk = client.connect();
+    talk.password();
+    let shell = talk.session.shell(Start::new(80, 24));
+    let (shell, said) = futures_lite::future::block_on(shell).unwrap();
+    let long = "0123456789".repeat(500);
+    shell
+        .write(format!("echo {long}\rexit 0\r").into_bytes())
+        .unwrap();
+    assert!(all_of(&said).contains(&format!("\r\n{long}\r\n")));
 }

@@ -50,6 +50,10 @@ pub struct Rules {
     pub files: Option<sftp::Tree>,
     /// Never says whether there are files.
     pub holds_files: bool,
+    /// Where it lets others go on to.
+    pub leads_on: bool,
+    /// Speaks to nobody who does not press his words together.
+    pub only_compressed: bool,
 }
 
 impl Default for Rules {
@@ -66,6 +70,8 @@ impl Default for Rules {
             asks_on: false,
             files: None,
             holds_files: false,
+            leads_on: true,
+            only_compressed: false,
         }
     }
 }
@@ -86,6 +92,10 @@ struct Shared {
     is_away: AtomicBool,
     /// Bytes that a shell has got rid of.
     sent: AtomicUsize,
+    /// What was started instead of a shell.
+    commands: Mutex<Vec<String>>,
+    /// Where others went through here.
+    ways: Mutex<Vec<String>>,
     /// What the shells were told about their windows.
     sizes: Mutex<Vec<String>>,
     line: Mutex<watch::Sender<Line>>,
@@ -113,6 +123,8 @@ impl Server {
             is_away: AtomicBool::new(false),
             sent: AtomicUsize::new(0),
             sizes: Mutex::default(),
+            commands: Mutex::default(),
+            ways: Mutex::default(),
             line: Mutex::new(watch::channel(Line::Flows).0),
             open_shells: AtomicUsize::new(0),
         });
@@ -192,6 +204,14 @@ impl Server {
         self.shared.sizes.lock().unwrap().clone()
     }
 
+    pub fn commands(&self) -> Vec<String> {
+        self.shared.commands.lock().unwrap().clone()
+    }
+
+    pub fn ways(&self) -> Vec<String> {
+        self.shared.ways.lock().unwrap().clone()
+    }
+
     pub fn open_shells(&self) -> usize {
         self.shared.open_shells.load(Ordering::SeqCst)
     }
@@ -234,6 +254,9 @@ async fn serve(stream: TcpStream, mut line: watch::Receiver<Line>, shared: Arc<S
     config.keys = vec![shared.key.lock().unwrap().clone()];
     config.methods = methods;
     config.max_auth_attempts = rules.tries;
+    if rules.only_compressed {
+        config.preferred.compression = vec![russh::compression::ZLIB_LEGACY].into();
+    }
     config.auth_rejection_time = Duration::from_millis(1);
     let (mut near, far) = tokio::io::duplex(64 * 1024);
     let guest = Guest {
@@ -437,6 +460,59 @@ impl server::Handler for Guest {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(command).into_owned();
+        self.shared.commands.lock().unwrap().push(command.clone());
+        session.channel_success(channel)?;
+        if let Some(channel) = self.channels.remove(&channel) {
+            tokio::spawn(async move {
+                let said = format!("ran {command}\r\n");
+                let _ = channel.data_bytes(said.into_bytes()).await;
+                let _ = channel.exit_status(0).await;
+                let _ = channel.close().await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shared
+            .ways
+            .lock()
+            .unwrap()
+            .push(format!("{host}:{port}"));
+        let port = u16::try_from(port).unwrap();
+        // Every name leads to this computer.
+        let there = match self.rules.leads_on {
+            true => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok(),
+            false => None,
+        };
+        let Some(mut there) = there else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut there).await;
+        });
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel: ChannelId,
@@ -478,6 +554,8 @@ async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>) {
             let mut answer = "\r\n".to_owned();
             if let Some(text) = line.strip_prefix("echo ") {
                 answer += &format!("{text}\r\n");
+            } else if let Some(folder) = line.strip_prefix("cd ") {
+                answer += &format!("\x1b]7;file://{folder}\x07");
             } else if let Some(code) = line.strip_prefix("exit ") {
                 let _ = channel.data_bytes(b"\r\nlast words\r\n".to_vec()).await;
                 let _ = channel.exit_status(code.parse().unwrap()).await;

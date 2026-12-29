@@ -47,8 +47,8 @@ enum Candidate {
 
 impl Worker {
     pub(crate) async fn sign_in(&mut self, server: &mut Server) -> Result<(), Stop> {
-        self.secrets.begin();
-        if let Way::Key(file) = &self.settings.way {
+        self.me.secrets.begin();
+        if let Way::Key(file) = &self.me.way {
             let file = file.clone();
             let is_there = aside(move || Ok(file.is_file()));
             if !self.unless_closed(is_there).await?.unwrap_or(false) {
@@ -56,7 +56,7 @@ impl Worker {
             }
         }
         let user = self.who(server).await?;
-        self.user.clone_from(&user);
+        self.me.user.clone_from(&user);
         let asked = server.authenticate_none(&user);
         let asked = self.unless_closed(asked).await?;
         let mut accepted = match asked.map_err(|error| Stop::Failed(self.words(&error)))? {
@@ -66,7 +66,7 @@ impl Worker {
             } => remaining_methods,
         };
         // With a key as the only way a password is asked for when the server wants both.
-        let is_key_enough = matches!(self.settings.way, Way::Key(_) | Way::Agent);
+        let is_key_enough = matches!(self.me.way, Way::Key(_) | Way::Agent);
         let mut may_ask = !is_key_enough;
         let only_keys = accepted.len() == 1 || is_key_enough;
         let (mut agent, mut keys, has_more) = if accepted.contains(&MethodKind::PublicKey) {
@@ -98,13 +98,13 @@ impl Worker {
                 tried.map_err(|error| Stop::Refused(self.words(&error)))?
             } else if has_more && !server.is_closed() {
                 // This server has seen enough of them for one connection.
-                self.passed += KEYS;
+                self.me.passed += KEYS;
                 return Err(Stop::Again);
             } else if may_ask || server.is_closed() || !accepted.contains(&MethodKind::PublicKey) {
                 return Err(self.no_way_in(server, &accepted));
             } else {
-                let host = &self.address.host;
-                return Err(match self.settings.way {
+                let host = &self.me.address.host;
+                return Err(match self.me.way {
                     Way::Agent => {
                         Stop::Refused(format!("{host} does not accept a key of the agent"))
                     }
@@ -120,14 +120,14 @@ impl Worker {
                     if server.is_closed() || remaining_methods.is_empty() {
                         return Err(self.no_way_in(server, &remaining_methods));
                     }
-                    self.given = None;
+                    self.me.given = None;
                     if partial_success {
                         // The next step is a new question, not a wrong answer.
                         (answers, passwords, has_prompts) = (0, 0, true);
                         may_ask = true;
-                        self.secrets.was_right();
+                        self.me.secrets.was_right();
                     } else {
-                        self.secrets.was_wrong();
+                        self.me.secrets.was_wrong();
                     }
                     accepted = remaining_methods;
                 }
@@ -137,20 +137,22 @@ impl Worker {
 
     /// Asks only when neither the server in the list nor a credential tells it.
     async fn who(&mut self, server: &Server) -> Result<String, Stop> {
-        let known = self.credential.as_ref().map(|one| one.user.clone());
-        let known = known.or(self.address.user.clone()).or(self.typed.clone());
+        let known = self.me.credential.as_ref().map(|one| one.user.clone());
+        let known = known
+            .or(self.me.address.user.clone())
+            .or(self.me.typed.clone());
         if let Some(user) = known {
             return Ok(user);
         }
-        let (vault, address) = (self.settings.vault.clone(), self.address.clone());
+        let (vault, address) = (self.settings.vault.clone(), self.me.address.clone());
         let looking = aside(move || {
             let list = vault.rules().map_err(std::io::Error::other)?;
             Ok(list.names_at(&address))
         });
         let kept = self.unless_closed(looking).await?.unwrap_or_default();
         let mut names: Vec<String> = Vec::new();
-        let own = kept.is_empty().then(|| self.address.user_name());
-        for name in self.last.clone().into_iter().chain(kept).chain(own) {
+        let own = kept.is_empty().then(|| self.me.address.user_name());
+        for name in self.me.last.clone().into_iter().chain(kept).chain(own) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -159,27 +161,27 @@ impl Worker {
             let question = Question::User {
                 names: names.clone(),
             };
-            let Answer::User(user) = self.ask_beside(server, question).await? else {
+            let Answer::User(user) = self.ask_beside(Some(server), question).await? else {
                 return Err(Stop::Closed);
             };
-            self.given = None;
+            self.me.given = None;
             let user = user.trim();
             if !user.is_empty() {
-                self.typed = Some(user.to_owned());
+                self.me.typed = Some(user.to_owned());
                 return Ok(user.to_owned());
             }
         }
     }
 
     /// Whether the vault can be read now.
-    async fn open_vault(&mut self, server: &Server) -> Result<bool, Stop> {
+    async fn open_vault(&mut self, server: Option<&Server>) -> Result<bool, Stop> {
         let mut is_again = false;
         loop {
             let question = Question::Unlock { is_again };
             let Answer::Secret(master) = self.ask_beside(server, question).await? else {
                 return Err(Stop::Closed);
             };
-            self.given = None;
+            self.me.given = None;
             let (vault, is_empty) = (self.settings.vault.clone(), master.text().is_empty());
             let trying = aside(move || {
                 // Another tab may have been faster.
@@ -197,7 +199,7 @@ impl Worker {
     }
 
     fn no_key(&self, what: &str) -> Stop {
-        Stop::Refused(match &self.settings.way {
+        Stop::Refused(match &self.me.way {
             Way::Key(file) => format!("{what} {}", file.display()),
             _ => what.to_owned(),
         })
@@ -205,34 +207,34 @@ impl Worker {
 
     /// Asks only when nobody has told it before.
     async fn password(&mut self, server: &Server, is_again: bool) -> Result<Secret, Stop> {
-        let entry = match &self.credential {
+        let entry = match &self.me.credential {
             Some(one) if one.with == With::Password => Entry::Credential(one.id),
-            _ => Entry::password_of(&self.user, &self.address),
+            _ => Entry::password_of(&self.me.user, &self.me.address),
         };
-        let was_kept = self.secrets.is_wrong(&entry);
+        let was_kept = self.me.secrets.is_wrong(&entry);
         let question = Question::Password {
-            user: self.user.clone(),
+            user: self.me.user.clone(),
             is_again: is_again && !was_kept,
             was_kept,
         };
-        self.secret(server, &entry, question).await
+        self.secret(Some(server), &entry, question).await
     }
 
-    async fn secret(
+    pub(crate) async fn secret(
         &mut self,
-        server: &Server,
+        server: Option<&Server>,
         entry: &Entry,
         question: Question,
     ) -> Result<Secret, Stop> {
         while !self.has_late(&question) {
-            match self.secrets.kept(entry).await {
+            match self.me.secrets.kept(entry).await {
                 Kept::Yes(secret) => {
-                    self.given = None;
+                    self.me.given = None;
                     return Ok(secret);
                 }
                 Kept::Locked => {
                     if !self.open_vault(server).await? {
-                        self.secrets.stay_locked();
+                        self.me.secrets.stay_locked();
                     }
                 }
                 Kept::No => break,
@@ -241,20 +243,20 @@ impl Worker {
         let Answer::Secret(secret) = self.ask_beside(server, question).await? else {
             return Err(Stop::Closed);
         };
-        self.secrets.uses(entry, &secret, true);
+        self.me.secrets.uses(entry, &secret, true);
         Ok(secret)
     }
 
     fn no_way_in(&self, server: &Server, accepted: &MethodSet) -> Stop {
-        let host = &self.address.host;
+        let host = &self.me.address.host;
         let ways: Vec<&str> = accepted.iter().map(Into::into).collect();
         Stop::Refused(if server.is_closed() || ways.is_empty() {
-            format!("{host} did not let {} in", self.user)
+            format!("{host} did not let {} in", self.me.user)
         } else {
             let ways = ways.join(", ");
             format!(
                 "{host} does not let {} in. It accepts only: {ways}",
-                self.user
+                self.me.user
             )
         })
     }
@@ -265,13 +267,13 @@ impl Worker {
         &mut self,
         only_keys: bool,
     ) -> Result<(Option<AnyAgent>, std::vec::IntoIter<Candidate>, bool), Stop> {
-        let agent = self.settings.agent.clone();
+        let agent = self.me.agent.clone();
         let agent = self.unless_closed(open_agent(agent)).await?;
         let (agent, held) = match agent {
             Some((agent, held)) => (Some(agent), held),
             None => (None, Vec::new()),
         };
-        let paths = self.settings.keys.clone();
+        let paths = self.me.keys.clone();
         let files = aside(move || {
             let there = paths.into_iter().filter(|path| path.is_file());
             Ok(there
@@ -302,7 +304,7 @@ impl Worker {
                     .into_iter()
                     .map(|(path, key)| Candidate::File(path, key)),
             )
-            .skip(self.passed)
+            .skip(self.me.passed)
             .collect();
         let has_more = only_keys && keys.len() > KEYS;
         keys.truncate(KEYS);
@@ -316,7 +318,7 @@ impl Worker {
         key: Candidate,
         agent: Option<&mut AnyAgent>,
     ) -> Result<Option<AuthResult>, Stop> {
-        let user = self.user.clone();
+        let user = self.me.user.clone();
         match key {
             Candidate::InAgent(key) => {
                 let Some(agent) = agent else {
@@ -352,7 +354,7 @@ impl Worker {
         match self.unless_closed(load(&path, None)).await? {
             Ok(key) => return Ok(Some(key)),
             Err(keys::Error::KeyIsEncrypted) => {}
-            Err(_) if matches!(self.settings.way, Way::Key(_)) => {
+            Err(_) if matches!(self.me.way, Way::Key(_)) => {
                 return Err(self.no_key("RMote cannot read the key"));
             }
             Err(_) => return Ok(None),
@@ -360,7 +362,7 @@ impl Worker {
         if let Some(public) = public {
             let hash = self.hash(server, &public).await?;
             let mut curious = Curious::default();
-            let user = self.user.clone();
+            let user = self.me.user.clone();
             let trying = server.authenticate_publickey_with(&user, public, hash, &mut curious);
             let _ = self.unless_closed(trying).await?;
             if !curious.is_wanted {
@@ -370,27 +372,27 @@ impl Worker {
         let entry = Entry::Passphrase { file: path.clone() };
         let mut tried = 0;
         while tried < PASSPHRASES {
-            let was_wrong = self.secrets.is_wrong(&entry);
+            let was_wrong = self.me.secrets.is_wrong(&entry);
             let question = Question::Passphrase {
                 file: path.clone(),
                 is_again: tried > 0,
                 was_kept: was_wrong && tried == 0,
             };
-            let passphrase = self.secret(server, &entry, question).await?;
+            let passphrase = self.secret(Some(server), &entry, question).await?;
             if passphrase.text().is_empty() {
                 break;
             }
             if let Ok(key) = self.unless_closed(load(&path, Some(passphrase))).await? {
-                self.secrets.was_right();
+                self.me.secrets.was_right();
                 return Ok(Some(key));
             }
-            self.secrets.was_wrong();
+            self.me.secrets.was_wrong();
             // One from the vault was not typed wrong.
-            tried += usize::from(was_wrong == self.secrets.is_wrong(&entry));
+            tried += usize::from(was_wrong == self.me.secrets.is_wrong(&entry));
         }
-        self.secrets.was_wrong();
+        self.me.secrets.was_wrong();
         // Forgotten. There may be another way in.
-        self.given = None;
+        self.me.given = None;
         Ok(None)
     }
 
@@ -411,7 +413,7 @@ impl Worker {
         server: &mut Server,
         is_again: bool,
     ) -> Result<(AuthResult, bool), Stop> {
-        let user = self.user.clone();
+        let user = self.me.user.clone();
         let starting = server.authenticate_keyboard_interactive_start(&user, None);
         let mut reply = self.unless_closed(starting).await?;
         let mut was_asked = false;
@@ -419,7 +421,7 @@ impl Worker {
         let mut had_password = false;
         loop {
             if reply.is_ok() && !server.is_closed() {
-                self.given = None;
+                self.me.given = None;
             }
             let (name, text, prompts) =
                 match reply.map_err(|error| Stop::Refused(self.words(&error)))? {
@@ -446,7 +448,7 @@ impl Worker {
                 |prompt: &russh::client::Prompt| !prompt.echo && wants_password(&prompt.prompt);
             if had_password && prompts.iter().any(wants_it_again) {
                 // It does not say so, but the answer was wrong.
-                self.secrets.was_wrong();
+                self.me.secrets.was_wrong();
             }
             let answers = if prompts.is_empty() {
                 Vec::new()
@@ -473,7 +475,7 @@ impl Worker {
                         .collect(),
                     is_again,
                 };
-                match self.ask_beside(server, question).await? {
+                match self.ask_beside(Some(server), question).await? {
                     Answer::Secrets(answers) => answers,
                     Answer::Secret(secret) => vec![secret],
                     Answer::Trust | Answer::User(_) | Answer::Cancel => return Err(Stop::Closed),
@@ -580,7 +582,7 @@ async fn load(path: &Path, passphrase: Option<Secret>) -> Result<PrivateKey, key
 
 /// The text of a stranger: without control characters, and without those that nobody sees or that
 /// turn the direction around.
-fn harmless(text: &str) -> String {
+pub(crate) fn harmless(text: &str) -> String {
     let is_fine = |letter: &char| {
         let is_trick = matches!(
             letter,

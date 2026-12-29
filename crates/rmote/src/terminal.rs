@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_channel::{Receiver, Sender};
@@ -10,11 +10,12 @@ use futures_lite::future::or;
 use gpui_kit::{
     BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Program, Said, Shell};
+use rmote_core::{Error, Program, Said, Shell, TerminalOptions};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
     connection::{Connection, StatusChanged},
+    recording::Recording,
     theme,
 };
 
@@ -47,6 +48,10 @@ pub enum TerminalEvent {
     Size,
     /// The program wants this in the clipboard.
     Copy(String),
+    /// The shell is in this folder now.
+    Folder(Vec<u8>),
+    /// Something beside the program does not work.
+    Trouble(SharedString),
 }
 
 /// What happened since the window looked last. Only the latest of each counts, so a program that
@@ -55,6 +60,8 @@ pub enum TerminalEvent {
 struct News {
     title: Option<Option<String>>,
     copy: Option<String>,
+    folder: Option<(String, Vec<u8>)>,
+    trouble: Option<String>,
     ended: Option<State>,
 }
 
@@ -76,6 +83,13 @@ const CALM: &[u8] =
 
 pub struct Terminal {
     source: Source,
+    options: TerminalOptions,
+    /// Lines that go to the program one after the other.
+    pasting: Option<Task<()>>,
+    /// The program knows that it is a paste, and waits for the end of it.
+    is_marked: bool,
+    /// The first one that the shell has named. Others are further away.
+    computer: Option<String>,
     /// The round of the connection in which it had its last shell.
     round: usize,
     screen: Arc<FairMutex<Screen>>,
@@ -93,7 +107,7 @@ pub struct Terminal {
 impl EventEmitter<TerminalEvent> for Terminal {}
 
 impl Terminal {
-    pub fn start(source: Source, cx: &mut Context<Self>) -> Self {
+    pub fn start(source: Source, options: TerminalOptions, cx: &mut Context<Self>) -> Self {
         let (state, subscription) = match &source {
             Source::Program(_) => (State::Runs, None),
             Source::Server(connection) => {
@@ -102,9 +116,13 @@ impl Terminal {
                 (State::Waits, Some(subscription))
             }
         };
-        let screen = Screen::new(FIRST_SIZE, theme::terminal_colors());
+        let screen = Screen::new(FIRST_SIZE, theme::terminal_colors(options.colors));
         Self {
             source,
+            options,
+            pasting: None,
+            is_marked: false,
+            computer: None,
             round: 0,
             screen: Arc::new(FairMutex::new(screen)),
             size: None,
@@ -114,6 +132,20 @@ impl Terminal {
             title: None,
             running: None,
             _subscription: subscription,
+        }
+    }
+
+    pub fn options(&self) -> &TerminalOptions {
+        &self.options
+    }
+
+    /// The look changes at once. The file and the kind count from the next shell on.
+    pub fn set_options(&mut self, options: TerminalOptions, cx: &mut Context<Self>) {
+        if self.options != options {
+            let colors = theme::terminal_colors(options.colors);
+            self.screen.lock().set_colors(colors);
+            self.options = options;
+            cx.notify();
         }
     }
 
@@ -173,6 +205,7 @@ impl Terminal {
     fn begin(&mut self, cx: &mut Context<Self>) {
         self.state = State::Runs;
         self.title = None;
+        self.computer = None;
         if let Some(size) = self.size {
             self.running = Some(self.run(size, cx));
         }
@@ -190,7 +223,10 @@ impl Terminal {
     }
 
     pub fn modes(&self) -> Modes {
-        self.screen.lock().modes()
+        Modes {
+            backspace_is_h: self.options.backspace_is_h,
+            ..self.screen.lock().modes()
+        }
     }
 
     /// Some programs want to know whether the user is with them.
@@ -202,7 +238,12 @@ impl Terminal {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.screen.lock().snapshot()
+        let mut snapshot = self.screen.lock().snapshot();
+        // A program that fills the screen has colours of its own.
+        if self.options.highlights && !snapshot.modes.alt_screen {
+            snapshot.color_words();
+        }
+        snapshot
     }
 
     /// Changes what is in sight or selected.
@@ -221,6 +262,45 @@ impl Terminal {
             cx,
         );
         self.tell(bytes);
+    }
+
+    /// What `paste` has made of a text. Old devices lose letters when all of it comes at once.
+    pub fn send_pasted(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        const START: &[u8] = b"\x1b[200~";
+        let delay = self.options.paste_delay.filter(|delay| *delay > 0);
+        let mut lines = bytes
+            .split_inclusive(|byte| *byte == b'\r')
+            .map(<[u8]>::to_vec);
+        let (Some(delay), Some(first)) = (delay, lines.next()) else {
+            self.send(bytes, cx);
+            return;
+        };
+        let lines: Vec<_> = lines.collect();
+        let is_marked = first.starts_with(START) && !lines.is_empty();
+        self.stop_pasting();
+        self.send(first, cx);
+        let delay = Duration::from_millis(delay.into());
+        self.pasting = Some(cx.spawn(async move |this, cx| {
+            // Whoever stops it in the middle leaves a paste without an end.
+            for line in lines {
+                cx.background_executor().timer(delay).await;
+                if this.update(cx, |this, _| this.tell(line)).is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, _| (this.pasting, this.is_marked) = (None, false));
+        }));
+        self.is_marked = is_marked;
+    }
+
+    pub fn is_pasting(&self) -> bool {
+        self.pasting.is_some()
+    }
+
+    pub fn stop_pasting(&mut self) {
+        if self.pasting.take().is_some() && std::mem::take(&mut self.is_marked) {
+            self.tell(b"\x1b[201~".to_vec());
+        }
     }
 
     /// Passes something on without touching what is in sight.
@@ -255,7 +335,7 @@ impl Terminal {
     }
 
     fn run(&self, size: Size, cx: &mut Context<Self>) -> Task<()> {
-        let screen = self.screen.clone();
+        let (screen, log) = (self.screen.clone(), self.options.log.clone());
         // Windows takes its time to start a program, more so with a virus scanner.
         let starting = match self.source.clone() {
             Source::Program(program) => cx
@@ -263,7 +343,7 @@ impl Terminal {
                 .spawn(async move { Shell::start(&program, size.columns, size.lines) }),
             Source::Server(connection) => cx
                 .background_executor()
-                .spawn(connection.read(cx).shell(size.columns, size.lines)),
+                .spawn(connection.read(cx).shell(size, &self.options.kind)),
         };
         cx.spawn(async move |this, cx| {
             let (shell, said) = match starting.await {
@@ -283,9 +363,18 @@ impl Terminal {
             let shell = Arc::new(shell);
             let news = Arc::new(Mutex::new(News::default()));
             let (wake, woken) = async_channel::bounded(1);
+            let (notes, waker): (_, Sender<()>) = (news.clone(), wake.clone());
+            let recording = log.map(|path| {
+                Recording::start(path, move |why| {
+                    let mut news = notes.lock().unwrap_or_else(PoisonError::into_inner);
+                    news.trouble = Some(why);
+                    let _ = waker.try_send(());
+                })
+            });
             let reader = Reader {
                 said,
                 screen,
+                recording,
                 shell: Arc::downgrade(&shell),
                 news: news.clone(),
                 wake,
@@ -325,6 +414,15 @@ impl Terminal {
         if let Some(text) = news.copy {
             cx.emit(TerminalEvent::Copy(text));
         }
+        if let Some((computer, path)) = news.folder {
+            let is_near = matches!(&*computer, "" | "localhost");
+            if is_near || *self.computer.get_or_insert_with(|| computer.clone()) == computer {
+                cx.emit(TerminalEvent::Folder(path));
+            }
+        }
+        if let Some(why) = news.trouble {
+            cx.emit(TerminalEvent::Trouble(why.into()));
+        }
         if let Some(state) = news.ended {
             self.end(state, cx);
         }
@@ -344,6 +442,7 @@ impl Terminal {
             }
         }
         self.shell = None;
+        (self.pasting, self.is_marked) = (None, false);
         self.waiting.clear();
         cx.emit(TerminalEvent::State);
         cx.notify();
@@ -355,6 +454,7 @@ impl Terminal {
 struct Reader {
     said: Receiver<Said>,
     screen: Arc<FairMutex<Screen>>,
+    recording: Option<Recording>,
     /// The terminal owns the program: reading must not keep it alive.
     shell: Weak<Shell>,
     news: Arc<Mutex<News>>,
@@ -390,6 +490,9 @@ impl Reader {
         match said {
             None => Some(self.screen.lock().show_held_back()),
             Some(Ok(Said::Bytes(bytes))) => {
+                if let Some(recording) = &self.recording {
+                    recording.add(&bytes);
+                }
                 let mut events = Vec::new();
                 for piece in bytes.chunks(PIECE) {
                     events.extend(self.screen.lock().feed(piece));
@@ -418,6 +521,9 @@ impl Reader {
                 }
                 ScreenEvent::Title(title) => self.news().title = Some(title),
                 ScreenEvent::Copy(text) => self.news().copy = Some(text),
+                ScreenEvent::Folder { computer, path } => {
+                    self.news().folder = Some((computer, path));
+                }
                 ScreenEvent::Bell => {}
             }
         }

@@ -20,8 +20,8 @@ use async_channel::Receiver;
 use futures_lite::future::block_on;
 use rmote_core::{
     Address, Agent, Clash, Clashing, FileError, Files, Inside, Item, Kind, KnownHosts, Outcome,
-    Progress, RemotePath, Said, Session, Settings, Side, Status, Times, Vault, Way, download,
-    upload,
+    Progress, RemotePath, Route, Said, Session, Settings, Side, Start, Status, Times, Vault, Way,
+    download, upload,
 };
 use rmote_core::{State, Transfer};
 use server::{Rules, Server, sftp::Tree};
@@ -79,6 +79,8 @@ impl Guest {
             vault: Vault::in_memory(),
             way: Way::Any,
             credential: None,
+            route: Route::default(),
+            compression: false,
         };
         let (session, status) = Session::connect(address, settings);
         let guest = Self {
@@ -108,7 +110,7 @@ impl Guest {
     /// As soon as the loss shows.
     fn signs_in_again(&self) {
         until("a question", || {
-            matches!(self.status.try_recv(), Ok(Status::Asks(_)))
+            matches!(self.status.try_recv(), Ok(Status::Asks { .. }))
         });
         self.session
             .answer(rmote_core::Answer::Secret("right".to_owned().into()));
@@ -136,7 +138,7 @@ fn a_server_without_files_still_has_a_terminal() {
     let guest = Guest::of(Rules::default());
     let refused = block_on(guest.session.files()).err();
     assert_eq!(refused, Some(FileError::Unsupported));
-    let (_shell, said) = block_on(guest.session.shell(80, 24)).unwrap();
+    let (_shell, said) = block_on(guest.session.shell(Start::new(80, 24))).unwrap();
     assert!(matches!(block_on(said.recv()), Ok(Said::Bytes(_))));
 }
 
@@ -1135,7 +1137,7 @@ fn the_terminal_stays_quick_meanwhile() {
     let tree = Tree::default();
     tree.file("/srv/big", vec![7; 200_000_000]);
     let mover = Mover::with(&tree);
-    let (shell, said) = block_on(mover.guest.session.shell(80, 24)).unwrap();
+    let (shell, said) = block_on(mover.guest.session.shell(Start::new(80, 24))).unwrap();
     mover.get(&["/srv/big"]);
     mover.queue("the start", |queue| queue.iter().any(runs));
     while said.try_recv().is_ok() {}
@@ -1209,6 +1211,8 @@ fn a_real_server() {
         vault: Vault::in_memory(),
         way: Way::Any,
         credential: None,
+        route: Route::default(),
+        compression: false,
     };
     let (session, status) = Session::connect(address, settings);
     until("work", || {

@@ -15,6 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     size,
 };
+use rmote_core::{Scheme, TerminalOptions};
 use rmote_terminal::{
     Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Size, Snapshot, Spot,
     Style, paste, paste_starts_commands, point as mouse, press,
@@ -84,6 +85,11 @@ impl TerminalView {
         }
     }
 
+    fn row_height(&self, cx: &App) -> Pixels {
+        let size = self.terminal.read(cx).options().size;
+        theme::terminal_row_height(theme::letter_size(size))
+    }
+
     fn tell_focus(&mut self, is_here: bool, cx: &mut Context<Self>) {
         cx.notify();
         self.terminal.update(cx, |terminal, cx| {
@@ -110,6 +116,10 @@ impl TerminalView {
             && matches!(&*keystroke.key, "f4" | "space")
         {
             return;
+        }
+        if keystroke.modifiers.control && keystroke.key == "c" && !keystroke.modifiers.shift {
+            self.terminal
+                .update(cx, |terminal, _| terminal.stop_pasting());
         }
         let key = Key {
             name: &keystroke.key,
@@ -211,7 +221,7 @@ impl TerminalView {
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.terminal.update(cx, |terminal, cx| {
             let bytes = paste(text, terminal.modes());
-            terminal.send(bytes, cx);
+            terminal.send_pasted(bytes, cx);
         });
     }
 
@@ -395,7 +405,7 @@ impl TerminalView {
         // Windows knows how many lines the user wants for a turn. Touchpads speak of pixels.
         self.turned += match event.delta {
             ScrollDelta::Lines(lines) => lines.y,
-            ScrollDelta::Pixels(way) => way.y / theme::terminal_row_height(),
+            ScrollDelta::Pixels(way) => way.y / self.row_height(cx),
         };
         let whole = self.turned.trunc();
         self.turned -= whole;
@@ -428,7 +438,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Picture {
-        let pen = Pen::new(bounds, window, cx);
+        let pen = Pen::new(bounds, self.terminal.read(cx).options(), window, cx);
         let wanted = self.past.wanted();
         let snapshot = self.terminal.update(cx, |terminal, cx| {
             terminal.resize(pen.fitting(bounds), cx);
@@ -437,7 +447,8 @@ impl TerminalView {
             }
             terminal.snapshot()
         });
-        self.past.show(bounds, snapshot.history, snapshot.offset);
+        self.past
+            .show(bounds, pen.cell.height, snapshot.history, snapshot.offset);
         let is_active = self.focus.is_focused(window) && window.is_window_active();
         let mut picture = Picture::default();
         for (line, row) in (0..).zip(&snapshot.rows) {
@@ -515,14 +526,15 @@ struct Pen {
     cell: gpui_kit::Size<Pixels>,
     letter_size: Pixels,
     font: Font,
+    scheme: Scheme,
 }
 
 impl Pen {
-    fn new(bounds: Bounds<Pixels>, window: &Window, cx: &App) -> Self {
-        let theme = cx.theme();
-        let letter_size = theme.mono_font_size;
+    fn new(bounds: Bounds<Pixels>, options: &TerminalOptions, window: &Window, cx: &App) -> Self {
+        let letter_size = theme::letter_size(options.size);
+        let family = options.font.clone().map(SharedString::from);
         let font = Font {
-            family: theme.mono_font_family.clone(),
+            family: family.unwrap_or_else(|| cx.theme().mono_font_family.clone()),
             features: theme::plain_letters(),
             ..Font::default()
         };
@@ -532,9 +544,10 @@ impl Pen {
             .unwrap_or(letter_size * 0.6);
         Self {
             origin: bounds.origin + point(theme::TERMINAL_EDGE, theme::TERMINAL_TOP),
-            cell: size(width, theme::terminal_row_height()),
+            cell: size(width, theme::terminal_row_height(letter_size)),
             letter_size,
             font,
+            scheme: options.colors,
         }
     }
 
@@ -620,9 +633,11 @@ impl Pen {
         let place = self.cells(line, run.column, run.width);
         let is_on_window = style.paper == Ink::Background;
         if !is_on_window {
-            picture.papers.push((place, theme::ink(style.paper, false)));
+            picture
+                .papers
+                .push((place, theme::ink(style.paper, false, self.scheme)));
         }
-        let color = letters(style);
+        let color = letters(style, self.scheme);
         // One letter for every cell. Others are alone in their run.
         let is_even = run.text.chars().count() == usize::from(run.width);
         let mut text = run.text.clone();
@@ -670,7 +685,7 @@ impl Pen {
         window: &Window,
     ) {
         let mut place = self.cells(cursor.line, cursor.column, cursor.width);
-        let color = theme::ink(Ink::Foreground, false);
+        let color = theme::ink(Ink::Foreground, false, self.scheme);
         if !is_active {
             picture.frame = Some((place, color));
             return;
@@ -678,7 +693,7 @@ impl Pen {
         match cursor.shape {
             CursorShape::Block => {
                 if let Some((text, style)) = letter_at(snapshot, cursor) {
-                    let ink = theme::ink(Ink::Background, false);
+                    let ink = theme::ink(Ink::Background, false, self.scheme);
                     let text = self.shape(text, style, ink, false, window);
                     picture.on_top = Some((place.origin, text));
                 }
@@ -703,16 +718,22 @@ impl Pen {
             is_struck: false,
         };
         let mut place = self.cells(cursor.line, cursor.column, cursor.width);
-        let text = self.shape(text.to_owned(), style, letters(style), false, window);
+        let text = self.shape(
+            text.to_owned(),
+            style,
+            letters(style, self.scheme),
+            false,
+            window,
+        );
         place.size.width = text.width;
         // It covers what is there, and is no part of the text yet.
-        picture.cursor = Some((place, theme::ink(Ink::Background, false)));
+        picture.cursor = Some((place, theme::ink(Ink::Background, false, self.scheme)));
         picture.on_top = Some((place.origin, text));
     }
 }
 
-fn letters(style: Style) -> Hsla {
-    let color = theme::ink(style.ink, style.paper == Ink::Background);
+fn letters(style: Style, scheme: Scheme) -> Hsla {
+    let color = theme::ink(style.ink, style.paper == Ink::Background, scheme);
     if style.is_dim {
         color.opacity(theme::FAINT)
     } else {
@@ -833,11 +854,18 @@ impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
+        let row_height = self.row_height(cx);
+        let paper = theme::ink(
+            Ink::Background,
+            false,
+            self.terminal.read(cx).options().colors,
+        );
         let terminal = div()
             .id("terminal")
             .test_support()
             .relative()
             .size_full()
+            .bg(paper)
             // Text of a shell that is gone.
             .when(*self.terminal.read(cx).state() == State::Lost, |view| {
                 view.opacity(theme::FAINT)
@@ -874,7 +902,7 @@ impl Render for TerminalView {
                                 view.update(cx, |this, cx| this.on_mouse_up(event, cx));
                             }
                         });
-                        picture.paint(theme::terminal_row_height(), window, cx);
+                        picture.paint(row_height, window, cx);
                     },
                 )
                 .size_full(),

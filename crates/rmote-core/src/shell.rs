@@ -14,7 +14,7 @@ use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::Remote;
+use crate::{Wsl, remote::Remote};
 
 /// So many pieces wait to be read. Then the program has to wait, too.
 pub const PIECES: usize = 16;
@@ -36,6 +36,26 @@ impl Program {
             file,
             args: args.iter().map(ToString::to_string).collect(),
         }
+    }
+
+    /// Every part is an argument of its own, so spaces and quotes stay what they are.
+    pub fn wsl(wsl: &Wsl) -> Self {
+        let mut args = Vec::new();
+        for (option, value) in [("-d", &wsl.system), ("-u", &wsl.user)] {
+            if let Some(value) = value {
+                args.extend([option, value]);
+            }
+        }
+        args.extend(["--cd", wsl.folder.as_deref().unwrap_or("~")]);
+        if let Some(command) = &wsl.command {
+            args.extend(["-e", "sh", "-lc", command]);
+        }
+        let name = wsl.system.as_deref().unwrap_or("WSL");
+        Self::new(name, system("wsl.exe"), &args)
+    }
+
+    pub fn is_wsl(&self) -> bool {
+        self.file.ends_with("wsl.exe")
     }
 
     /// What a new tab starts.

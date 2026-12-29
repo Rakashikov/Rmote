@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     Address, Answer, AskMaster, Change, Entry, Host, Keep, Offer, Program, Question, Recent,
-    Settings, Status, Store, Vault, VaultError,
+    Settings, Status, Store, Vault, VaultError, What,
 };
 
 use crate::{
@@ -37,13 +37,14 @@ use crate::{
     connection::{Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     file_panel::{FilePanel, Leave},
-    file_questions, host_dialog,
+    file_questions,
     keeper::{self, Keeper},
     library::{Kept, Library, NotWritten},
     logo::logo,
     place::{Place, TabPlace, WindowPlace},
-    questions,
+    questions, session_dialog,
     sidebar::{Folded, Sidebar, Wish},
+    sidebar_questions,
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
@@ -59,6 +60,8 @@ pub struct Workspace {
     /// Where to find servers and keys. `None` on a computer without a home folder.
     settings: Option<Settings>,
     library: Entity<Library>,
+    /// Servers that are open without being in the list.
+    loose: Vec<Host>,
     keeper: Entity<Keeper>,
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
@@ -108,6 +111,8 @@ enum End {
 struct Tab {
     /// Of a program. A server has its own.
     name: SharedString,
+    /// Its number in the list, when it is a system on this computer.
+    system: Option<u64>,
     terminal: Entity<Terminal>,
     view: Entity<TerminalView>,
     /// The files of its server.
@@ -116,6 +121,13 @@ struct Tab {
 }
 
 impl Tab {
+    /// Its number in the list.
+    fn host(&self, cx: &App) -> Option<u64> {
+        let connection = self.connection(cx);
+        self.system
+            .or_else(|| connection.and_then(|one| one.read(cx).host()))
+    }
+
     fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
         match self.terminal.read(cx).source() {
             Source::Program(_) => None,
@@ -211,8 +223,8 @@ impl Workspace {
                 this.remember_now(cx);
                 async {}
             }),
-            cx.observe(&library, |this, library, cx| {
-                this.follow_the_list(&library, cx);
+            cx.observe_in(&library, window, |this, library, window, cx| {
+                this.follow_the_list(&library, window, cx);
                 cx.notify();
             }),
             cx.subscribe(&keeper, |this, _, _: &keeper::Changed, cx| {
@@ -227,6 +239,7 @@ impl Workspace {
             focus,
             settings,
             library,
+            loose: Vec::new(),
             keeper,
             sidebar,
             columns,
@@ -288,11 +301,11 @@ impl Workspace {
         });
         let mut active = 0;
         for (ix, tab) in place.tabs.into_iter().enumerate() {
-            if let Some(source) = self.source_of(tab, cx) {
+            if let Some((source, system)) = self.source_of(tab, cx) {
                 if ix <= place.active {
                     active = self.tabs.len();
                 }
-                self.add_tab(source, window, cx);
+                self.add_tab(source, system, window, cx);
             }
         }
         if !self.tabs.is_empty() {
@@ -300,23 +313,31 @@ impl Workspace {
         }
     }
 
-    fn source_of(&self, tab: TabPlace, cx: &mut Context<Self>) -> Option<Source> {
+    /// Also its number, when it is a system on this computer.
+    fn source_of(&self, tab: TabPlace, cx: &mut Context<Self>) -> Option<(Source, Option<u64>)> {
         let (address, host) = match tab {
-            TabPlace::Shell(program) => return Some(Source::Program(program)),
+            TabPlace::Shell(program) => return Some((Source::Program(program), None)),
             TabPlace::Host(id) => {
                 let host = self.library.read(cx).hosts().host(id)?.clone();
+                if let What::Wsl(wsl) = &host.what {
+                    return Some((Source::Program(Program::wsl(wsl)), Some(id)));
+                }
                 (host.address.clone(), Some(host))
             }
             TabPlace::Address(address) => (address, None),
         };
         let connection = self.connection_to(address, host, true, cx)?;
-        Some(Source::Server(connection))
+        Some((Source::Server(connection), None))
     }
 
     /// Where the user is now.
     fn place(&self, cx: &App) -> Place {
         let tab = |tab: &Tab| match tab.terminal.read(cx).source() {
-            Source::Program(program) => TabPlace::Shell(program.clone()),
+            Source::Program(program) => {
+                let hosts = self.library.read(cx).hosts();
+                let system = tab.system.filter(|id| hosts.host(*id).is_some());
+                system.map_or_else(|| TabPlace::Shell(program.clone()), TabPlace::Host)
+            }
             Source::Server(connection) => {
                 let connection = connection.read(cx);
                 let hosts = self.library.read(cx).hosts();
@@ -394,6 +415,9 @@ impl Workspace {
         }
     }
 
+    /// The window with everything that is remembered for signing in.
+    pub(crate) fn show_passwords(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
     pub fn library(&self) -> &Entity<Library> {
         &self.library
     }
@@ -430,7 +454,9 @@ impl Workspace {
     }
 
     fn files_in_sight(&self, cx: &App) -> Option<&Entity<FilePanel>> {
-        self.file_panel(cx).filter(|_| self.shows_files())
+        let connection = self.connection(cx);
+        let wants = connection.is_none_or(|one| one.read(cx).options().shows_files);
+        self.file_panel(cx).filter(|_| self.shows_files() && wants)
     }
 
     pub(crate) fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,17 +464,26 @@ impl Workspace {
             return;
         }
         self.files_hidden = !self.files_hidden;
-        let is_shown = self.shows_files();
-        for panel in self.tabs.iter().filter_map(|tab| tab.files.clone()) {
-            panel.update(cx, |panel, cx| panel.show(is_shown, window, cx));
-        }
+        self.show_files(window, cx);
         // The panel may have had the keys.
         self.focus_active(window, cx);
         cx.notify();
     }
 
+    /// Nobody asks a server for files that nobody sees.
+    fn show_files(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let connection = tab.connection(cx);
+            let wants = connection.is_some_and(|one| one.read(cx).options().shows_files);
+            if let Some(panel) = tab.files.clone() {
+                let is_shown = self.shows_files() && wants;
+                panel.update(cx, |panel, cx| panel.show(is_shown, window, cx));
+            }
+        }
+    }
+
     pub(crate) fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        host_dialog::add(None, &cx.entity(), window, cx);
+        session_dialog::add(None, &cx.entity(), window, cx);
     }
 
     /// What was chosen in the list of servers.
@@ -467,16 +502,16 @@ impl Workspace {
             Wish::Add => self.add_host(window, cx),
             Wish::Edit(id) => {
                 if let Some(host) = host(id, cx) {
-                    host_dialog::edit(host, &cx.entity(), window, cx);
+                    session_dialog::edit(host, &cx.entity(), window, cx);
                 }
             }
             Wish::Delete(id) => {
                 if let Some(host) = host(id, cx) {
-                    host_dialog::delete(&host, &cx.entity(), window, cx);
+                    sidebar_questions::delete(&host, &cx.entity(), window, cx);
                 }
             }
             Wish::RenameFolder(name) => {
-                host_dialog::rename_folder(name.clone(), &cx.entity(), window, cx);
+                sidebar_questions::rename_folder(name.clone(), &cx.entity(), window, cx);
             }
             Wish::Leave => self.focus_active(window, cx),
         }
@@ -489,7 +524,7 @@ impl Workspace {
     }
 
     fn tab_of(&self, id: u64, cx: &App) -> Option<usize> {
-        let host = |tab: &Tab| tab.connection(cx).and_then(|one| one.read(cx).host());
+        let host = |tab: &Tab| tab.host(cx);
         let is_it = |tab: &Tab| host(tab) == Some(id);
         match self.tabs.get(self.active).filter(|tab| is_it(tab)) {
             Some(_) => Some(self.active),
@@ -501,14 +536,15 @@ impl Workspace {
         if self.is_on_start() {
             return None;
         }
-        self.connection(cx)?.read(cx).host()
+        self.tabs.get(self.active)?.host(cx)
     }
 
     /// Whether a shell of this computer with this name is open.
     pub(crate) fn runs(&self, name: &str, cx: &App) -> bool {
         self.tabs.iter().any(|tab| {
             let is_open = *tab.terminal.read(cx).state() == State::Runs;
-            is_open && tab.connection(cx).is_none() && tab.name == name
+            let is_plain = tab.connection(cx).is_none() && tab.system.is_none();
+            is_open && is_plain && tab.name == name
         })
     }
 
@@ -557,16 +593,49 @@ impl Workspace {
     }
 
     /// A server was edited in the list.
-    fn follow_the_list(&self, library: &Entity<Library>, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let Some(connection) = tab.connection(cx).cloned() else {
+    fn follow_the_list(
+        &mut self,
+        library: &Entity<Library>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &mut self.tabs {
+            let hosts = library.read(cx).hosts();
+            let Some(host) = tab.host(cx).and_then(|id| hosts.host(id)).cloned() else {
                 continue;
             };
-            let id = connection.read(cx).host();
-            let host = id.and_then(|id| library.read(cx).hosts().host(id));
-            if let Some(host) = host.cloned() {
-                connection.update(cx, |connection, cx| connection.adopt(&host, cx));
+            let route = hosts.route(&host);
+            match tab.connection(cx).cloned() {
+                Some(connection) => connection.update(cx, |connection, cx| {
+                    connection.adopt(&host, route, cx);
+                }),
+                None => tab.name = host.name.clone().into(),
             }
+            let options = host.options.terminal;
+            tab.terminal
+                .update(cx, |terminal, cx| terminal.set_options(options, cx));
+        }
+        self.show_files(window, cx);
+    }
+
+    /// Where the shell is, the files are. Only when the user wants that.
+    fn follow_shell(
+        &self,
+        terminal: &Entity<Terminal>,
+        path: &[u8],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_sight = self.tabs.get(self.active).filter(|_| !self.is_start);
+        let Some(tab) = in_sight.filter(|tab| tab.terminal == *terminal) else {
+            return;
+        };
+        let connection = tab.connection(cx);
+        let wants = connection.is_some_and(|one| one.read(cx).options().follows_folder);
+        if let Some(panel) = tab.files.clone().filter(|_| wants) {
+            panel.update(cx, |panel, cx| {
+                panel.follow_shell(path.to_vec(), window, cx)
+            });
         }
     }
 
@@ -631,6 +700,10 @@ impl Workspace {
             return;
         };
         self.activate(ix, window, cx);
+        if let Some(tab) = self.tabs.get(ix).filter(|tab| tab.system.is_some()) {
+            // Nothing happens to one that runs.
+            tab.terminal.clone().update(cx, Terminal::restart);
+        }
         if let Some(connection) = self.connection(cx).cloned() {
             // Nothing happens to one that works.
             connection.update(cx, |connection, cx| {
@@ -643,6 +716,36 @@ impl Workspace {
 
     fn connect_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.library.read(cx).hosts().host(id).cloned() {
+            self.open_new(host, window, cx);
+        }
+    }
+
+    /// Also one that is not in the list.
+    fn host<'a>(&'a self, id: u64, cx: &'a App) -> Option<&'a Host> {
+        let listed = self.library.read(cx).hosts().host(id);
+        listed.or_else(|| self.loose.iter().find(|host| host.id == id))
+    }
+
+    /// Writes it down. `before` is what it was.
+    pub(crate) fn put_host(&mut self, before: Option<&Host>, host: Host, cx: &mut Context<Self>) {
+        self.library.update(cx, |library, cx| {
+            library.change(Change::Put(host.clone()), cx);
+            if let Some(before) = before.filter(|before| before.address != host.address) {
+                library.forget(&before.address, cx);
+            }
+        });
+    }
+
+    /// In a tab of its own, whatever it is.
+    pub(crate) fn open_new(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library.read(cx).hosts().host(host.id).is_none() {
+            self.loose.push(host.clone());
+        }
+        if let What::Wsl(wsl) = &host.what {
+            let source = Source::Program(Program::wsl(wsl));
+            self.add_tab(source, Some(host.id), window, cx);
+            self.activate(self.tabs.len() - 1, window, cx);
+        } else {
             self.connect_to(host.address.clone(), Some(host), window, cx);
         }
     }
@@ -676,8 +779,9 @@ impl Workspace {
         if let Some(host) = &host {
             settings.way = host.way.clone();
             settings.credential = host.credential;
+            settings.compression = host.options.ssh.compression;
+            settings.route = self.library.read(cx).hosts().route(host);
         }
-        let host = host.map(|host| (host.id, host.name));
         let connection = cx.new(|cx| {
             if is_asleep {
                 Connection::asleep(address, host, settings)
@@ -690,9 +794,11 @@ impl Workspace {
         cx.subscribe(&connection, move |_, connection, _: &StatusChanged, cx| {
             let connection = connection.read(cx);
             if connection.works() && !std::mem::replace(&mut is_written, true) {
+                let hosts = library.read(cx).hosts();
+                let host = connection.host().filter(|id| hosts.host(*id).is_some());
                 let recent = Recent {
                     address: connection.address().clone(),
-                    host: connection.host(),
+                    host,
                     at: now(),
                 };
                 library.update(cx, |library, cx| library.change(Change::Used(recent), cx));
@@ -705,21 +811,37 @@ impl Workspace {
     /// One more tab like this one. On a server it needs no second sign-in.
     fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(ix) {
-            let source = tab.terminal.read(cx).source().clone();
-            self.open_source(source, window, cx);
+            let (source, system) = (tab.terminal.read(cx).source().clone(), tab.system);
+            self.add_tab(source, system, window, cx);
+            self.activate(self.tabs.len() - 1, window, cx);
         }
     }
 
     fn open_source(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_tab(source, window, cx);
+        self.add_tab(source, None, window, cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
-    fn add_tab(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_tab(
+        &mut self,
+        source: Source,
+        system: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match &source {
+            Source::Program(_) => system,
+            Source::Server(connection) => connection.read(cx).host(),
+        };
+        let host = id.and_then(|id| self.host(id, cx));
+        let options = host.map(|host| host.options.terminal.clone());
+        let system_name = host
+            .filter(|_| system.is_some())
+            .map(|host| host.name.clone());
         let mut subscriptions = Vec::new();
         let mut files = None;
         let name = match &source {
-            Source::Program(program) => program.name.clone().into(),
+            Source::Program(program) => system_name.unwrap_or(program.name.clone()).into(),
             Source::Server(connection) => {
                 subscriptions.push(cx.observe(connection, |_, _, cx| cx.notify()));
                 subscriptions.push(cx.subscribe_in(
@@ -734,7 +856,8 @@ impl Workspace {
                 let mut others = self.tabs.iter();
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
                 let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
-                    let (connection, is_shown) = (connection.clone(), self.shows_files());
+                    let wants = connection.read(cx).options().shows_files;
+                    let (connection, is_shown) = (connection.clone(), self.shows_files() && wants);
                     let downloads = self.downloads.clone();
                     cx.new(|cx| FilePanel::new(connection, downloads, is_shown, window, cx))
                 });
@@ -749,14 +872,23 @@ impl Workspace {
                 SharedString::default()
             }
         };
-        let terminal = cx.new(|cx| Terminal::start(source, cx));
+        let terminal = cx.new(|cx| Terminal::start(source, options.unwrap_or_default(), cx));
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
-        subscriptions.push(cx.subscribe(&terminal, |_, _, event, cx| match event {
-            TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
-            TerminalEvent::Copy(_) => {}
-        }));
+        subscriptions.push(cx.subscribe_in(
+            &terminal,
+            window,
+            |this, terminal, event, window, cx| match event {
+                TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
+                TerminalEvent::Folder(path) => this.follow_shell(terminal, path, window, cx),
+                TerminalEvent::Trouble(why) => {
+                    window.push_notification(Notification::warning(why.clone()), cx);
+                }
+                TerminalEvent::Copy(_) => {}
+            },
+        ));
         self.tabs.push(Tab {
             name,
+            system,
             terminal,
             view,
             files,
@@ -1206,7 +1338,7 @@ impl Workspace {
         let was_there = *tab.terminal.read(cx).state() == State::Lost;
         let is_expected = connection.read(cx).is_expected();
         let (id, title, said, again) = match connection.read(cx).status() {
-            Status::Asks(question) if !is_expected => {
+            Status::Asks { question, .. } if !is_expected => {
                 return Some(
                     self.render_waiting(question, was_there, connection, cx)
                         .into_any_element(),
@@ -1228,7 +1360,7 @@ impl Workspace {
                 "Connect",
             ),
             Status::Closed => ("not connected", "Not connected", String::new(), "Try again"),
-            Status::Connecting | Status::SigningIn | Status::Asks(_) if was_there => {
+            Status::Connecting | Status::SigningIn | Status::Asks { .. } if was_there => {
                 let said = "Trying again…".to_owned();
                 ("connection lost", "Connection lost", said, "")
             }

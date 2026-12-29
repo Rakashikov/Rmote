@@ -6,8 +6,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::{Address, Entry, store::Stored};
+use crate::{Address, Entry, Hop, Options, Route, Through, What, options::is_usual, store::Stored};
 
 /// So many servers are remembered as used last.
 const RECENT: usize = 8;
@@ -24,6 +25,10 @@ pub struct Host {
     /// The number of the one that signs in, whatever the address and the way say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_usual")]
+    pub what: What,
+    #[serde(default, skip_serializing_if = "is_usual")]
+    pub options: Options,
 }
 
 impl Host {
@@ -38,7 +43,14 @@ impl Host {
             folder: None,
             way: Way::default(),
             credential: None,
+            what: What::default(),
+            options: Options::default(),
         }
+    }
+
+    /// It has an address where a server answers.
+    pub fn is_server(&self) -> bool {
+        !matches!(self.what, What::Wsl(_))
     }
 }
 
@@ -94,13 +106,52 @@ pub struct Recent {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "File", into = "File")]
 pub struct Hosts {
-    #[serde(default)]
     hosts: Vec<Host>,
+    /// Written by a newer RMote. They stay in the file as they are.
+    strange: Vec<Value>,
+    folders: Vec<Folder>,
+    recent: Vec<Recent>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    #[serde(default)]
+    hosts: Vec<Value>,
     #[serde(default)]
     folders: Vec<Folder>,
     #[serde(default)]
     recent: Vec<Recent>,
+}
+
+impl From<File> for Hosts {
+    fn from(file: File) -> Self {
+        let (mut hosts, mut strange) = (Vec::new(), Vec::new());
+        for value in file.hosts {
+            match Host::deserialize(&value) {
+                Ok(host) => hosts.push(host),
+                Err(_) => strange.push(value),
+            }
+        }
+        Self {
+            hosts,
+            strange,
+            folders: file.folders,
+            recent: file.recent,
+        }
+    }
+}
+
+impl From<Hosts> for File {
+    fn from(all: Hosts) -> Self {
+        let hosts = all.hosts.iter().map(serde_json::to_value);
+        Self {
+            hosts: hosts.filter_map(Result::ok).chain(all.strange).collect(),
+            folders: all.folders,
+            recent: all.recent,
+        }
+    }
 }
 
 impl Stored for Hosts {
@@ -108,6 +159,10 @@ impl Stored for Hosts {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one at a time, and nobody keeps it"
+)]
 pub enum Change {
     /// Adds a server, or replaces the one with the same id.
     Put(Host),
@@ -142,7 +197,8 @@ impl Hosts {
     pub fn by_address(&self, address: &Address) -> Option<&Host> {
         self.hosts.iter().find(|host| {
             let one = &host.address;
-            one.user == address.user
+            host.is_server()
+                && one.user == address.user
                 && one.port == address.port
                 && one.host.eq_ignore_ascii_case(&address.host)
         })
@@ -151,7 +207,8 @@ impl Hosts {
     /// Everything that an RMote without a list of passwords may have remembered. `keys` are the usual
     /// ones.
     pub fn may_have_secrets(&self, keys: &[PathBuf]) -> Vec<Entry> {
-        let hosts = self.hosts.iter().map(|host| &host.address);
+        let servers = self.hosts.iter().filter(|host| host.is_server());
+        let hosts = servers.map(|host| &host.address);
         let addresses = hosts.chain(self.recent.iter().map(|recent| &recent.address));
         let own = self.hosts.iter().filter_map(|host| match &host.way {
             Way::Key(file) => Some(file),
@@ -164,7 +221,60 @@ impl Hosts {
             .collect()
     }
 
+    /// How to get to it from here.
+    pub fn route(&self, host: &Host) -> Route {
+        let mut route = Route {
+            proxy: host.options.network.proxy.clone(),
+            ..Route::default()
+        };
+        let mut seen = vec![host.id];
+        let mut through = host.options.network.through.clone();
+        while let Some(next) = through.take() {
+            let hop = match next {
+                Through::Address(address) => Hop {
+                    name: address.host.clone(),
+                    address,
+                    way: Way::Any,
+                    credential: None,
+                },
+                Through::Host(id) => {
+                    let next = self.host(id).filter(|next| next.is_server());
+                    let Some(next) = next else {
+                        route.problem =
+                            Some("The server in between is not in the list any more".to_owned());
+                        break;
+                    };
+                    if seen.contains(&id) {
+                        route.problem = Some(format!("This way leads back to {}", next.name));
+                        break;
+                    }
+                    seen.push(id);
+                    // Whoever is nearer knows better how to get out of here.
+                    route.proxy = next.options.network.proxy.clone().or(route.proxy);
+                    through.clone_from(&next.options.network.through);
+                    Hop {
+                        name: next.name.clone(),
+                        address: next.address.clone(),
+                        way: next.way.clone(),
+                        credential: next.credential,
+                    }
+                }
+            };
+            route.hops.insert(0, hop);
+        }
+        route
+    }
+
+    /// Which servers sign in with this credential.
+    pub fn with_credential(&self, id: u64) -> Vec<&Host> {
+        let is_it = |host: &&Host| host.credential == Some(id);
+        self.hosts.iter().filter(is_it).collect()
+    }
+
     pub fn color(&self, host: &Host) -> Option<Color> {
+        if let Some(own) = host.options.bookmark.color {
+            return Some(own);
+        }
         let name = host.folder.as_ref()?;
         let folder = self.folders.iter().find(|folder| folder.name == *name)?;
         Some(folder.color)
@@ -441,6 +551,94 @@ mod tests {
                 passphrase("C:/keys/usual"),
             ]
         );
+    }
+
+    #[test]
+    fn a_list_of_the_step_before_is_read() {
+        let text = serde_json::json!({
+            "version": 1,
+            "hosts": [{"id": 7, "name": "web", "address": "me@web", "folder": null, "way": "any"}],
+        });
+        let hosts: Hosts = serde_json::from_value(text).unwrap();
+        let host = hosts.host(7).unwrap();
+        assert_eq!(
+            (&host.what, &host.options),
+            (&What::Ssh, &Options::default())
+        );
+        assert!(host.options.ssh.shows_files);
+        assert_eq!(host.options.terminal.kind, "xterm-256color");
+    }
+
+    #[test]
+    fn what_a_newer_rmote_has_written_stays() {
+        let strange =
+            serde_json::json!({"id": 8, "name": "desk", "address": "me@desk", "what": "rdp"});
+        let text = serde_json::json!({
+            "hosts": [strange, {"id": 7, "name": "web", "address": "me@web"}],
+        });
+        let mut hosts: Hosts = serde_json::from_value(text).unwrap();
+        assert_eq!(names(&hosts), ["web"]);
+        hosts.apply(Change::Remove(7));
+        let text = serde_json::to_value(&hosts).unwrap();
+        assert_eq!(text["hosts"], serde_json::json!([strange]));
+    }
+
+    fn through(host: &mut Host, other: &Host) {
+        host.options.network.through = Some(Through::Host(other.id));
+    }
+
+    #[test]
+    fn the_way_goes_through_all_of_them() {
+        let proxy = |host: &str| crate::Proxy {
+            kind: crate::ProxyKind::Http,
+            address: format!("{host}:8080").parse().unwrap(),
+        };
+        let mut far = host("far", "me@far", None);
+        let mut middle = host("middle", "me@middle", None);
+        let mut near = host("near", "me@near", None);
+        middle.way = Way::Password;
+        through(&mut far, &middle);
+        through(&mut middle, &near);
+        far.options.network.proxy = Some(proxy("one"));
+        near.options.network.proxy = Some(proxy("two"));
+        let hosts = with([far.clone(), middle.clone(), near.clone()]);
+        let route = hosts.route(&far);
+        let hops: Vec<_> = route
+            .hops
+            .iter()
+            .map(|hop| (&*hop.name, &hop.way))
+            .collect();
+        assert_eq!(hops, [("near", &Way::Any), ("middle", &Way::Password)]);
+        assert_eq!((route.proxy, route.problem), (Some(proxy("two")), None));
+        assert_eq!(hosts.route(&near).hops, []);
+    }
+
+    #[test]
+    fn a_way_in_a_circle_is_no_way() {
+        let mut one = host("web-01", "me@one", None);
+        let mut two = host("web-02", "me@two", None);
+        through(&mut one, &two);
+        through(&mut two, &one);
+        let mut hosts = with([one.clone(), two.clone()]);
+        let problem = hosts.route(&one).problem;
+        assert_eq!(problem.as_deref(), Some("This way leads back to web-01"));
+        hosts.apply(Change::Remove(two.id));
+        assert!(
+            hosts
+                .route(&one)
+                .problem
+                .unwrap()
+                .contains("not in the list")
+        );
+    }
+
+    #[test]
+    fn a_system_on_this_computer_is_no_server() {
+        let mut one = host("Ubuntu", "Ubuntu", None);
+        one.what = What::Wsl(crate::Wsl::default());
+        let hosts = with([one.clone()]);
+        assert_eq!(hosts.by_address(&one.address), None);
+        assert_eq!(hosts.may_have_secrets(&[]), []);
     }
 
     #[test]

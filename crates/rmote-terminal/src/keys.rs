@@ -65,7 +65,8 @@ fn named(name: &str, held: Held, modes: Modes) -> Option<Vec<u8>> {
     let simple = match name {
         "enter" => "\r",
         "escape" => "\x1b",
-        "backspace" if held.control => "\x08",
+        // With Ctrl it is the other one of the two.
+        "backspace" if held.control != modes.backspace_is_h => "\x08",
         "backspace" => "\x7f",
         "tab" if held.shift => "\x1b[Z",
         "tab" => "\t",
@@ -406,6 +407,7 @@ mod tests {
     }
 
     const BRACKETED: Modes = Modes {
+        backspace_is_h: false,
         app_cursor: false,
         app_keypad: false,
         bracketed_paste: true,
@@ -419,6 +421,31 @@ mod tests {
     #[test]
     fn line_ends_become_enter() {
         assert_eq!(paste("a\r\nb\nc", Modes::default()), b"a\rb\rc");
+    }
+
+    #[test]
+    fn old_systems_want_another_backspace() {
+        let old = Modes {
+            backspace_is_h: true,
+            ..Modes::default()
+        };
+        let bytes = |held, modes| {
+            let key = Key {
+                name: "backspace",
+                text: None,
+                held,
+            };
+            press(&key, modes).unwrap()
+        };
+        assert_eq!(
+            (bytes(PLAIN, old), bytes(CONTROL, old)),
+            (vec![8], vec![0x7f])
+        );
+        let usual = Modes::default();
+        assert_eq!(
+            (bytes(PLAIN, usual), bytes(CONTROL, usual)),
+            (vec![0x7f], vec![8])
+        );
     }
 
     #[test]
