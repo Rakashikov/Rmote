@@ -466,14 +466,16 @@ impl server::Handler for Guest {
         command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let ran = self.rules.files.as_ref().and_then(|tree| tree.run(command));
         let command = String::from_utf8_lossy(command).into_owned();
         self.shared.commands.lock().unwrap().push(command.clone());
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
             tokio::spawn(async move {
-                let said = format!("ran {command}\r\n");
-                let _ = channel.data_bytes(said.into_bytes()).await;
-                let _ = channel.exit_status(0).await;
+                let usual = || (0, format!("ran {command}\r\n").into_bytes());
+                let (code, said) = ran.unwrap_or_else(usual);
+                let _ = channel.data_bytes(said).await;
+                let _ = channel.exit_status(code).await;
                 let _ = channel.close().await;
             });
         }

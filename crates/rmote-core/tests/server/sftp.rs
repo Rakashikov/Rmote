@@ -37,6 +37,8 @@ struct Node {
     what: What,
     mode: u32,
     modified: u32,
+    /// The numbers of user and group.
+    owner: Option<(u32, u32)>,
 }
 
 /// What this server does worse than others.
@@ -53,6 +55,8 @@ pub struct Quirks {
     pub adds_name: Option<Vec<u8>>,
     /// Before every piece.
     pub pause: Duration,
+    /// Nothing can be renamed into it.
+    pub other_disk: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -102,6 +106,52 @@ impl Tree {
     pub fn set_mode(&self, path: impl AsRef<[u8]>, mode: u32) {
         let mut inner = self.lock();
         inner.nodes.get_mut(path.as_ref()).unwrap().mode = mode;
+    }
+
+    pub fn set_owner(&self, path: impl AsRef<[u8]>, user: u32, group: u32) {
+        let mut inner = self.lock();
+        inner.nodes.get_mut(path.as_ref()).unwrap().owner = Some((user, group));
+    }
+
+    /// Like somebody else who works there.
+    pub fn rewrite(&self, path: impl AsRef<[u8]>, content: &[u8]) {
+        let mut inner = self.lock();
+        let node = inner.nodes.get_mut(path.as_ref()).unwrap();
+        node.what = What::File(Arc::new(Mutex::new(content.to_vec())));
+        node.modified = NOW + 60;
+    }
+
+    /// What `cp`, `mv` and `tar` would do. Tells how it ended, and what it says.
+    pub fn run(&self, command: &[u8]) -> Option<(u32, Vec<u8>)> {
+        let words = words(command);
+        let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+        let mut inner = self.lock();
+        let ran = match words[..] {
+            [b"cp", b"-a", from, to] => inner.copy(from, to),
+            [b"mv", from, to] => {
+                inner.quirks.other_disk = None;
+                inner.rename(from, to, true)
+            }
+            [b"tar", b"-czf", to, b"-C", folder, ref names @ ..] => {
+                let there = names.iter().all(|name| {
+                    let name = name.strip_prefix(b"./").unwrap();
+                    let path = [folder, b"/", name].concat();
+                    inner.nodes.contains_key(&path)
+                });
+                let content = Arc::new(Mutex::new(names.concat()));
+                inner.put(to, What::File(content), 0o644);
+                if there {
+                    Ok(())
+                } else {
+                    Err(StatusCode::NoSuchFile)
+                }
+            }
+            _ => return None,
+        };
+        Some(match ran {
+            Ok(()) => (0, Vec::new()),
+            Err(_) => (1, [words[0], b": no such luck.\n"].concat()),
+        })
     }
 
     pub fn mode(&self, path: impl AsRef<[u8]>) -> u32 {
@@ -155,6 +205,26 @@ impl Tree {
     }
 }
 
+/// As a shell takes a line apart, with single quotes only.
+fn words(line: &[u8]) -> Vec<Vec<u8>> {
+    let (mut words, mut word, mut is_quoted) = (Vec::new(), Vec::new(), false);
+    let mut bytes = line.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\'' => is_quoted = !is_quoted,
+            b'\\' if !is_quoted => word.extend(bytes.next()),
+            b' ' if !is_quoted => words.push(std::mem::take(&mut word)),
+            byte => {
+                let does_more = !is_quoted && b";$\n|&".contains(byte);
+                assert!(!does_more, "a name became a command");
+                word.push(*byte);
+            }
+        }
+    }
+    words.push(word);
+    words
+}
+
 fn above(path: &[u8]) -> &[u8] {
     let slash = path.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
     if slash == 0 { b"/" } else { &path[..slash] }
@@ -174,6 +244,7 @@ impl Inner {
             what,
             mode,
             modified: LONG_AGO,
+            owner: None,
         };
         self.nodes.insert(path.to_vec(), node);
     }
@@ -252,11 +323,33 @@ impl Inner {
             .collect()
     }
 
+    fn copy(&mut self, from: &[u8], to: &[u8]) -> Result<(), StatusCode> {
+        self.node(from)?;
+        self.may_change(to)?;
+        let start = below(from);
+        let inside: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(path, _)| *path == from || path.starts_with(&start))
+            .map(|(path, node)| ([to, &path[from.len()..]].concat(), node.clone()))
+            .collect();
+        self.nodes.extend(inside);
+        Ok(())
+    }
+
     fn rename(&mut self, from: &[u8], to: &[u8], over: bool) -> Result<(), StatusCode> {
         let (from, to) = (self.real(from, false)?, self.real(to, false)?);
         self.node(&from)?;
         self.may_change(&from)?;
         self.may_change(&to)?;
+        if self
+            .quirks
+            .other_disk
+            .as_ref()
+            .is_some_and(|disk| to.starts_with(disk))
+        {
+            return Err(StatusCode::Failure);
+        }
         let is_new = from.ends_with(b"-part") && self.quirks.refuses_new.as_ref() == Some(&to);
         if is_new || (!over && self.nodes.contains_key(&to)) {
             return Err(StatusCode::Failure);
@@ -287,6 +380,8 @@ fn attributes(node: &Node) -> FileAttributes {
         permissions: Some(node.mode | kind.bits()),
         mtime: Some(node.modified),
         atime: Some(node.modified),
+        uid: node.owner.map(|(user, _)| user),
+        gid: node.owner.map(|(_, group)| group),
         ..FileAttributes::default()
     }
 }

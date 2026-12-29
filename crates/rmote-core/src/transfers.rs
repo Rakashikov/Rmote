@@ -359,7 +359,7 @@ impl Shared {
                 && of.ptr_eq(&Arc::downgrade(&server))
                 && let Some(sftp) = sftp.upgrade()
             {
-                return Ok(Files { sftp });
+                return Ok(Files::new(sftp, &server));
             }
             match files::open(server.clone(), self.wait, self.answer * PATIENCE).await {
                 Ok(files) => {

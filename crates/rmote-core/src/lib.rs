@@ -2,6 +2,8 @@
 
 mod address;
 mod confirm;
+mod editing;
+mod file_work;
 mod files;
 mod hosts;
 mod known_hosts;
@@ -24,6 +26,7 @@ mod vault;
 
 pub use address::{Address, AddressError};
 pub use confirm::Confirmed;
+pub use editing::{Editing, Saved};
 pub use files::{FileError, Files, Inside, Item, Kind};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};

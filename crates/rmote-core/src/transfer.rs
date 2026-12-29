@@ -355,7 +355,7 @@ fn code() -> String {
     format!("{:08x}", number & 0xffff_ffff)
 }
 
-fn numbered(path: &RemotePath, number: usize) -> RemotePath {
+pub(crate) fn numbered(path: &RemotePath, number: usize) -> RemotePath {
     let name = path.name().unwrap_or_default();
     if number == 1 {
         return path.clone();

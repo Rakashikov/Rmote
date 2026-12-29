@@ -19,9 +19,9 @@ use std::{
 use async_channel::Receiver;
 use futures_lite::future::block_on;
 use rmote_core::{
-    Address, Agent, Clash, Clashing, FileError, Files, Inside, Item, Kind, KnownHosts, Outcome,
-    Progress, RemotePath, Route, Said, Session, Settings, Side, Start, Status, Times, Vault, Way,
-    download, upload,
+    Address, Agent, Clash, Clashing, Editing, FileError, Files, Inside, Item, Kind, KnownHosts,
+    Outcome, Progress, RemotePath, Route, Said, Saved, Session, Settings, Side, Start, Status,
+    Times, Vault, Way, download, upload,
 };
 use rmote_core::{State, Transfer};
 use server::{Rules, Server, sftp::Tree};
@@ -225,6 +225,9 @@ fn a_folder_is_listed_as_people_expect() {
         size: 5,
         modified: Some(server::sftp::LONG_AGO),
         leads_to_folder: false,
+        mode: Some(0o644),
+        owner: None,
+        group: None,
     };
     assert_eq!(items[2], env);
 }
@@ -1269,4 +1272,172 @@ fn a_real_server() {
     block_on(files.delete(vec![there.clone()])).unwrap();
     let left = block_on(files.list(&there.parent().unwrap())).unwrap();
     assert!(left.iter().all(|item| item.name != "проба".as_bytes()));
+}
+
+// What the server does by itself.
+
+#[test]
+fn owners_have_names() {
+    let tree = Tree::default();
+    tree.file(
+        "/etc/passwd",
+        "root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:\n",
+    );
+    tree.file("/etc/group", "root:x:0:\nwww-data:x:33:me\n");
+    tree.file("/srv/a", "1");
+    tree.file("/srv/b", "1");
+    tree.file("/srv/c", "1");
+    tree.set_owner("/srv/a", 1000, 33);
+    tree.set_owner("/srv/b", 4242, 0);
+    tree.set_mode("/srv/a", 0o4750);
+    let guest = Guest::with(&tree);
+    let items = block_on(guest.files().list(&path("/srv"))).unwrap();
+    let who = |ix: usize| (items[ix].owner.as_deref(), items[ix].group.as_deref());
+    assert_eq!(who(0), (Some("me"), Some("www-data")));
+    assert_eq!(items[0].mode, Some(0o4750));
+    assert_eq!(who(1), (Some("4242"), Some("root")));
+    assert_eq!(who(2), (None, None), "nothing is invented");
+}
+
+#[test]
+fn a_new_file_never_replaces() {
+    let tree = Tree::default();
+    tree.file("/home/me/old", "1");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let make = |name| block_on(files.make_file(&path(name)));
+    assert_eq!(make("/home/me/new"), Ok(()));
+    assert_eq!(tree.read("/home/me/new"), Some(Vec::new()));
+    assert_eq!(make("/home/me/old"), Err(FileError::Exists));
+    assert_eq!(tree.read("/home/me/old"), Some(b"1".to_vec()));
+}
+
+#[test]
+fn a_copy_has_everything_inside() {
+    let tree = Tree::default();
+    tree.file("/home/me/it's; a $site\n/index.html", "1");
+    tree.file("/home/me/a.txt", "a");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let odd = path("/home/me/it's; a $site\n");
+    block_on(files.copy(vec![odd, path("/home/me/a.txt")], &path("/home/me"))).unwrap();
+    assert!(tree.has("/home/me/it's; a $site\n (2)/index.html"));
+    assert_eq!(tree.read("/home/me/a (2).txt"), Some(b"a".to_vec()));
+}
+
+#[test]
+fn a_folder_is_not_copied_into_itself() {
+    let tree = Tree::default();
+    tree.file("/home/me/site/sub/x", "1");
+    tree.file("/home/me/site2/y", "1");
+    tree.link("/home/me/round", "/home/me/site/sub");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    for to in ["/home/me/site", "/home/me/site/sub", "/home/me/round"] {
+        let from = vec![path("/home/me/site")];
+        let copied = block_on(files.copy(from.clone(), &path(to)));
+        assert!(matches!(copied, Err(FileError::Io(_))), "{to}");
+        assert!(block_on(files.move_to(from, &path(to))).is_err(), "{to}");
+    }
+    // The name only begins in the same way.
+    block_on(files.copy(vec![path("/home/me/site")], &path("/home/me/site2"))).unwrap();
+    assert!(tree.has("/home/me/site2/site/sub/x"));
+}
+
+#[test]
+fn moving_replaces_nothing_and_reaches_other_disks() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "a");
+    tree.file("/home/me/b", "b");
+    tree.file("/data/b", "old");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let go = |name| block_on(files.move_to(vec![path(name)], &path("/data")));
+    assert_eq!(go("/home/me/b"), Err(FileError::Exists));
+    assert_eq!(tree.read("/data/b"), Some(b"old".to_vec()));
+    tree.quirk(|quirks| quirks.other_disk = Some(b"/data".to_vec()));
+    assert_eq!(go("/home/me/a"), Ok(()));
+    assert_eq!(tree.read("/data/a"), Some(b"a".to_vec()));
+    assert!(!tree.has("/home/me/a"));
+}
+
+#[test]
+fn an_archive_has_a_name_of_its_own() {
+    let tree = Tree::default();
+    tree.file("/home/me/-rf", "1");
+    tree.file("/home/me/b", "1");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let pack = |names: &[&str]| {
+        let names = names.iter().map(|name| name.as_bytes().to_vec());
+        block_on(files.pack(&path("/home/me"), names.collect()))
+    };
+    assert_eq!(pack(&["-rf"]), Ok(b"-rf.tar.gz".to_vec()));
+    assert_eq!(pack(&["-rf", "b"]), Ok(b"me.tar.gz".to_vec()));
+    assert_eq!(pack(&["b", "-rf"]), Ok(b"me.tar (2).gz".to_vec()));
+    let refused = pack(&["gone"]);
+    assert_eq!(
+        refused,
+        Err(FileError::Refused("tar: no such luck".to_owned()))
+    );
+    assert!(!tree.has("/home/me/gone.tar.gz"), "half an archive goes");
+}
+
+#[test]
+fn rights_are_changed() {
+    let tree = Tree::default();
+    tree.file("/home/me/run.sh", "1");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    block_on(files.set_mode(&path("/home/me/run.sh"), 0o755)).unwrap();
+    assert_eq!(tree.mode("/home/me/run.sh"), 0o755);
+    assert_eq!(tree.read("/home/me/run.sh"), Some(b"1".to_vec()));
+}
+
+// Edited here.
+
+#[test]
+fn a_saved_file_goes_back() {
+    let tree = Tree::default();
+    tree.file("/etc/app.conf", "one");
+    tree.set_mode("/etc/app.conf", 0o600);
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let mut editing = block_on(Editing::begin(&files, &path("/etc/app.conf"))).unwrap();
+    assert_eq!(fs::read(editing.file()).unwrap(), b"one");
+    assert!(!block_on(editing.is_changed()));
+    assert_eq!(block_on(editing.send(&files, false)), Ok(Saved::Same));
+    fs::write(editing.file(), "two!").unwrap();
+    assert!(block_on(editing.is_changed()));
+    assert_eq!(block_on(editing.send(&files, false)), Ok(Saved::Sent));
+    assert_eq!(tree.read("/etc/app.conf"), Some(b"two!".to_vec()));
+    assert_eq!(tree.mode("/etc/app.conf"), 0o600);
+    // And once more, though the server has a new one now: it is ours.
+    fs::write(editing.file(), "three").unwrap();
+    assert_eq!(block_on(editing.send(&files, false)), Ok(Saved::Sent));
+    let folder = editing.file().parent().unwrap().to_owned();
+    drop(editing);
+    until("the end of the copy", || !folder.exists());
+}
+
+#[test]
+fn a_file_changed_there_is_not_overwritten() {
+    let tree = Tree::default();
+    tree.file("/etc/app.conf", "one");
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let mut editing = block_on(Editing::begin(&files, &path("/etc/app.conf"))).unwrap();
+    fs::write(editing.file(), "mine").unwrap();
+    tree.rewrite("/etc/app.conf", b"somebody else's");
+    assert_eq!(
+        block_on(editing.send(&files, false)),
+        Ok(Saved::ChangedThere)
+    );
+    assert_eq!(
+        tree.read("/etc/app.conf"),
+        Some(b"somebody else's".to_vec())
+    );
+    assert!(block_on(editing.is_changed()), "it is still to be sent");
+    assert_eq!(block_on(editing.send(&files, true)), Ok(Saved::Sent));
+    assert_eq!(tree.read("/etc/app.conf"), Some(b"mine".to_vec()));
 }

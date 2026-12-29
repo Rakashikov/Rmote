@@ -1,23 +1,32 @@
 //! The files of a server, in a channel of a connection that terminals use, too.
 
-use std::{cmp::Ordering, future::Future, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use russh_sftp::{
     client::{Config, SftpSession, error::Error as SftpError},
     protocol::{FileAttributes, FileType, StatusCode},
 };
 use thiserror::Error;
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
 
 use crate::{
     RemotePath, remote,
     session::{Aborted, Server, aside, net},
+    shown,
 };
 
 /// Questions that wait for an answer at the same time.
 const AT_ONCE: usize = 32;
 /// Nobody waits until more than this is counted.
 const COUNTED: u64 = 100_000;
+/// A longer list of users is not read.
+const PEOPLE: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FileError {
@@ -76,6 +85,11 @@ pub struct Item {
     pub modified: Option<u32>,
     /// Only a link can say yes.
     pub leads_to_folder: bool,
+    /// Who may do what, without the kind.
+    pub mode: Option<u32>,
+    /// The number, when the server knows no name for it.
+    pub owner: Option<String>,
+    pub group: Option<String>,
 }
 
 impl Item {
@@ -99,9 +113,95 @@ pub struct Inside {
 #[derive(Clone)]
 pub struct Files {
     pub(crate) sftp: Arc<SftpSession>,
+    /// It must be able to end while somebody still looks.
+    pub(crate) server: Weak<Server>,
+    people: Arc<OnceCell<People>>,
+}
+
+/// The names behind the numbers of users and groups.
+#[derive(Default)]
+struct People {
+    users: HashMap<u32, String>,
+    groups: HashMap<u32, String>,
+}
+
+impl People {
+    async fn read(sftp: &SftpSession) -> Self {
+        let (users, groups) =
+            tokio::join!(names_in(sftp, "/etc/passwd"), names_in(sftp, "/etc/group"));
+        Self { users, groups }
+    }
+}
+
+/// Without the file there are only numbers.
+async fn names_in(sftp: &SftpSession, file: &str) -> HashMap<u32, String> {
+    let about = sftp.metadata(file).await;
+    if !about.is_ok_and(|about| about.len() <= PEOPLE) {
+        return HashMap::new();
+    }
+    named(&sftp.read(file).await.unwrap_or_default())
+}
+
+/// Lines such as `root:x:0:0:…`.
+fn named(text: &[u8]) -> HashMap<u32, String> {
+    let lines = text.split(|byte| *byte == b'\n');
+    let names = lines.filter_map(|line| {
+        let mut parts = line.split(|byte| *byte == b':');
+        let (name, number) = (parts.next()?, parts.nth(1)?);
+        let number = std::str::from_utf8(number).ok()?.parse().ok()?;
+        Some((number, shown(name)))
+    });
+    // The first one counts, as on the server.
+    names.fold(HashMap::new(), |mut all, (number, name)| {
+        all.entry(number).or_insert(name);
+        all
+    })
 }
 
 impl Files {
+    pub(crate) fn new(sftp: Arc<SftpSession>, server: &Arc<Server>) -> Self {
+        Self {
+            sftp,
+            server: Arc::downgrade(server),
+            people: Arc::default(),
+        }
+    }
+
+    /// What is there now, behind links.
+    pub fn look(
+        &self,
+        path: &RemotePath,
+    ) -> impl Future<Output = Result<Item, FileError>> + Send + use<> {
+        let (files, path) = (self.clone(), path.clone());
+        on_net(async move {
+            let about = files.sftp.metadata(path.as_bytes()).await?;
+            let mut item = item(path.name().unwrap_or(b"/").to_vec(), &about);
+            files.name_people(std::slice::from_mut(&mut item)).await;
+            Ok(item)
+        })
+    }
+
+    async fn name_people(&self, items: &mut [Item]) {
+        if items
+            .iter()
+            .all(|item| item.owner.is_none() && item.group.is_none())
+        {
+            return;
+        }
+        let read = || People::read(&self.sftp);
+        let people = self.people.get_or_init(read).await;
+        let name = |known: &HashMap<u32, String>, who: &mut Option<String>| {
+            let number = who.as_ref().and_then(|number| number.parse().ok());
+            if let Some(name) = number.and_then(|number| known.get(&number)) {
+                *who = Some(name.clone());
+            }
+        };
+        for item in items {
+            name(&people.users, &mut item.owner);
+            name(&people.groups, &mut item.group);
+        }
+    }
+
     pub fn home(&self) -> impl Future<Output = Result<RemotePath, FileError>> + Send + use<> {
         self.find(&RemotePath::new("."))
     }
@@ -123,9 +223,11 @@ impl Files {
         &self,
         folder: &RemotePath,
     ) -> impl Future<Output = Result<Vec<Item>, FileError>> + Send + use<> {
-        let (sftp, folder) = (self.sftp.clone(), folder.clone());
+        let (files, folder) = (self.clone(), folder.clone());
         on_net(async move {
-            let mut items = items(&sftp, &folder).await?;
+            let sftp = &files.sftp;
+            let mut items = items(sftp, &folder).await?;
+            files.name_people(&mut items).await;
             let links = items.iter().enumerate();
             let links = links.filter(|(_, item)| item.kind == Kind::Link);
             let links: Vec<_> = links
@@ -316,19 +418,24 @@ pub(crate) async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result
     }
 }
 
+fn item(name: Vec<u8>, about: &FileAttributes) -> Item {
+    let number = |number: Option<u32>| number.map(|number| number.to_string());
+    Item {
+        name,
+        kind: kind(about),
+        size: about.len(),
+        modified: about.mtime,
+        leads_to_folder: false,
+        mode: about.permissions.map(|mode| mode & 0o7777),
+        owner: number(about.uid),
+        group: number(about.gid),
+    }
+}
+
 /// In the order of the server. A name with `/` would lead somewhere else.
 pub(crate) async fn items(sftp: &SftpSession, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
     let entries = sftp.read_dir(folder.as_bytes()).await?;
-    let items = entries.map(|entry| {
-        let about = entry.metadata();
-        Item {
-            name: entry.file_name().into_bytes(),
-            kind: kind(&about),
-            size: about.len(),
-            modified: about.mtime,
-            leads_to_folder: false,
-        }
-    });
+    let items = entries.map(|entry| item(entry.file_name().into_bytes(), &entry.metadata()));
     let is_name = |name: &[u8]| !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/');
     Ok(items.filter(|item| is_name(&item.name)).collect())
 }
@@ -437,9 +544,7 @@ pub async fn open(
             true => FileError::Lost,
             false => FileError::Unsupported,
         })?;
-        Ok(Files {
-            sftp: Arc::new(sftp),
-        })
+        Ok(Files::new(Arc::new(sftp), &server))
     };
     let late = || FileError::Io("The server did not answer in time".to_owned());
     timeout(wait, opening).await.unwrap_or_else(|_| Err(late()))
