@@ -11,6 +11,18 @@ use rmote_terminal::{Colors, Extent, Screen, Size, Spot, Way};
 const PIECE: usize = 64 * 1024;
 const ALL: usize = 100 * 1024 * 1024;
 
+fn speed(screen: &mut Screen, text: &str) -> f64 {
+    let start = Instant::now();
+    let mut fed = 0;
+    while fed < ALL {
+        for piece in text.as_bytes().chunks(PIECE) {
+            black_box(screen.feed(piece));
+            fed += piece.len();
+        }
+    }
+    fed as f64 / 1024. / 1024. / start.elapsed().as_secs_f64()
+}
+
 fn main() {
     let mut text = String::new();
     for line in 0u32.. {
@@ -23,18 +35,20 @@ fn main() {
              \x1b[48;2;20;{shade};90mсервер {line}\x1b[0m some more plain words to fill the line\r\n"
         );
     }
-    let mut screen = Screen::new(Size::new(200, 60), Colors::default());
-    let start = Instant::now();
-    let mut fed = 0;
-    while fed < ALL {
-        for piece in text.as_bytes().chunks(PIECE) {
-            black_box(screen.feed(piece));
-            fed += piece.len();
+    // The same as the answers of commands with a hundred lines each.
+    let mut commands = String::new();
+    for (ix, line) in text.split_inclusive('\n').enumerate() {
+        if ix % 100 == 0 {
+            commands += "\x1b]133;D;0;word\x07\x1b]133;A;word\x07$ \x1b]133;B;word\x07ls\r\n\x1b]133;C;word\x07";
         }
+        commands += line;
     }
-    let took = start.elapsed();
-    let megabytes = fed as f64 / 1024. / 1024.;
-    println!("feed      {:>8.0} MB/s", megabytes / took.as_secs_f64());
+    let mut screen = Screen::new(Size::new(200, 60), Colors::default());
+    screen.listen_for("word".to_owned());
+    for _ in 0..3 {
+        println!("feed      {:>8.0} MB/s", speed(&mut screen, &text));
+        println!("commands  {:>8.0} MB/s", speed(&mut screen, &commands));
+    }
 
     let mut times: Vec<Duration> = (0..1000)
         .map(|_| {

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::words;
+use crate::{blocks::Seen, words};
 
 /// In cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +128,8 @@ pub struct Snapshot {
     /// How many lines there are above the screen.
     pub history: usize,
     pub modes: Modes,
+    /// The commands that are in sight, from top to bottom.
+    pub blocks: Vec<Seen>,
 }
 
 impl Snapshot {

@@ -590,7 +590,7 @@ impl Reader {
                 ScreenEvent::Folder { computer, path } => {
                     self.news().folder = Some((computer, path));
                 }
-                ScreenEvent::Bell => {}
+                ScreenEvent::Bell | ScreenEvent::Began { .. } | ScreenEvent::Ended { .. } => {}
             }
         }
     }

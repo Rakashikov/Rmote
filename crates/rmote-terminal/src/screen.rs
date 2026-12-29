@@ -3,7 +3,7 @@
 use std::{
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -20,11 +20,9 @@ use alacritty_terminal::{
     vte::ansi::{self, Color, NamedColor, Processor, Rgb},
 };
 
-use crate::limits::{Commands, Limited};
+use crate::blocks::{Block, Blocks, HISTORY, SPARE};
+use crate::limits::{Commands, Limited, Part};
 use crate::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
-
-/// Lines that are kept above the screen.
-const HISTORY: usize = 10_000;
 
 /// What the limits are counted for.
 const PIECE: usize = 1024;
@@ -93,6 +91,17 @@ pub enum ScreenEvent {
         computer: String,
         path: Vec<u8>,
     },
+    /// A command of the shell began.
+    Began {
+        block: u64,
+    },
+    /// And is over. The block may be gone already, when its lines are.
+    Ended {
+        block: u64,
+        command: String,
+        code: Option<i32>,
+        lasted: Duration,
+    },
 }
 
 /// Keeps what the terminal says until the bytes are read.
@@ -124,7 +133,7 @@ impl Dimensions for Size {
 
 fn config() -> Config {
     Config {
-        scrolling_history: HISTORY,
+        scrolling_history: HISTORY + SPARE,
         // Who reads the clipboard could read passwords.
         osc52: Osc52::OnlyCopy,
         ..Config::default()
@@ -136,6 +145,8 @@ pub struct Screen {
     ear: Ear,
     parser: Processor,
     commands: Commands,
+    blocks: Blocks,
+    folder: Option<Vec<u8>>,
     size: Size,
     colors: Colors,
 }
@@ -148,6 +159,8 @@ impl Screen {
             ear,
             parser: Processor::new(),
             commands: Commands::default(),
+            blocks: Blocks::default(),
+            folder: None,
             size,
             colors,
         }
@@ -159,19 +172,120 @@ impl Screen {
             term,
             parser,
             commands,
+            blocks,
+            folder,
             ..
         } = self;
+        let mut told = Vec::new();
         for piece in bytes.chunks(PIECE) {
-            commands.filter(piece, |piece| {
-                // This may be the end of a picture that was held back, and show all of it.
-                let bytes = piece.len() + parser.sync_bytes_count();
-                parser.advance(&mut Limited::new(term, bytes), piece);
+            commands.filter(piece, |part| match part {
+                Part::Bytes(piece) => {
+                    // This may be the end of a picture that was held back, and show all of it.
+                    let bytes = piece.len() + parser.sync_bytes_count();
+                    parser.advance(&mut Limited::new(term, blocks, bytes), piece);
+                }
+                Part::Folder(address) => {
+                    if let Some(event) = read_folder(&address) {
+                        if let ScreenEvent::Folder { path, .. } = &event {
+                            *folder = Some(path.clone());
+                        }
+                        told.push(event);
+                    }
+                }
+                Part::Sign(said) => {
+                    if !blocks.is_mine(&said) {
+                        return;
+                    }
+                    // The cursor has to be where the shell thinks it is.
+                    let held_back = parser.sync_bytes_count();
+                    if held_back > 0 {
+                        parser.stop_sync(&mut Limited::new(term, blocks, held_back));
+                    }
+                    // What is remembered from here on must not be counted off later.
+                    blocks.trim(term);
+                    let event = blocks.sign(term, &said, folder.as_deref());
+                    told.extend(event.map(|event| match event {
+                        Ok(block) => ScreenEvent::Began { block },
+                        Err(over) => ScreenEvent::Ended {
+                            block: over.id,
+                            command: over.command,
+                            code: over.code,
+                            lasted: over.lasted,
+                        },
+                    }));
+                }
             });
+            blocks.trim(term);
         }
-        let folder = self.commands.folder();
         let mut events = self.heard();
-        events.extend(folder.and_then(|address| read_folder(&address)));
+        events.extend(told);
         events
+    }
+
+    /// From now on signs of the shell with this word tell where its commands begin.
+    pub fn listen_for(&mut self, word: String) {
+        self.blocks.listen_for(word);
+    }
+
+    /// The commands whose lines are still here, the oldest first.
+    pub fn blocks(&self) -> &[Block] {
+        self.blocks.all()
+    }
+
+    /// What a command has printed, if it is still here and anything at all.
+    pub fn output(&self, id: u64) -> Option<String> {
+        let block = self.blocks.get(id)?;
+        let end = block.end.unwrap_or_else(|| {
+            let cursor = self.term.grid().cursor.point.line.0;
+            self.blocks.top(&self.term) + i64::from(cursor) + 1
+        });
+        let first = self.first_line();
+        if end <= block.output.max(first) {
+            return None;
+        }
+        let start = self.blocks.line(&self.term, block.output.max(first))?;
+        let end = self.blocks.line(&self.term, end - 1)?;
+        let text = self.term.bounds_to_string(
+            Point::new(start, Column(0)),
+            Point::new(end, self.term.last_column()),
+        );
+        let text = text.trim_end();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// The oldest line that is still here.
+    fn first_line(&self) -> i64 {
+        self.blocks.top(&self.term) + i64::from(self.term.topmost_line().0)
+    }
+
+    /// One row, by its number since the beginning.
+    pub fn text_of(&self, line: i64) -> Option<String> {
+        let line = self.blocks.line(&self.term, line)?;
+        let text = self.term.bounds_to_string(
+            Point::new(line, Column(0)),
+            Point::new(line, self.term.last_column()),
+        );
+        Some(text.trim_end().to_owned())
+    }
+
+    /// Shows the prompt of the next command on top. `false` when there is none.
+    pub fn scroll_to_block(&mut self, way: Way) -> bool {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let top = self.blocks.top(&self.term);
+        let shown = top - i64::try_from(self.term.grid().display_offset()).unwrap_or(0);
+        let first = self.first_line();
+        let mut heads = self.blocks().iter().map(|block| block.prompt);
+        let head = match way {
+            Way::Older => heads.rev().find(|head| *head < shown && *head >= first),
+            Way::Newer => heads.find(|head| *head > shown),
+        };
+        let Some(head) = head else {
+            return false;
+        };
+        self.scroll_to(usize::try_from(top - head).unwrap_or(0));
+        true
     }
 
     /// The colours that programs hear of from now on.
@@ -204,8 +318,10 @@ impl Screen {
     /// The picture was not finished in time: shows what there is.
     pub fn show_held_back(&mut self) -> Vec<ScreenEvent> {
         let held_back = self.parser.sync_bytes_count();
+        let (term, blocks) = (&mut self.term, &mut self.blocks);
         self.parser
-            .stop_sync(&mut Limited::new(&mut self.term, held_back));
+            .stop_sync(&mut Limited::new(term, blocks, held_back));
+        blocks.trim(term);
         self.heard()
     }
 
@@ -237,8 +353,18 @@ impl Screen {
 
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
+            let is_hidden = self.term.mode().contains(TermMode::ALT_SCREEN);
+            // Behind another screen the places are marked already, until it goes.
+            let moves = size.columns != self.size.columns && !is_hidden;
+            if moves {
+                self.blocks.mark(&mut self.term);
+            }
             self.size = size;
             self.term.resize(size);
+            if moves {
+                self.blocks.find_again(&mut self.term);
+            }
+            self.blocks.trim(&mut self.term);
         }
     }
 
@@ -378,6 +504,7 @@ impl Screen {
             offset,
             history: self.term.grid().history_size(),
             modes: self.modes(),
+            blocks: self.blocks.seen(&self.term),
         }
     }
 
