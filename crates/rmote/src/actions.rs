@@ -16,6 +16,12 @@ pub const START: &str = "Start";
 /// The key context of the list of servers.
 pub const HOSTS: &str = "Hosts";
 
+/// The key context of the files of a server.
+pub const FILES: &str = "Files";
+
+/// The key context of the bar with their folder.
+pub const FILE_PATH: &str = "FilePath";
+
 actions!(
     rmote,
     [
@@ -36,6 +42,20 @@ actions!(
         HostFold,
         HostUnfold,
         HostLeave,
+        ToggleFiles,
+        FileUp,
+        FileDown,
+        FilePickUp,
+        FilePickDown,
+        FilePageUp,
+        FilePageDown,
+        FileFirst,
+        FileLast,
+        FileAll,
+        FileEnter,
+        FileParent,
+        FileRefresh,
+        FilesLeave,
         Duplicate,
         CloseTab,
         NextTab,
@@ -71,6 +91,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-n", QuickConnect, window),
         KeyBinding::new("escape", CloseStart, Some(START)),
         KeyBinding::new("ctrl-shift-d", Duplicate, window),
+        KeyBinding::new("ctrl-shift-e", ToggleFiles, window),
         KeyBinding::new("ctrl-shift-w", CloseTab, window),
         KeyBinding::new("ctrl-tab", NextTab, window),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
@@ -83,6 +104,24 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("left", HostFold, hosts),
         KeyBinding::new("right", HostUnfold, hosts),
         KeyBinding::new("escape", HostLeave, hosts),
+    ]);
+    let files = Some(FILES);
+    cx.bind_keys([
+        KeyBinding::new("up", FileUp, files),
+        KeyBinding::new("down", FileDown, files),
+        KeyBinding::new("shift-up", FilePickUp, files),
+        KeyBinding::new("shift-down", FilePickDown, files),
+        KeyBinding::new("pageup", FilePageUp, files),
+        KeyBinding::new("pagedown", FilePageDown, files),
+        KeyBinding::new("home", FileFirst, files),
+        KeyBinding::new("end", FileLast, files),
+        KeyBinding::new("ctrl-a", FileAll, files),
+        KeyBinding::new("enter", FileEnter, files),
+        KeyBinding::new("backspace", FileParent, files),
+        KeyBinding::new("f5", FileRefresh, files),
+        KeyBinding::new("escape", FilesLeave, files),
+        KeyBinding::new("f5", FileRefresh, Some("FilePath > Input")),
+        KeyBinding::new("escape", FilesLeave, Some("FilePath > Input")),
     ]);
     // The menu bar inside the window reads the first list, a system menu bar the second.
     let owned = menus().into_iter().map(Menu::owned).collect();

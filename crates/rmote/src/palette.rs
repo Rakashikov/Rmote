@@ -24,6 +24,7 @@ enum Act {
     NewConnection,
     Duplicate,
     Reconnect,
+    Files,
     CloseTab,
     Find,
 }
@@ -122,6 +123,7 @@ impl Workspace {
             ("New connection", Act::NewConnection, true),
             ("Duplicate tab", Act::Duplicate, has_tab),
             ("Reconnect", Act::Reconnect, is_remote),
+            ("Show or hide files", Act::Files, is_remote),
             ("Find in the terminal", Act::Find, has_tab),
             ("Close tab", Act::CloseTab, has_tab),
         ];
@@ -161,6 +163,7 @@ fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpu
             Act::QuickConnect => this.show_start(window, cx),
             Act::Duplicate => this.duplicate_active(window, cx),
             Act::Reconnect => this.reconnect_active(window, cx),
+            Act::Files => this.toggle_files(window, cx),
             Act::CloseTab => this.close_active(window, cx),
             Act::Find => window.dispatch_action(Box::new(Find), cx),
             Act::NewConnection => {}

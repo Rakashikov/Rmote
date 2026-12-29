@@ -12,6 +12,9 @@ pub struct Place {
     pub window: Option<WindowPlace>,
     /// The width of the list of servers.
     pub sidebar: Option<f32>,
+    pub files_hidden: bool,
+    /// The width of the files of a server.
+    pub files_width: Option<f32>,
     pub closed_folders: BTreeSet<String>,
     pub tabs: Vec<TabPlace>,
     pub active: usize,

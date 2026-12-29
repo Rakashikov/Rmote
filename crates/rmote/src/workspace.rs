@@ -31,10 +31,11 @@ use rmote_core::{
 use crate::{
     actions::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        ShowPalette,
+        ShowPalette, ToggleFiles,
     },
     connection::{Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
+    file_panel::{FilePanel, Leave},
     host_dialog,
     library::{Kept, Library, NotWritten},
     logo::logo,
@@ -57,8 +58,13 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
     columns: Entity<ResizableState>,
+    /// The width of the files.
+    file_columns: Entity<ResizableState>,
     /// With which it begins.
     sidebar_width: Pixels,
+    files_width: Pixels,
+    /// The user does not want to see the files of servers.
+    files_hidden: bool,
     /// `None` when nothing is remembered.
     places: Option<Store<Place>>,
     window_place: Option<WindowPlace>,
@@ -88,6 +94,8 @@ struct Tab {
     name: SharedString,
     terminal: Entity<Terminal>,
     view: Entity<TerminalView>,
+    /// The files of its server.
+    files: Option<Entity<FilePanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,6 +145,7 @@ impl Workspace {
                 _ => {}
             });
         let columns = cx.new(|_| ResizableState::default());
+        let file_columns = cx.new(|_| ResizableState::default());
         let this = cx.entity();
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
@@ -146,6 +155,7 @@ impl Workspace {
             }),
             cx.subscribe(&sidebar, |this, _, _: &Folded, cx| this.remember_soon(cx)),
             cx.observe(&columns, |this, _, cx| this.remember_soon(cx)),
+            cx.observe(&file_columns, |this, _, cx| this.remember_soon(cx)),
             cx.observe_window_bounds(window, |this, window, cx| {
                 if let Some(place) = WindowPlace::of(window, cx) {
                     this.window_place = Some(place);
@@ -174,8 +184,11 @@ impl Workspace {
             library,
             sidebar,
             columns,
+            file_columns,
             places,
             sidebar_width: theme::sidebar_width(place.sidebar),
+            files_width: theme::files_width(place.files_width),
+            files_hidden: place.files_hidden,
             window_place: place.window,
             place: place.clone(),
             remembering: None,
@@ -243,9 +256,12 @@ impl Workspace {
         };
         // Nothing before the first drawing.
         let sidebar = self.columns.read(cx).sizes().first().copied();
+        let files = self.file_columns.read(cx).sizes().get(1).copied();
         Place {
             window: self.window_place,
             sidebar: sidebar.map(f32::from).or(self.place.sidebar),
+            files_hidden: self.files_hidden,
+            files_width: files.map(f32::from).or(self.place.files_width),
             closed_folders: self.sidebar.read(cx).closed().clone(),
             tabs: self.tabs.iter().map(tab).collect(),
             active: self.active,
@@ -327,6 +343,34 @@ impl Workspace {
 
     pub(crate) fn is_remote(&self, cx: &App) -> bool {
         self.has_tab() && self.connection(cx).is_some()
+    }
+
+    pub(crate) fn shows_files(&self) -> bool {
+        !self.files_hidden
+    }
+
+    /// Of the server of the tab in sight, also when they are hidden.
+    pub fn file_panel(&self, _: &App) -> Option<&Entity<FilePanel>> {
+        let tab = self.tabs.get(self.active).filter(|_| !self.is_start);
+        tab?.files.as_ref()
+    }
+
+    fn files_in_sight(&self, cx: &App) -> Option<&Entity<FilePanel>> {
+        self.file_panel(cx).filter(|_| self.shows_files())
+    }
+
+    pub(crate) fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_panel(cx).is_none() {
+            return;
+        }
+        self.files_hidden = !self.files_hidden;
+        let is_shown = self.shows_files();
+        for panel in self.tabs.iter().filter_map(|tab| tab.files.clone()) {
+            panel.update(cx, |panel, cx| panel.show(is_shown, window, cx));
+        }
+        // The panel may have had the keys.
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,6 +639,7 @@ impl Workspace {
 
     fn add_tab(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         let mut subscriptions = Vec::new();
+        let mut files = None;
         let name = match &source {
             Source::Program(program) => program.name.clone().into(),
             Source::Server(connection) => {
@@ -607,6 +652,20 @@ impl Workspace {
                         this.ask(window, cx);
                     },
                 ));
+                let mut others = self.tabs.iter();
+                let other = others.find(|tab| tab.connection(cx) == Some(connection));
+                let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
+                    let (connection, is_shown) = (connection.clone(), self.shows_files());
+                    cx.new(|cx| FilePanel::new(connection, is_shown, window, cx))
+                });
+                subscriptions.push(cx.subscribe_in(
+                    &panel,
+                    window,
+                    |this, _, _: &Leave, window, cx| {
+                        this.focus_active(window, cx);
+                    },
+                ));
+                files = Some(panel);
                 SharedString::default()
             }
         };
@@ -620,6 +679,7 @@ impl Workspace {
             name,
             terminal,
             view,
+            files,
             _subscriptions: subscriptions,
         });
     }
@@ -1111,6 +1171,28 @@ impl Render for Workspace {
             Some(tab) if !self.is_start => self.render_active(tab, cx),
             _ => self.render_start(cx).into_any_element(),
         };
+        let width = window.viewport_size().width;
+        // Too little of the terminal would be left.
+        let has_room = width >= theme::WORDS_WIDTH;
+        let files = self.files_in_sight(cx).filter(|_| has_room).cloned();
+        let sidebar = self.columns.read(cx).sizes().first().copied();
+        let rest = width - sidebar.unwrap_or(self.sidebar_width) - theme::MIDDLE_LEAST;
+        let files_most = rest.clamp(theme::FILES_LEAST, theme::FILES_MOST);
+        // A group of their own: a panel that comes into sight later would lose its width.
+        let middle = match files {
+            Some(files) => h_resizable("file columns")
+                .with_state(&self.file_columns)
+                .child(resizable_panel().child(middle))
+                .child(
+                    resizable_panel()
+                        .size(self.files_width)
+                        .size_range(theme::FILES_LEAST..files_most)
+                        .fixed()
+                        .child(files),
+                )
+                .into_any_element(),
+            None => middle,
+        };
         v_flex()
             .size_full()
             .key_context(CONTEXT)
@@ -1127,6 +1209,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
                 this.show_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFiles, window, cx| {
+                this.toggle_files(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
                 this.duplicate_active(window, cx);

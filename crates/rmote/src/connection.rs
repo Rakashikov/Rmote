@@ -4,7 +4,10 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
-use rmote_core::{Address, Answer, Error, Host, Question, Said, Session, Settings, Shell, Status};
+use rmote_core::{
+    Address, Answer, Error, FileError, Files, Host, Question, Said, Session, Settings, Shell,
+    Status,
+};
 
 use crate::controls::Dot;
 
@@ -229,6 +232,16 @@ impl Connection {
             match shell {
                 Some(shell) => shell.await,
                 None => Err(Error::Lost),
+            }
+        }
+    }
+
+    pub fn files(&self) -> impl Future<Output = Result<Files, FileError>> + Send + use<> {
+        let files = self.session.as_ref().map(Session::files);
+        async move {
+            match files {
+                Some(files) => files.await,
+                None => Err(FileError::Lost),
             }
         }
     }

@@ -1,0 +1,620 @@
+//! The files of a server, beside its terminal. The tabs on one server share the panel.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, h_flex,
+        input::{Input, InputEvent, InputState},
+        scroll::Scrollbar,
+        tooltip::Tooltip,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    uniform_list,
+};
+use jiff::{Timestamp, tz::TimeZone};
+use rmote_core::{FileError, Files, Item, Kind, RemotePath, shown};
+
+use crate::{
+    actions::{
+        FILE_PATH, FILES, FileAll, FileDown, FileEnter, FileFirst, FileLast, FilePageDown,
+        FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileUp, FilesLeave,
+    },
+    connection::{Connection, StatusChanged},
+    controls, theme,
+    workspace::now,
+};
+
+pub struct FilePanel {
+    connection: Entity<Connection>,
+    field: Entity<InputState>,
+    focus: FocusHandle,
+    /// `None` until the first folder was read, or after the server has let go of it.
+    files: Option<Files>,
+    path: Option<RemotePath>,
+    /// Where it is on the way to.
+    heading: Option<RemotePath>,
+    items: Vec<Item>,
+    picked: BTreeSet<usize>,
+    /// Where the arrows go on from, and where a range began.
+    cursor: usize,
+    anchor: usize,
+    /// Why nothing came of the last wish.
+    complaint: Option<SharedString>,
+    /// The server knows nothing of files.
+    is_unsupported: bool,
+    /// Nobody needs the files of a panel that is out of sight.
+    is_shown: bool,
+    /// Which round of the connection the files are from.
+    round: usize,
+    /// A newer one takes its place, so that an old answer never comes.
+    reading: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The keys go back to the terminal.
+pub struct Leave;
+
+impl EventEmitter<Leave> for FilePanel {}
+
+/// Which folder is wanted.
+enum Goal {
+    Home,
+    /// As somebody typed it.
+    Typed(RemotePath),
+    Folder(RemotePath),
+}
+
+impl FilePanel {
+    pub fn new(
+        connection: Entity<Connection>,
+        is_shown: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = cx.new(|cx| InputState::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &connection,
+                window,
+                |this, _, _: &StatusChanged, window, cx| {
+                    this.follow(window, cx);
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.go_as_typed(window, cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            connection,
+            field,
+            focus: cx.focus_handle(),
+            files: None,
+            path: None,
+            heading: None,
+            items: Vec::new(),
+            picked: BTreeSet::new(),
+            cursor: 0,
+            anchor: 0,
+            complaint: None,
+            is_unsupported: false,
+            is_shown,
+            round: 0,
+            reading: None,
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        this.follow(window, cx);
+        this
+    }
+
+    pub fn show(&mut self, is_shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_shown = is_shown;
+        self.follow(window, cx);
+    }
+
+    /// The folder in sight.
+    pub fn path(&self) -> Option<&RemotePath> {
+        self.path.as_ref()
+    }
+
+    pub fn picked(&self) -> Vec<&Item> {
+        let picked = self.picked.iter();
+        picked.filter_map(|ix| self.items.get(*ix)).collect()
+    }
+
+    fn works(&self, cx: &App) -> bool {
+        self.connection.read(cx).works()
+    }
+
+    /// Reads the folder again when the connection has come back.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = self.connection.read(cx);
+        let round = connection.round();
+        if !connection.works() {
+            self.reading = None;
+            self.heading = None;
+            self.files = None;
+        } else if self.is_shown && self.round != round {
+            self.round = round;
+            self.files = None;
+            self.refresh(window, cx);
+        }
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.heading.as_ref().or(self.path.as_ref()).cloned();
+        self.go(folder.map_or(Goal::Home, Goal::Folder), None, window, cx);
+    }
+
+    /// `pick` is a name to stand on there.
+    fn go(
+        &mut self,
+        goal: Goal,
+        pick: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.works(cx) {
+            return;
+        }
+        self.heading = match &goal {
+            Goal::Folder(path) => Some(path.clone()),
+            Goal::Home | Goal::Typed(_) => None,
+        };
+        let known = self.files.clone();
+        let opening = known.is_none().then(|| self.connection.read(cx).files());
+        self.reading = Some(cx.spawn_in(window, async move |this, cx| {
+            let read = async {
+                let files = match (known, opening) {
+                    (Some(files), _) => files,
+                    (None, Some(opening)) => opening.await?,
+                    (None, None) => return Err(FileError::Lost),
+                };
+                let path = match goal {
+                    Goal::Home => files.home().await?,
+                    Goal::Typed(path) => files.find(&path).await?,
+                    Goal::Folder(path) => path,
+                };
+                let items = files.list(&path).await?;
+                Ok((files, path, items))
+            };
+            let read = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match read {
+                    Ok((files, path, items)) => {
+                        this.files = Some(files);
+                        this.arrive(path, items, pick, window, cx);
+                    }
+                    Err(error) => this.complain(&error),
+                }
+                this.reading = None;
+                this.heading = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn complain(&mut self, error: &FileError) {
+        self.is_unsupported = matches!(error, FileError::Unsupported) && self.path.is_none();
+        if matches!(error, FileError::Lost) {
+            // Only the files may be gone. The next wish opens them anew.
+            self.files = None;
+        }
+        self.complaint = Some(format!("{error}.").into());
+    }
+
+    fn arrive(
+        &mut self,
+        path: RemotePath,
+        items: Vec<Item>,
+        pick: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_same = self.path.as_ref() == Some(&path);
+        // What was picked may be somewhere else in the list now.
+        let names: HashSet<Vec<u8>> = match pick {
+            Some(name) => [name].into(),
+            None if is_same => self.picked().iter().map(|item| item.name.clone()).collect(),
+            None => HashSet::new(),
+        };
+        let cursor = self.items.get(self.cursor).map(|item| item.name.clone());
+        let places = items.iter().enumerate();
+        self.picked = places
+            .filter(|(_, item)| names.contains(&item.name))
+            .map(|(ix, _)| ix)
+            .collect();
+        let cursor = cursor.filter(|_| is_same);
+        let same = cursor.and_then(|name| items.iter().position(|item| item.name == name));
+        self.cursor = same.or(self.picked.first().copied()).unwrap_or_default();
+        self.anchor = self.cursor;
+        self.items = items;
+        self.complaint = None;
+        self.is_unsupported = false;
+        if !is_same {
+            self.scroll
+                .scroll_to_item(self.cursor, ScrollStrategy::Center);
+        }
+        let is_typing = self.field.focus_handle(cx).is_focused(window);
+        self.path = Some(path);
+        if !is_same || !is_typing {
+            self.write_path(window, cx);
+        }
+    }
+
+    fn write_path(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.path.as_ref().map(ToString::to_string);
+        self.field.update(cx, |field, cx| {
+            field.set_value(text.unwrap_or_default(), window, cx);
+        });
+    }
+
+    fn go_as_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.field.read(cx).value();
+        let typed = typed.trim();
+        let goal = match &self.path {
+            // A name with odd bytes is shown in another way than it is.
+            Some(path) if path.to_string() == typed => Goal::Folder(path.clone()),
+            _ => match typed.strip_prefix('~') {
+                _ if typed.is_empty() => Goal::Home,
+                Some("" | "/") => Goal::Home,
+                Some(rest) if rest.starts_with('/') => {
+                    Goal::Typed(RemotePath::new(rest.trim_start_matches('/')))
+                }
+                _ => Goal::Typed(RemotePath::new(typed)),
+            },
+        };
+        self.go(goal, None, window, cx);
+        self.focus.focus(window, cx);
+    }
+
+    fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Pressed again before the last folder came, it goes on from there.
+        let Some(path) = self.heading.as_ref().or(self.path.as_ref()) else {
+            return;
+        };
+        let Some(parent) = path.parent() else { return };
+        let name = path.name().map(<[u8]>::to_vec);
+        self.go(Goal::Folder(parent), name, window, cx);
+        self.focus.focus(window, cx);
+    }
+
+    fn enter(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(path), Some(item)) = (&self.path, self.items.get(ix)) else {
+            return;
+        };
+        if item.opens() {
+            // The way up leads back to a link, not to where it points.
+            self.go(Goal::Folder(path.join(&item.name)), None, window, cx);
+        }
+    }
+
+    fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if modifiers.shift {
+            self.pick_range(ix, cx);
+            return;
+        }
+        if !modifiers.secondary(cx) {
+            self.picked.clear();
+        }
+        if !self.picked.remove(&ix) {
+            self.picked.insert(ix);
+        }
+        self.cursor = ix;
+        self.anchor = ix;
+        cx.notify();
+    }
+
+    fn pick_range(&mut self, to: usize, cx: &mut Context<Self>) {
+        self.cursor = to;
+        self.picked = (self.anchor.min(to)..=self.anchor.max(to)).collect();
+        cx.notify();
+    }
+
+    /// With the keys. The first one only says where they are.
+    fn walk(&mut self, by: isize, is_range: bool, cx: &mut Context<Self>) {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        let to = if self.picked.is_empty() && matches!(by, 1 | -1) {
+            self.cursor
+        } else {
+            self.cursor.saturating_add_signed(by)
+        };
+        let to = to.min(last);
+        if is_range {
+            self.pick_range(to, cx);
+        } else {
+            self.picked = [to].into();
+            self.cursor = to;
+            self.anchor = to;
+        }
+        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_path(window, cx);
+        self.complaint = None;
+        cx.emit(Leave);
+        cx.notify();
+    }
+
+    fn render_row(&self, ix: usize, zone: &TimeZone, cx: &Context<Self>) -> AnyElement {
+        let Some(item) = self.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme();
+        let name = SharedString::from(shown(&item.name));
+        let is_file = item.kind == Kind::File;
+        let size = if is_file {
+            bytes(item.size)
+        } else {
+            String::new()
+        };
+        let modified = item.modified.map(u64::from);
+        let date = modified.map(|at| day(at, now(), zone)).unwrap_or_default();
+        let said = match modified.map(|at| minute(at, zone)) {
+            Some(minute) => format!("{name}\n{minute}"),
+            None => name.to_string(),
+        };
+        let icon = match item.kind {
+            Kind::Folder => IconName::Folder,
+            Kind::Link if item.leads_to_folder => IconName::FolderSymlink,
+            Kind::Link => IconName::FileSymlink,
+            Kind::File | Kind::Other => IconName::File,
+        };
+        let note = || {
+            div()
+                .flex_none()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.muted_foreground)
+        };
+        let row = h_flex()
+            .id(SharedString::from(format!("file {name}")))
+            .test_support()
+            .h(theme::ROW_HEIGHT)
+            .w_full()
+            .px_3()
+            .gap_2()
+            .when(self.picked.contains(&ix), |row| row.bg(colors.list_active))
+            .hover(|row| row.bg(colors.list_hover))
+            .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                if event.click_count() == 2 && !modifiers.modified() {
+                    this.enter(ix, window, cx);
+                } else {
+                    this.pick(ix, modifiers, cx);
+                }
+            }))
+            .child(Icon::new(icon).flex_none().text_color(if item.opens() {
+                colors.link
+            } else {
+                colors.muted_foreground
+            }))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(note().child(size))
+            .child(note().w(theme::DATE_WIDTH).text_right().child(date));
+        // Two names may look the same, so the place tells them apart.
+        div().id(("place", ix)).child(row).into_any_element()
+    }
+
+    fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .key_context(FILE_PATH)
+            .flex_none()
+            .h(theme::SIDEBAR_HEADER)
+            .pl_1p5()
+            .pr_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                controls::icon("up")
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Up one folder (Backspace)")
+                    .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
+            )
+            .child(
+                div()
+                    .id("path")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(theme::SMALL_TEXT)
+                    .child(
+                        Input::new(&self.field)
+                            .aria_label("Folder on the server")
+                            .bordered(false)
+                            .h(theme::SIDEBAR_FIELD),
+                    ),
+            )
+    }
+
+    /// Instead of a list.
+    fn render_note(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (id, text) = if self.is_unsupported {
+            ("no files", "This server does not offer files.")
+        } else if !self.items.is_empty() || self.complaint.is_some() {
+            return None;
+        } else if self.reading.is_some() {
+            ("reading files", "Reading the folder…")
+        } else if self.path.is_some() {
+            ("empty folder", "This folder is empty.")
+        } else {
+            return None;
+        };
+        let note = div().id(id).test_support().p_3().child(text);
+        let note = note.text_color(cx.theme().muted_foreground);
+        Some(note.into_any_element())
+    }
+}
+
+/// In the unit that keeps the number short.
+pub fn bytes(count: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if count < 1024 {
+        return format!("{count} B");
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a few digits are shown")]
+    let mut count = count as f64 / 1024.;
+    let mut unit = 0;
+    // 1023.95 would round to 1024.0.
+    while count >= 1023.95 && unit + 1 < UNITS.len() {
+        count /= 1024.;
+        unit += 1;
+    }
+    let digits = usize::from(count < 99.95);
+    format!("{count:.digits$} {}", UNITS[unit])
+}
+
+fn local(at: u64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
+    let time = Timestamp::from_second(i64::try_from(at).ok()?).ok()?;
+    Some(time.to_zoned_datetime(zone.clone()))
+}
+
+fn day(at: u64, now: u64, zone: &TimeZone) -> String {
+    let (Some(then), Some(now)) = (local(at, zone), local(now, zone)) else {
+        return String::new();
+    };
+    if then.date() == now.date() {
+        "Today".to_owned()
+    } else if then.year() == now.year() {
+        then.strftime("%b %-d").to_string()
+    } else {
+        then.strftime("%b %Y").to_string()
+    }
+}
+
+fn minute(at: u64, zone: &TimeZone) -> String {
+    let time = local(at, zone);
+    time.map_or_else(String::new, |time| {
+        time.strftime("%b %-d, %Y %H:%M").to_string()
+    })
+}
+
+impl Focusable for FilePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for FilePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme();
+        let rows = uniform_list(
+            "files list",
+            self.items.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let zone = TimeZone::system();
+                let rows = range.map(|ix| this.render_row(ix, &zone, cx));
+                rows.collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        let complaint = self.complaint.clone().filter(|_| !self.is_unsupported);
+        let list = div()
+            .id("file list")
+            .test_support()
+            .key_context(FILES)
+            .track_focus(&self.focus)
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .py_1()
+            .when(!self.works(cx), |list| list.opacity(theme::FAINT))
+            .on_action(cx.listener(|this, _: &FileUp, _, cx| this.walk(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &FileDown, _, cx| this.walk(1, false, cx)))
+            .on_action(cx.listener(|this, _: &FilePickUp, _, cx| this.walk(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &FilePickDown, _, cx| this.walk(1, true, cx)))
+            .on_action(cx.listener(|this, _: &FilePageUp, _, cx| {
+                this.walk(-theme::FILES_PAGE, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilePageDown, _, cx| {
+                this.walk(theme::FILES_PAGE, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FileFirst, _, cx| {
+                this.walk(isize::MIN, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FileLast, _, cx| {
+                this.walk(isize::MAX, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FileAll, _, cx| {
+                this.picked = (0..this.items.len()).collect();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
+                if this.picked.len() == 1 {
+                    this.enter(this.cursor, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FileParent, window, cx| this.go_up(window, cx)))
+            .child(rows)
+            .child(Scrollbar::vertical(&self.scroll));
+        v_flex()
+            .id("files")
+            .test_support()
+            .size_full()
+            .on_action(cx.listener(|this, _: &FilesLeave, window, cx| this.leave(window, cx)))
+            .on_action(cx.listener(|this, _: &FileRefresh, window, cx| this.refresh(window, cx)))
+            .child(self.render_path(cx))
+            .children(complaint.map(|complaint| {
+                div()
+                    .id("files complaint")
+                    .test_support()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .text_color(colors.danger)
+                    .child(complaint)
+            }))
+            .children(self.render_note(cx))
+            .child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_stay_short() {
+        let said = [0, 1023, 1024, 1536, 102_400, 1_048_575, 5 << 30].map(bytes);
+        let wanted = [
+            "0 B", "1023 B", "1.0 KB", "1.5 KB", "100 KB", "1.0 MB", "5.0 GB",
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    #[test]
+    fn a_day_is_told_by_the_clock_of_the_user() {
+        let zone = TimeZone::fixed(jiff::tz::offset(5));
+        // Dec 28 2026, 22:00 in London is the next day here.
+        let now = 1_798_495_200;
+        assert_eq!(day(now - 3600, now, &zone), "Today");
+        assert_eq!(day(now - 4 * 3600, now, &zone), "Dec 28");
+        assert_eq!(day(now - 400 * 86_400, now, &zone), "Nov 2025");
+        assert_eq!(minute(now, &zone), "Dec 29, 2026 03:00");
+    }
+}

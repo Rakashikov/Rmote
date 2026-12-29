@@ -4,7 +4,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
-    component::{ActiveTheme as _, Icon, button::Button, h_flex},
+    component::{ActiveTheme as _, Disableable as _, Icon, button::Button, h_flex},
     div,
     prelude::FluentBuilder as _,
 };
@@ -57,6 +57,23 @@ impl Workspace {
                         .when(has_words, |button| button.label("Reconnect"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reconnect_active(window, cx);
+                        })),
+                )
+            })
+            .when(is_remote, |bar| {
+                bar.child(
+                    controls::tool("toggle files")
+                        .icon(IconName::PanelRight)
+                        .disabled(!has_words)
+                        .tooltip(if has_words {
+                            "Show or hide the files of the server (Ctrl+Shift+E)"
+                        } else {
+                            "A wider window has room for the files of the server"
+                        })
+                        .when(self.shows_files(), |button| button.bg(colors.list_active))
+                        .when(has_words, |button| button.label("Files"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_files(window, cx);
                         })),
                 )
             })

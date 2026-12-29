@@ -4,6 +4,7 @@ pub mod actions;
 mod boxes;
 pub mod connection;
 mod controls;
+pub mod file_panel;
 mod find_bar;
 mod host_dialog;
 pub mod library;

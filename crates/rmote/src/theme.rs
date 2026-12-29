@@ -45,6 +45,14 @@ pub const SIDEBAR_LEAST: Pixels = px(160.);
 pub const SIDEBAR_MOST: Pixels = px(420.);
 pub const SIDEBAR_HEADER: Pixels = px(36.);
 pub const SIDEBAR_FIELD: Pixels = px(26.);
+pub const FILES_WIDTH: Pixels = px(372.);
+pub const FILES_LEAST: Pixels = px(240.);
+pub const FILES_MOST: Pixels = px(720.);
+/// What a panel beside the terminal has to leave of it.
+pub const MIDDLE_LEAST: Pixels = px(200.);
+/// How far a page goes in a list.
+pub const FILES_PAGE: isize = 15;
+pub const DATE_WIDTH: Pixels = px(56.);
 /// A line of a list.
 pub const ROW_HEIGHT: Pixels = px(28.);
 pub const SMALL_ICON: Pixels = px(12.);
@@ -228,6 +236,12 @@ pub fn window_bounds(place: Option<WindowPlace>, cx: &App) -> (WindowBounds, Opt
 pub fn sidebar_width(remembered: Option<f32>) -> Pixels {
     remembered.map_or(SIDEBAR_WIDTH, |width| {
         px(width).clamp(SIDEBAR_LEAST, SIDEBAR_MOST)
+    })
+}
+
+pub fn files_width(remembered: Option<f32>) -> Pixels {
+    remembered.map_or(FILES_WIDTH, |width| {
+        px(width).clamp(FILES_LEAST, FILES_MOST)
     })
 }
 
