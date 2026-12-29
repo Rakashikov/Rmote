@@ -196,7 +196,10 @@ impl Workspace {
         let id = host.map(|host| host.id);
         let (target, view, copied) = (recent.address.clone(), cx.entity(), address.clone());
         let saved = recent.address.clone();
-        let connection = id.and_then(|id| self.connection_of(id, cx));
+        let connection = match id {
+            Some(id) => self.connection_of(id, cx),
+            None => self.connection_at(&recent.address, cx),
+        };
         let works = connection.is_some_and(|one| one.read(cx).works());
         let shape = connection.map_or(Dot::Hollow, |one| one.read(cx).dot());
         let icon = host.and_then(|host| kind_icon(&host.what));

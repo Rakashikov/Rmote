@@ -123,6 +123,22 @@ async fn tabs_stay_away_when_told_so(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn folders_stay_closed_without_the_tabs(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    before.host("web", Some("Work"));
+    let place = r#"{"version":1,"closed_folders":["Work"]}"#;
+    fs::write(before.files().join("session.json"), place).unwrap();
+    Store::<Choices>::new(before.files().join("settings.json"))
+        .change(|choices| choices.reopens = false)
+        .unwrap();
+    let window = before.open(cx).await;
+    window.view.read_with(cx, |view, cx| {
+        assert!(view.sidebar().read(cx).closed().contains("Work"));
+    });
+}
+
+#[gpui_kit::test]
 async fn a_tab_that_works_asks_when_told_so(cx: &mut TestAppContext) {
     let window = Fixture::open(cx).await;
     window.befriend();

@@ -192,3 +192,34 @@ async fn a_hint_never_lies_over_a_menu(cx: &mut TestAppContext) {
     window.right_click(("host", host.id), cx);
     assert!(!window.sees("hint", cx));
 }
+
+#[gpui_kit::test]
+async fn a_card_knows_a_server_that_is_not_in_the_list(cx: &mut TestAppContext) {
+    let window = Fixture::open(cx).await;
+    window.befriend();
+    window.connect(cx);
+    window.prompt(cx);
+    window.keys("ctrl-shift-n", cx);
+    window.until_seen("address", cx);
+    assert!(window.sees(("works", 0_usize), cx));
+}
+
+#[gpui_kit::test]
+async fn a_folder_counts_what_was_found(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let web = before.host("web", Some("Work"));
+    let db = before.host("db", Some("Work"));
+    let window = before.open(cx).await;
+    window.befriend();
+    visit(&window, web.id, cx);
+    visit(&window, db.id, cx);
+    let tally = |cx: &mut TestAppContext| {
+        window.view.read_with(cx, |view, cx| {
+            view.sidebar().read(cx).tally("Work", cx).unwrap()
+        })
+    };
+    assert_eq!(tally(cx), "2 of 2");
+    window.fill("find host", "web", cx);
+    assert_eq!(tally(cx), "1 of 1");
+}

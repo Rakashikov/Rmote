@@ -308,11 +308,7 @@ impl Sidebar {
                     .font_normal()
                     .text_size(theme::SMALL_TEXT)
                     .when(working > 0, |count| count.text_color(colors.success))
-                    .child(if working > 0 {
-                        format!("{working} of {count}")
-                    } else {
-                        count.to_string()
-                    }),
+                    .child(tally(working, count)),
             );
         if is_here {
             return row.into_any_element();
@@ -410,19 +406,31 @@ impl Sidebar {
         lines.join("\n")
     }
 
-    /// How many servers of a folder work now.
+    /// How many servers of a folder work now. While the user searches, only those found count.
     fn working(&self, folder: &str, cx: &App) -> usize {
         let Some(workspace) = self.workspace.upgrade() else {
             return 0;
         };
         let workspace = workspace.read(cx);
-        let hosts = self.library.read(cx).hosts().hosts().iter();
-        let inside = hosts.filter(|host| host.folder.as_deref().unwrap_or_default() == folder);
+        let text = self.field.read(cx).value();
+        let found = self.library.read(cx).hosts().find(&text);
+        let inside = found.into_iter();
+        let inside = inside.filter(|host| host.folder.as_deref().unwrap_or_default() == folder);
         let works = |host: &&Host| {
             let connection = workspace.connection_of(host.id, cx);
             connection.is_some_and(|one| one.read(cx).works())
         };
         inside.filter(works).count()
+    }
+
+    /// What stands beside the name of a folder.
+    pub fn tally(&self, folder: &str, cx: &App) -> Option<String> {
+        self.rows.iter().find_map(|row| match row {
+            Row::Folder { name, count, .. } if name == folder => {
+                Some(tally(self.working(folder, cx), *count))
+            }
+            _ => None,
+        })
     }
 
     /// The hint of a server, and how many beside it in its folder work.
@@ -633,5 +641,13 @@ impl Render for Sidebar {
             )
             .children(self.render_note(cx))
             .child(div().flex_1().min_h_0().py_1().child(rows))
+    }
+}
+
+fn tally(working: usize, count: usize) -> String {
+    if working > 0 {
+        format!("{working} of {count}")
+    } else {
+        count.to_string()
     }
 }

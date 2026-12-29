@@ -85,14 +85,25 @@ impl Global for Touched {}
 
 /// The user is here: what moves by itself may go on.
 pub fn touch(cx: &mut App) {
-    cx.set_global(Touched(Instant::now()));
+    let rested = !is_touched(cx);
+    let now = cx.background_executor().now();
+    cx.set_global(Touched(now));
+    if rested {
+        // What stood still asks for its next picture only when it is drawn.
+        cx.refresh_windows();
+    }
+}
+
+fn is_touched(cx: &App) -> bool {
+    let now = cx.background_executor().now();
+    let touched = cx.try_global::<Touched>();
+    touched.is_some_and(|Touched(at)| now.saturating_duration_since(*at) < REST)
 }
 
 /// Whether what moves by itself should move: a window behind others, or one nobody
 /// touches, must not cost the processor anything.
 pub fn is_awake(cx: &App) -> bool {
-    let touched = cx.try_global::<Touched>();
-    cx.active_window().is_some() && touched.is_none_or(|Touched(at)| at.elapsed() < REST)
+    cx.active_window().is_some() && is_touched(cx)
 }
 
 /// The curve everything settles with: fast at first, then slower and slower.

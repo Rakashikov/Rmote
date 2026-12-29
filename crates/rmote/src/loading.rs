@@ -17,12 +17,17 @@ const ROUND: Duration = Duration::from_millis(1500);
 /// How much of the room the words of a row take, one row after the other.
 const WORDS: [f32; 8] = [0.62, 0.41, 0.74, 0.5, 0.68, 0.35, 0.56, 0.46];
 
+/// Whether another picture is needed after this one.
+pub fn goes_on(passed: Duration, cx: &App) -> bool {
+    (motion::is_smooth(cx) && motion::is_awake(cx)) || passed < PATIENCE + FADE
+}
+
 /// Rows without words, over all of the room. Call it in `render`: it moves as long as it is
 /// drawn.
 pub fn rows(since: Instant, window: &Window, cx: &App) -> impl IntoElement + use<> {
     let moves = motion::is_smooth(cx);
     let passed = since.elapsed();
-    if moves || passed < PATIENCE + FADE {
+    if goes_on(passed, cx) {
         window.request_animation_frame();
     }
     let light = motion::part(passed.saturating_sub(PATIENCE), FADE);

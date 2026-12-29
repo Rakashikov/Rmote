@@ -1,7 +1,10 @@
 //! A connection to a server, as the window sees it. The tabs on one server share it, and it ends
 //! with the last of them.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
@@ -95,16 +98,8 @@ impl Connection {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Ok(transfers) = changes.recv().await {
                     let seen = this.update(cx, |this, cx| {
-                        let is_done = |one: &Transfer| matches!(one.state, State::Done { .. });
-                        let was_done = |id| {
-                            this.transfers
-                                .iter()
-                                .any(|one| one.id == id && is_done(one))
-                        };
-                        let mut arrived = transfers.iter().filter(|one| is_done(one));
-                        // One light for all that end together.
-                        if let Some(one) = arrived.find(|one| !was_done(one.id)) {
-                            cx.emit(Arrived(one.direction));
+                        if let Some(direction) = arrived(&this.transfers, &transfers) {
+                            cx.emit(Arrived(direction));
                         }
                         this.transfers = transfers;
                         cx.emit(Moved);
@@ -439,6 +434,15 @@ pub fn seconds_until(next: Instant) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Whether something is done that was not before. One answer for all that end together.
+fn arrived(before: &[Transfer], now: &[Transfer]) -> Option<Direction> {
+    let is_done = |one: &&Transfer| matches!(one.state, State::Done { .. });
+    let before: HashSet<u64> = before.iter().filter(is_done).map(|one| one.id).collect();
+    let mut done = now.iter().filter(is_done);
+    done.find(|one| !before.contains(&one.id))
+        .map(|one| one.direction)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +452,27 @@ mod tests {
         let now = Instant::now();
         assert_eq!(seconds_until(now), 1);
         assert_eq!(seconds_until(now + Duration::from_millis(4500)), 5);
+    }
+
+    #[test]
+    fn many_finished_files_do_not_hold_the_window() {
+        let one = |id| Transfer {
+            id,
+            direction: Direction::Down,
+            name: String::new(),
+            there: rmote_core::RemotePath::new("/"),
+            state: State::Done { skipped: 0 },
+        };
+        let before: Vec<_> = (0..20_000).map(one).collect();
+        let mut now = before.clone();
+        let start = Instant::now();
+        assert_eq!(arrived(&before, &now), None);
+        now.push(one(20_000));
+        assert_eq!(arrived(&before, &now), Some(Direction::Down));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }

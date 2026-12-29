@@ -246,6 +246,11 @@ impl Workspace {
                 motion::touch(cx);
                 this.intro.update(cx, Intro::skip);
             }),
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    motion::touch(cx);
+                }
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, wish, window, cx| {
                 this.fulfil(wish, window, cx);
             }),
@@ -287,6 +292,9 @@ impl Workspace {
                 cx.background_executor().timer(motion::BEAT).await;
                 let beaten = this.update(cx, |this: &mut Self, cx| {
                     if this.is_moving(cx) && motion::is_awake(cx) {
+                        if this.is_on_start() {
+                            this.effects.update(cx, Effects::drift);
+                        }
                         cx.notify();
                     }
                 });
@@ -334,18 +342,19 @@ impl Workspace {
             programs: vec![Program::powershell()],
             _subscriptions: subscriptions,
         };
+        this.sidebar.update(cx, |sidebar, cx| {
+            sidebar.close_folders(place.closed_folders.clone(), cx);
+        });
         if settings::get(cx).reopens {
             this.restore(place, window, cx);
         }
+        motion::touch(cx);
         this.focus_active(window, cx);
         this
     }
 
     /// Servers wait for a click: nothing goes out by itself.
     fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar.update(cx, |sidebar, cx| {
-            sidebar.close_folders(place.closed_folders, cx);
-        });
         let mut active = 0;
         for (ix, tab) in place.tabs.into_iter().enumerate() {
             if let Some((source, system)) = self.source_of(tab, cx) {
@@ -748,6 +757,20 @@ impl Workspace {
     pub(crate) fn connection_of<'a>(&self, id: u64, cx: &'a App) -> Option<&'a Entity<Connection>> {
         let ix = self.tab_of(id, cx)?;
         self.tabs.get(ix)?.connection(cx)
+    }
+
+    /// The one to this address that belongs to no server of the list.
+    pub(crate) fn connection_at<'a>(
+        &self,
+        address: &Address,
+        cx: &'a App,
+    ) -> Option<&'a Entity<Connection>> {
+        let connections = self.tabs.iter().filter_map(|tab| tab.connection(cx));
+        let mut there = connections.filter(|one| {
+            let one = one.read(cx);
+            one.host().is_none() && one.address() == address
+        });
+        there.next()
     }
 
     fn tab_of(&self, id: u64, cx: &App) -> Option<usize> {

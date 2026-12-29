@@ -12,8 +12,8 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Bounds, BoxShadow, Context, Corners, Entity, Global, Hsla, IntoElement,
-    Pixels, Point, Render, Styled as _, Task, WeakEntity, Window, canvas,
-    component::ActiveTheme as _, deferred, fill, linear_color_stop, linear_gradient, point, size,
+    Pixels, Point, Render, Styled as _, WeakEntity, Window, canvas, component::ActiveTheme as _,
+    deferred, fill, linear_color_stop, linear_gradient, point, size,
 };
 
 use crate::{
@@ -24,8 +24,6 @@ use crate::{
 
 /// Above dialogs and menus: the light is over everything.
 const ON_TOP: usize = usize::MAX;
-/// Time between two pictures of the northern lights. They are slow, and cost little.
-const DRIFT: Duration = Duration::from_millis(50);
 /// More at once is only noise, and work for the processor.
 const MAX_SHOWN: usize = 12;
 /// How long a stream is on its way, in milliseconds, and when most of it has arrived.
@@ -141,7 +139,6 @@ pub struct Effects {
     shown: Vec<Shown>,
     seed: u32,
     drifted: Duration,
-    _drifting: Task<()>,
 }
 
 struct Handle(WeakEntity<Effects>);
@@ -151,27 +148,19 @@ impl Global for Handle {}
 impl Effects {
     /// The effects of the window. [`play`] finds them.
     pub fn install(cx: &mut App) -> Entity<Self> {
-        let effects = cx.new(|cx: &mut Context<Self>| Self {
+        let effects = cx.new(|_| Self {
             shown: Vec::new(),
             seed: 1,
             drifted: Duration::ZERO,
-            _drifting: cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(DRIFT).await;
-                    let updated = this.update(cx, |this: &mut Self, cx| {
-                        if motion::is_vivid(cx) && motion::is_awake(cx) {
-                            this.drifted += DRIFT;
-                            cx.notify();
-                        }
-                    });
-                    if updated.is_err() {
-                        return;
-                    }
-                }
-            }),
         });
         cx.set_global(Handle(effects.downgrade()));
         effects
+    }
+
+    /// Moves the light behind the start page on. Call it only while that page is in sight.
+    pub fn drift(&mut self, cx: &mut Context<Self>) {
+        self.drifted += motion::BEAT;
+        cx.notify();
     }
 
     /// How many are in sight.
@@ -208,8 +197,9 @@ impl Effects {
     }
 
     fn is_streaming(&self) -> bool {
-        let is_new =
-            |one: &Shown| matches!(one.shape, Shape::Stream { .. }) && one.begins.elapsed() < DRIFT;
+        let is_new = |one: &Shown| {
+            matches!(one.shape, Shape::Stream { .. }) && one.begins.elapsed() < motion::BEAT
+        };
         self.shown.iter().any(is_new)
     }
 

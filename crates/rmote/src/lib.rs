@@ -13,7 +13,7 @@ mod intro;
 pub mod keeper;
 pub mod library;
 mod light;
-mod loading;
+pub mod loading;
 pub mod local_files;
 mod logo;
 pub mod motion;

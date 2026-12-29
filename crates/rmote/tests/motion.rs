@@ -9,10 +9,11 @@
 mod server;
 mod window;
 
-use std::{fs, thread, time::Duration};
+use std::{cell::Cell, fs, rc::Rc, thread, time::Duration};
 
 use gpui_kit::{Context, IntoElement, Render, TestAppContext, Window, div};
 use rmote::{
+    loading,
     motion::{self, Entrance, Motion},
     settings::{self, Choices},
 };
@@ -177,4 +178,51 @@ async fn it_rests_in_a_window_behind_others(cx: &mut TestAppContext) {
         motion::touch(cx);
     });
     assert!(cx.update(|cx| motion::is_awake(cx)));
+}
+
+#[gpui_kit::test]
+async fn it_rests_when_nobody_ever_came(cx: &mut TestAppContext) {
+    prepare(cx);
+    let window = moving(Motion::Vivid).open(cx).await;
+    window.in_window(cx, |window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|cx| motion::is_awake(cx)));
+    assert!(cx.update(|cx| loading::goes_on(Duration::from_secs(5), cx)));
+    cx.executor().advance_clock(Duration::from_secs(21));
+    assert!(!cx.update(|cx| motion::is_awake(cx)));
+    assert!(!cx.update(|cx| loading::goes_on(Duration::from_secs(5), cx)));
+    assert!(
+        cx.update(|cx| loading::goes_on(Duration::ZERO, cx)),
+        "it still fades in"
+    );
+    window.keys("a", cx);
+    assert!(cx.update(|cx| motion::is_awake(cx)));
+}
+
+#[gpui_kit::test]
+async fn the_light_of_the_start_page_costs_nothing_elsewhere(cx: &mut TestAppContext) {
+    prepare(cx);
+    let window = moving(Motion::Vivid).open(cx).await;
+    window.in_window(cx, |window, cx| {
+        window.activate_window();
+        motion::touch(cx);
+    });
+    let count = Rc::new(Cell::new(0));
+    let (effects, seen) = (
+        window.view.read_with(cx, |view, _| view.effects().clone()),
+        count.clone(),
+    );
+    let _watching = cx.update(|cx| cx.observe(&effects, move |_, _| seen.set(seen.get() + 1)));
+    let pictures = |cx: &mut TestAppContext| {
+        count.set(0);
+        for _ in 0..10 {
+            cx.executor().advance_clock(motion::BEAT);
+            cx.run_until_parked();
+        }
+        count.get()
+    };
+    assert!(pictures(cx) > 5, "it wanders on the start page");
+    window.connect(cx);
+    window.until("dark", cx, |cx| lights(&window, cx) == 0);
+    assert_eq!(pictures(cx), 0);
 }
