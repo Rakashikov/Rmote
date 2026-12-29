@@ -71,7 +71,8 @@ impl History {
         }
         let goes_on = |one: &&Done| {
             let rest = one.command.strip_prefix(begun);
-            rest.is_some_and(|rest| !rest.trim().is_empty())
+            // Several lines would not fit behind the cursor.
+            rest.is_some_and(|rest| !rest.trim().is_empty() && !rest.contains('\n'))
         };
         let fits = || self.done.iter().rev().filter(goes_on);
         let is_here = |one: &&Done| folder.is_some() && one.folder.as_deref() == folder;
@@ -366,6 +367,9 @@ mod tests {
         assert_eq!(history.suggest("make", Some("/b")), Some("make test"));
         assert_eq!(history.suggest("make", Some("/c")), Some("make test"));
         assert_eq!(history.suggest("make", None), Some("make test"));
+        let mut several = history.clone();
+        several.add(done("make a\nmake b", "/a", 9));
+        assert_eq!(several.suggest("make", Some("/a")), Some("make all"));
         for nothing in ["make all", "", "  ", "x"] {
             assert_eq!(history.suggest(nothing, Some("/a")), None, "{nothing:?}");
         }

@@ -1060,6 +1060,25 @@ impl Workspace {
         self.tabs.get(self.active).map(|tab| &tab.terminal)
     }
 
+    /// Of the tab in sight. Files alone have none.
+    pub(crate) fn active_view(&self) -> Option<Entity<TerminalView>> {
+        let tab = self.tabs.get(self.active).filter(|_| !self.is_start)?;
+        tab.local.is_none().then(|| tab.view.clone())
+    }
+
+    /// What stands after the cursor in grey.
+    pub fn suggested(&self, cx: &App) -> Option<String> {
+        let view = self.active_view()?;
+        view.read(cx).suggested().map(str::to_owned)
+    }
+
+    pub(crate) fn name_of_tab(&self, cx: &App) -> SharedString {
+        let tab = self.tabs.get(self.active);
+        let connection = tab.and_then(|tab| tab.connection(cx));
+        let own = tab.map(|tab| tab.name.clone()).unwrap_or_default();
+        connection.map_or(own, |one| one.read(cx).name())
+    }
+
     pub fn open(&mut self, program: Program, window: &mut Window, cx: &mut Context<Self>) {
         self.open_source(Source::Program(program), window, cx);
     }

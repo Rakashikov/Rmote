@@ -41,6 +41,7 @@ use crate::{
     boxes,
     connection::Connection,
     find_bar::{Closed, FindBar},
+    ghost::{Ghost, PAUSE},
     past::Past,
     settings,
     terminal::{Source, State, Terminal, TerminalEvent},
@@ -70,6 +71,9 @@ pub struct TerminalView {
     hovered: Option<u64>,
     /// Draws the time of a command that runs once a second.
     ticking: Option<Task<()>>,
+    ghost: Ghost,
+    /// Until the user stops typing.
+    pausing: Option<Task<()>>,
     _subscriptions: [Subscription; 4],
 }
 
@@ -102,7 +106,10 @@ impl TerminalView {
     pub fn new(terminal: Entity<Terminal>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let subscriptions = [
-            cx.observe(&terminal, |_, _, cx| cx.notify()),
+            cx.observe(&terminal, |this, _, cx| {
+                this.follow_the_line(cx);
+                cx.notify();
+            }),
             cx.subscribe(&terminal, |this, _, event, cx| match event {
                 TerminalEvent::Copy(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -131,6 +138,8 @@ impl TerminalView {
             shown: Shown::default(),
             hovered: None,
             ticking: None,
+            ghost: Ghost::default(),
+            pausing: None,
             _subscriptions: subscriptions,
         }
     }
@@ -176,12 +185,63 @@ impl TerminalView {
             text: keystroke.key_char.as_deref(),
             held: held(keystroke.modifiers),
         };
+        if self.takes_suggestion(&key, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let bytes = press(&key, self.terminal.read(cx).modes());
         if let Some(bytes) = bytes {
+            self.ghost.press();
             cx.stop_propagation();
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
         }
+    }
+
+    /// The line of the shell may have become another one.
+    fn follow_the_line(&mut self, cx: &mut Context<Self>) {
+        let line = self.terminal.read(cx).line();
+        if !self.ghost.see(line.as_ref()) {
+            return;
+        }
+        self.pausing = line.map(|_| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PAUSE).await;
+                let _ = this.update(cx, Self::after_the_pause);
+            })
+        });
+    }
+
+    fn after_the_pause(&mut self, cx: &mut Context<Self>) {
+        self.pausing = None;
+        if !settings::get(cx).suggests {
+            self.ghost.hide();
+            return;
+        }
+        let (folder, remembered) = self.terminal.update(cx, |terminal, cx| {
+            (terminal.folder(), terminal.remembered(cx))
+        });
+        let folder = folder.map(|folder| String::from_utf8_lossy(&folder).into_owned());
+        let history = remembered.read(cx).history();
+        if self.ghost.offer(history, folder.as_deref()) {
+            cx.notify();
+        }
+    }
+
+    /// The arrow to the right takes what is suggested, and with Ctrl a word of it.
+    fn takes_suggestion(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
+        let Held {
+            control,
+            alt,
+            shift,
+        } = key.held;
+        let is_one = !alt && !shift && (key.name == "right" || key.name == "end" && !control);
+        let Some(text) = is_one.then(|| self.ghost.take(control)).flatten() else {
+            return false;
+        };
+        self.terminal
+            .update(cx, |terminal, cx| terminal.type_text(&text, cx));
+        true
     }
 
     /// A lost connection comes back by itself, or with its button: what is typed blindly must not
@@ -231,6 +291,46 @@ impl TerminalView {
                         .child("Enter starts it again"),
                 ),
         )
+    }
+
+    /// Puts a command on the line in place of what stands there, and runs it when that is wanted.
+    pub(crate) fn insert(
+        &mut self,
+        command: &str,
+        runs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_free, modes) = {
+            let terminal = self.terminal.read(cx);
+            (terminal.is_at_prompt(), terminal.modes())
+        };
+        let runs = runs && is_free;
+        self.ghost.press();
+        self.terminal.update(cx, Terminal::clear_line);
+        let has_lines = command.contains(['\n', '\r']);
+        if has_lines && (runs || !modes.bracketed_paste) {
+            self.ask_to_paste(command.to_owned(), runs, window, cx);
+            return;
+        }
+        self.put(command, runs, cx);
+    }
+
+    fn put(&mut self, text: &str, runs: bool, cx: &mut Context<Self>) {
+        self.paste_text(text, cx);
+        if runs {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.send(b"\r".to_vec(), cx));
+        }
+    }
+
+    pub(crate) fn focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// What stands after the cursor in grey.
+    pub fn suggested(&self) -> Option<&str> {
+        self.ghost.shown()
     }
 
     pub(crate) fn terminal(&self) -> &Entity<Terminal> {
@@ -529,13 +629,14 @@ impl TerminalView {
             return;
         };
         if paste_starts_commands(&text, self.terminal.read(cx).modes()) {
-            self.ask_to_paste(text, window, cx);
+            self.ask_to_paste(text, false, window, cx);
         } else {
             self.paste_text(&text, cx);
         }
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.ghost.press();
         self.terminal.update(cx, |terminal, cx| {
             let bytes = paste(text, terminal.modes());
             terminal.send_pasted(bytes, cx);
@@ -543,10 +644,17 @@ impl TerminalView {
     }
 
     /// The shell would run every line at once.
-    fn ask_to_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_to_paste(
+        &mut self,
+        text: String,
+        runs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity();
         let title = match text.lines().count() {
             1 => "Paste and run 1 line?".to_owned(),
+            lines if runs => format!("Run {lines} lines?"),
             lines => format!("Paste {lines} lines?"),
         };
         let shown = SharedString::from(text.clone());
@@ -555,10 +663,11 @@ impl TerminalView {
             dialog
                 .confirm()
                 .title(title.clone())
-                .ok_text("Paste")
+                .ok_text(if runs { "Run" } else { "Paste" })
                 .child(
                     div()
                         .id("pasted")
+                        .test_support()
                         .max_h(theme::PASTE_HEIGHT)
                         .overflow_y_scroll()
                         .font_family(cx.theme().mono_font_family.clone())
@@ -574,7 +683,7 @@ impl TerminalView {
                 })
                 .on_ok(move |_, window, cx| {
                     view.focus_handle(cx).focus(window, cx);
-                    view.update(cx, |this, cx| this.paste_text(&text, cx));
+                    view.update(cx, |this, cx| this.put(&text, runs, cx));
                     true
                 })
         });
@@ -758,13 +867,17 @@ impl TerminalView {
     ) -> Picture {
         let pen = Pen::new(bounds, self.terminal.read(cx), window, cx);
         let wanted = self.past.wanted();
-        let snapshot = self.terminal.update(cx, |terminal, cx| {
+        let mut snapshot = self.terminal.update(cx, |terminal, cx| {
             terminal.resize(pen.fitting(bounds), cx);
             if let Some(offset) = wanted {
                 terminal.scroll_to(offset);
             }
             terminal.snapshot()
         });
+        let suggested = self.ghost.shown().filter(|_| self.unfinished.is_none());
+        if let Some(text) = suggested.filter(|_| snapshot.offset == 0) {
+            snapshot.suggest(text);
+        }
         self.past
             .show(bounds, pen.cell.height, snapshot.history, snapshot.offset);
         let is_active = self.focus.is_focused(window) && window.is_window_active();
@@ -1132,6 +1245,7 @@ impl EntityInputHandler for TerminalView {
         cx.notify();
         if !text.is_empty() {
             let bytes = text.as_bytes().to_vec();
+            self.ghost.type_letters(text);
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
         }

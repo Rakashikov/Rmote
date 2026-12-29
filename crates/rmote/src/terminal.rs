@@ -15,7 +15,9 @@ use rmote_core::{
     Done, Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
     TerminalOptions, may_be_kept, new_word,
 };
-use rmote_terminal::{Block, FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot, paste};
+use rmote_terminal::{
+    Block, FairMutex, Key, Line, Modes, Screen, ScreenEvent, Size, Snapshot, paste, press,
+};
 
 use crate::{
     connection::{Connection, StatusChanged},
@@ -402,6 +404,46 @@ impl Terminal {
     pub fn block(&self, id: u64) -> Option<Block> {
         let screen = self.screen.lock();
         screen.blocks().iter().find(|block| block.id == id).cloned()
+    }
+
+    /// What the user is typing, while the shell waits for a command.
+    pub fn line(&self) -> Option<Line> {
+        self.screen.lock().line()
+    }
+
+    pub fn is_at_prompt(&self) -> bool {
+        self.state == State::Runs && self.line().is_some()
+    }
+
+    /// Where the shell is, as it has told.
+    pub fn folder(&self) -> Option<Vec<u8>> {
+        self.screen.lock().folder().map(<[u8]>::to_vec)
+    }
+
+    /// Letters for the command line. They can never end it.
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let letters = text.chars().filter(|letter| !letter.is_control());
+        self.send(letters.collect::<String>().into_bytes(), cx);
+    }
+
+    /// Takes everything off the command line that is there.
+    pub fn clear_line(&mut self, cx: &mut Context<Self>) {
+        let Some(line) = self.line() else {
+            return;
+        };
+        let modes = self.modes();
+        let key = |name, count: usize| {
+            let held = rmote_terminal::Held::default();
+            let text = None;
+            let bytes = press(&Key { name, text, held }, modes).unwrap_or_default();
+            bytes.repeat(count)
+        };
+        let count = line.text.chars().count();
+        let mut bytes = key("right", count.saturating_sub(line.cursor));
+        bytes.extend(key("backspace", count));
+        if !bytes.is_empty() {
+            self.send(bytes, cx);
+        }
     }
 
     /// The commands that were used here before. Those of a server that is not in the list are gone

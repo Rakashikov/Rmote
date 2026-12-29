@@ -476,3 +476,147 @@ async fn the_file_of_a_newer_rmote_stays(cx: &mut TestAppContext) {
     // It still helps as long as the window is open.
     assert_eq!(window.remembers(cx), ["echo one"]);
 }
+
+impl Fixture {
+    /// With what is only suggested.
+    fn drawn(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.view.read_with(cx, |view, cx| view.suggested(cx))
+    }
+
+    fn pauses(&self, cx: &mut TestAppContext) {
+        self.in_window(cx, |_, _| {});
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+async fn the_ghost_waits_for_a_pause_and_does_not_flicker(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    window.runs("echo one two", cx);
+    window.until_so("the command", cx, |cx| window.remembers(cx).len() == 1);
+    window.types("ec", cx);
+    window.until_row("$ ec", cx);
+    assert_eq!(window.drawn(cx), None);
+    window.pauses(cx);
+    assert_eq!(window.drawn(cx).as_deref(), Some("ho one two"));
+    window.types("h", cx);
+    window.until_row("$ ech", cx);
+    assert_eq!(window.drawn(cx).as_deref(), Some("o one two"));
+    window.types("x", cx);
+    assert_eq!(window.drawn(cx), None);
+}
+
+#[gpui_kit::test]
+async fn the_right_arrow_takes_it_and_elsewhere_moves(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    window.runs("echo one two", cx);
+    window.until_so("the command", cx, |cx| window.remembers(cx).len() == 1);
+    window.types("ec", cx);
+    window.until_row("$ ec", cx);
+    window.pauses(cx);
+    window.keys("ctrl-right", cx);
+    window.until_row("$ echo", cx);
+    window.keys("right", cx);
+    window.until_row("$ echo one two", cx);
+    assert_eq!(window.blocks(cx).len(), 1, "nothing runs");
+    window.keys("enter", cx);
+    window.until_so("the second block", cx, |cx| window.blocks(cx).len() == 2);
+    // Without anything to take the key belongs to the shell.
+    let column = |cx: &mut TestAppContext| {
+        let terminal = window.terminal(cx);
+        terminal.read_with(cx, |terminal, _| {
+            terminal.snapshot().cursor.map(|cursor| cursor.column)
+        })
+    };
+    window.until_so("the prompt", cx, |cx| column(cx) == Some(2));
+    window.keys("right", cx);
+    window.until_so("the arrow", cx, |cx| column(cx) == Some(3));
+}
+
+#[gpui_kit::test]
+async fn suggestions_can_be_switched_off(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    cx.update(|cx| rmote::settings::change(cx, |choices| choices.suggests = false));
+    window.runs("echo one two", cx);
+    window.types("ec", cx);
+    window.until_row("$ ec", cx);
+    window.pauses(cx);
+    assert_eq!(window.drawn(cx), None);
+}
+
+#[gpui_kit::test]
+async fn the_window_finds_by_any_part(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    for command in ["echo one two", "echo three", "fail 3"] {
+        window.runs(command, cx);
+    }
+    window.until_so("the commands", cx, |cx| window.remembers(cx).len() == 3);
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    assert!(window.sees(("command", 1_usize), cx));
+    assert!(!window.sees(("command", 2_usize), cx), "one has failed");
+    window.click("only what worked", cx);
+    assert!(window.sees(("command", 2_usize), cx));
+    window.types("two ECHO", cx);
+    assert!(window.sees(("command", 0_usize), cx));
+    assert!(!window.sees(("command", 1_usize), cx));
+    window.types("x", cx);
+    assert!(window.sees("no such command", cx));
+}
+
+#[gpui_kit::test]
+async fn enter_inserts_and_ctrl_enter_runs(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    window.runs("echo two", cx);
+    window.until_so("the commands", cx, |cx| window.remembers(cx).len() == 2);
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    window.keys("down enter", cx);
+    window.until_so("the command", cx, |cx| {
+        window.text(cx).ends_with("$ echo one")
+    });
+    window.rest(cx);
+    assert_eq!(window.blocks(cx).len(), 2);
+    window.keys("enter", cx);
+    window.until_so("the third", cx, |cx| window.blocks(cx).len() == 3);
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    window.keys("down ctrl-enter", cx);
+    window.until_so("the fourth", cx, |cx| window.blocks(cx).len() == 4);
+    assert_eq!(window.blocks(cx)[3].command, "echo two");
+}
+
+#[gpui_kit::test]
+async fn a_forgotten_command_is_gone_from_the_file(cx: &mut TestAppContext) {
+    let (before, web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    window.runs("echo two", cx);
+    window.until_so("the file", cx, |_| on_disk(&before, &web).len() == 2);
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    window.keys("delete", cx);
+    window.until_so("the file", cx, |_| on_disk(&before, &web) == ["echo one"]);
+    assert!(!window.sees(("command", 1_usize), cx));
+}
+
+#[gpui_kit::test]
+async fn several_lines_ask_before_they_run(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    let terminal = window.terminal(cx);
+    let remembered = terminal.update(cx, |terminal, cx| terminal.remembered(cx));
+    let several = Done {
+        command: "echo one\necho two".to_owned(),
+        ..Done::default()
+    };
+    remembered.update(cx, |remembered, cx| remembered.add(several, cx));
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    window.keys("ctrl-enter", cx);
+    window.until_seen("pasted", cx);
+    window.rest(cx);
+    assert!(window.blocks(cx).is_empty());
+    window.click_label("Run", cx);
+    window.until_so("both", cx, |cx| window.blocks(cx).len() == 2);
+}

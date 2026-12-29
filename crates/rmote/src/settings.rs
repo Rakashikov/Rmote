@@ -32,6 +32,8 @@ pub struct Choices {
     pub marks: bool,
     /// The commands of each server are written down on this computer.
     pub remembers: bool,
+    /// What a command line may go on with stands after the cursor.
+    pub suggests: bool,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -56,6 +58,7 @@ impl Default for Choices {
             greets: true,
             marks: true,
             remembers: true,
+            suggests: true,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,

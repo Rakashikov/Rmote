@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use unicode_width::UnicodeWidthChar as _;
+
 use crate::{blocks::Seen, words};
 
 /// In cells.
@@ -94,6 +96,58 @@ pub enum Mouse {
     Click,
     Drag,
     Motion,
+}
+
+const GHOST: Style = Style {
+    ink: Ink::Foreground,
+    paper: Ink::Background,
+    is_bold: false,
+    is_dim: true,
+    is_italic: false,
+    is_underlined: false,
+    is_struck: false,
+};
+
+impl Snapshot {
+    /// Puts faint letters after the cursor, as many as fit into its row. Nothing when the program
+    /// has letters there.
+    pub fn suggest(&mut self, text: &str) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut(usize::from(cursor.line)) else {
+            return;
+        };
+        let end = row.runs.last().map_or(0, |run| run.column + run.width);
+        if end > cursor.column {
+            return;
+        }
+        let mut add = |column, width, text: String| {
+            let style = GHOST;
+            row.runs.push(Run {
+                column,
+                width,
+                text,
+                style,
+            });
+        };
+        if end < cursor.column {
+            let gap = cursor.column - end;
+            add(end, gap, " ".repeat(gap.into()));
+        }
+        let mut column = cursor.column;
+        for letter in text.chars() {
+            let width = u16::try_from(letter.width().unwrap_or(0)).unwrap_or(0);
+            if width == 0 {
+                continue;
+            }
+            if column + width > self.size.columns {
+                break;
+            }
+            add(column, width, letter.to_string());
+            column += width;
+        }
+    }
 }
 
 /// How the program wants to be spoken to.

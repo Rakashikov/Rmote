@@ -238,6 +238,11 @@ impl Screen {
         self.blocks.is_heard()
     }
 
+    /// Where the shell is, as it has told.
+    pub fn folder(&self) -> Option<&[u8]> {
+        self.folder.as_deref()
+    }
+
     /// What the user is typing. `None` while a command runs, or something else fills the screen.
     pub fn line(&self) -> Option<Line> {
         let is_hidden = self.term.mode().contains(TermMode::ALT_SCREEN);

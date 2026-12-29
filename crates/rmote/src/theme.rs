@@ -145,6 +145,11 @@ pub const RECENT_HEIGHT: Pixels = px(74.);
 pub const PORT_WIDTH: Pixels = px(116.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
+/// The window with the commands of the past.
+pub const HISTORY_WIDTH: Pixels = px(820.);
+pub const HISTORY_LIST: Pixels = px(316.);
+pub const HISTORY_ROW: Pixels = px(36.);
+pub const HISTORY_NOTE: Pixels = px(200.);
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);

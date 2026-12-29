@@ -11,8 +11,8 @@ use crate::{
         DownloadFiles, EditServer, FileRefresh, Find, FoldOutput, HookHere, LargerText,
         MakeShortcut, NewConnection, NewFile, NewFolder, NextCommand, OpenFiles,
         OpenSettingsFolder, Paste, PreviousCommand, Reach, Reconnect, RepeatCommand, SelectAll,
-        ShowShortcuts, SmallerText, ToggleFullScreen, ToggleHidden, ToggleServers, ToggleSides,
-        UploadFiles, UploadFolder,
+        ShowHistory, ShowShortcuts, SmallerText, ToggleFullScreen, ToggleHidden, ToggleServers,
+        ToggleSides, UploadFiles, UploadFolder,
     },
     file_panel::FilePanel,
     help,
@@ -83,6 +83,9 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &Find, window, cx| {
             this.with_terminal(cx, |view, cx| view.find(&Find, window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
+            this.show_history(window, cx);
         }))
         .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| {
             this.with_terminal(cx, |view, cx| view.go_to_command(Way::Older, cx));
