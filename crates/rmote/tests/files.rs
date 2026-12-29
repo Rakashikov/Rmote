@@ -5,7 +5,10 @@
 mod server;
 mod window;
 
-use gpui_kit::{Modifiers, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{
+    Modifiers, TestAppContext,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
 use rmote::place::Place;
 use rmote_core::Store;
 use server::sftp::Tree;
@@ -281,4 +284,144 @@ async fn the_width_of_the_panel_is_remembered(cx: &mut TestAppContext) {
     again.let_time_pass(cx);
     again.let_time_pass(cx);
     assert!(is_written(450.));
+}
+
+// Its menu.
+
+#[gpui_kit::test]
+async fn a_file_gets_another_name(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("f2", cx);
+    window.until_seen("file name", cx);
+    // None of these is a name.
+    for wrong in ["", "a/b", "..", " "] {
+        window.fill("file name", wrong, cx);
+        window.keys("enter", cx);
+        window.let_time_pass(cx);
+        assert!(window.sees("file name", cx), "{wrong:?}");
+    }
+    window.fill("file name", "заметки 2.txt", cx);
+    window.keys("enter", cx);
+    window.until_file("заметки 2.txt", cx);
+    assert!(!window.file("notes.txt", cx));
+    assert_eq!(window.picked(cx), ["заметки 2.txt"]);
+    assert_eq!(tree.read("/home/me/заметки 2.txt").unwrap(), b"12345");
+}
+
+#[gpui_kit::test]
+async fn a_name_that_is_taken_is_refused(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("f2", cx);
+    window.fill("file name", "site", cx);
+    window.keys("enter", cx);
+    window.until_seen("files complaint", cx);
+    window.until_file("notes.txt", cx);
+    // It stays until the next wish, also after the folder was read again.
+    window.let_time_pass(cx);
+    assert!(window.sees("files complaint", cx));
+}
+
+#[gpui_kit::test]
+async fn a_folder_is_made_from_the_menu(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = open(&tree, cx).await;
+    window.until_file("notes.txt", cx);
+    window.right_click("file notes.txt", cx);
+    assert_eq!(window.picked(cx), ["notes.txt"]);
+    window.click_label("New Folder…", cx);
+    window.let_time_pass(cx);
+    window.types("logs", cx);
+    window.keys("enter", cx);
+    window.until_file("logs", cx);
+    assert!(tree.has("/home/me/logs"));
+    assert_eq!(window.picked(cx), ["logs"]);
+}
+
+#[gpui_kit::test]
+async fn the_menu_copies_the_path(cx: &mut TestAppContext) {
+    let (_before, window) = open(&home(), cx).await;
+    window.until_file("notes.txt", cx);
+    window.right_click("file notes.txt", cx);
+    window.click_label("Copy Path", cx);
+    let text = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(text.as_deref(), Some("/home/me/notes.txt"));
+}
+
+#[gpui_kit::test]
+async fn the_menu_keeps_what_is_picked(cx: &mut TestAppContext) {
+    let (_before, window) = open(&home(), cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.pick("site", Modifiers::control(), cx);
+    window.right_click("file site", cx);
+    assert_eq!(window.picked(cx), ["site", "notes.txt"]);
+    // There is no name for two.
+    window.in_window(cx, |window, _| {
+        assert!(window.try_find_by_label("Delete…").is_some());
+        assert!(window.try_find_by_label("Rename…").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn deleting_asks_first(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/site/style.css", vec![0; 2047]);
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("site", Modifiers::default(), cx);
+    window.keys("delete", cx);
+    window.until_seen("delete these", cx);
+    window.until_seen("2 files, 2.0 KB", cx);
+    // Enter is the safe way.
+    window.presses("enter", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("delete these", cx));
+    assert!(tree.has("/home/me/site/index.html"));
+    // The keys are in the list again.
+    window.keys("delete", cx);
+    window.until_seen("delete these", cx);
+    window.click("yes delete", cx);
+    window.until("it is gone", cx, |cx| !window.file("site", cx));
+    assert!(!tree.has("/home/me/site"));
+    assert!(window.file("notes.txt", cx));
+}
+
+#[gpui_kit::test]
+async fn delete_with_the_keys_alone(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("delete", cx);
+    window.until_seen("delete these", cx);
+    window.keys("shift-tab", cx);
+    window.presses("enter", cx);
+    window.until("it is gone", cx, |cx| !window.file("notes.txt", cx));
+    assert!(!tree.has("/home/me/notes.txt"));
+}
+
+#[gpui_kit::test]
+async fn a_server_may_refuse_to_delete(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.set_mode("/home/me", 0o555);
+    let (_before, window) = open(&tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("delete", cx);
+    window.click("yes delete", cx);
+    window.until_seen("files complaint", cx);
+    window.let_time_pass(cx);
+    assert!(window.file("notes.txt", cx));
+}
+
+#[gpui_kit::test]
+async fn the_terminal_keeps_its_own_delete(cx: &mut TestAppContext) {
+    let (_before, window) = open(&home(), cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("escape", cx);
+    window.keys("delete", cx);
+    window.keys("f2", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("delete these", cx));
+    assert!(!window.sees("file name", cx));
 }

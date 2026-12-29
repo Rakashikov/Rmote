@@ -6,14 +6,15 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, UniformListScrollHandle, Window,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+    ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
         tooltip::Tooltip,
         v_flex,
@@ -27,11 +28,12 @@ use rmote_core::{FileError, Files, Item, Kind, RemotePath, shown};
 
 use crate::{
     actions::{
-        FILE_PATH, FILES, FileAll, FileDown, FileEnter, FileFirst, FileLast, FilePageDown,
-        FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileUp, FilesLeave,
+        FILE_PATH, FILES, FileAll, FileDelete, FileDown, FileEnter, FileFirst, FileLast,
+        FilePageDown, FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileRename,
+        FileUp, FilesLeave,
     },
     connection::{Connection, StatusChanged},
-    controls, theme,
+    controls, file_questions, theme,
     workspace::now,
 };
 
@@ -51,6 +53,8 @@ pub struct FilePanel {
     anchor: usize,
     /// Why nothing came of the last wish.
     complaint: Option<SharedString>,
+    /// What the server is changing.
+    doing: Option<SharedString>,
     /// The server knows nothing of files.
     is_unsupported: bool,
     /// Nobody needs the files of a panel that is out of sight.
@@ -111,6 +115,7 @@ impl FilePanel {
             cursor: 0,
             anchor: 0,
             complaint: None,
+            doing: None,
             is_unsupported: false,
             is_shown,
             round: 0,
@@ -172,6 +177,7 @@ impl FilePanel {
         if !self.works(cx) {
             return;
         }
+        self.complaint = None;
         self.heading = match &goal {
             Goal::Folder(path) => Some(path.clone()),
             Goal::Home | Goal::Typed(_) => None,
@@ -245,7 +251,6 @@ impl FilePanel {
         self.cursor = same.or(self.picked.first().copied()).unwrap_or_default();
         self.anchor = self.cursor;
         self.items = items;
-        self.complaint = None;
         self.is_unsupported = false;
         if !is_same {
             self.scroll
@@ -349,6 +354,128 @@ impl FilePanel {
         cx.notify();
     }
 
+    fn picked_paths(&self) -> Vec<RemotePath> {
+        let Some(path) = &self.path else {
+            return Vec::new();
+        };
+        let picked = self.picked().into_iter();
+        picked.map(|item| path.join(&item.name)).collect()
+    }
+
+    /// Changes something, looks again, and stands on `pick` then. It goes on when the user
+    /// looks elsewhere meanwhile.
+    fn change(
+        &mut self,
+        doing: &'static str,
+        change: impl Future<Output = Result<(), FileError>> + 'static,
+        pick: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self.path.clone();
+        self.complaint = None;
+        self.doing = Some(doing.into());
+        cx.spawn_in(window, async move |this, cx| {
+            let changed = change.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.doing = None;
+                let is_here = this.path == place && this.heading.is_none();
+                if is_here && let Some(folder) = place {
+                    let pick = pick.filter(|_| changed.is_ok());
+                    this.go(Goal::Folder(folder), pick, window, cx);
+                }
+                if let Err(error) = changed {
+                    this.complain(&error);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.path.clone() else {
+            return;
+        };
+        let [item] = self.picked()[..] else {
+            return;
+        };
+        let (from, before) = (folder.join(&item.name), shown(&item.name));
+        let then =
+            move |this: &mut Self, name: String, window: &mut Window, cx: &mut Context<Self>| {
+                if let Some(files) = &this.files {
+                    let change = files.rename(&from, &folder.join(name.as_bytes()));
+                    this.change("Renaming…", change, Some(name.into()), window, cx);
+                }
+            };
+        let view = cx.entity();
+        file_questions::name("Rename", "Rename", &before, &view, then, window, cx);
+    }
+
+    fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.path.clone() else {
+            return;
+        };
+        let then =
+            move |this: &mut Self, name: String, window: &mut Window, cx: &mut Context<Self>| {
+                if let Some(files) = &this.files {
+                    let change = files.make_folder(&folder.join(name.as_bytes()));
+                    this.change("Making a folder…", change, Some(name.into()), window, cx);
+                }
+            };
+        let view = cx.entity();
+        file_questions::name("New folder", "Create", "", &view, then, window, cx);
+    }
+
+    fn ask_to_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(files) = &self.files {
+            let paths = self.picked_paths();
+            file_questions::delete(&self.picked(), paths, files, &cx.entity(), window, cx);
+        }
+    }
+
+    pub(crate) fn delete(
+        &mut self,
+        paths: Vec<RemotePath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(files) = &self.files {
+            let change = files.delete(paths);
+            self.change("Deleting…", change, None, window, cx);
+        }
+    }
+
+    fn copy_path(&self, cx: &mut Context<Self>) {
+        let paths = self.picked_paths();
+        let paths = if paths.is_empty() {
+            self.path.iter().cloned().collect()
+        } else {
+            paths
+        };
+        let lines: Vec<_> = paths.iter().map(ToString::to_string).collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+    }
+
+    fn menu(&self, menu: PopupMenu, view: &Entity<Self>) -> PopupMenu {
+        type Act = fn(&mut FilePanel, &mut Window, &mut Context<FilePanel>);
+        let item = |label: &'static str, act: Act| {
+            let view = view.clone();
+            PopupMenuItem::new(label)
+                .on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, window, cx)))
+        };
+        let count = self.picked.len();
+        menu.when(count == 1, |menu| menu.item(item("Rename…", Self::rename)))
+            .item(item("New Folder…", Self::make_folder))
+            .item(item("Copy Path", |this, _, cx| this.copy_path(cx)))
+            .item(item("Refresh", Self::refresh))
+            .when(count > 0, |menu| {
+                menu.separator()
+                    .item(item("Delete…", Self::ask_to_delete).danger())
+            })
+    }
+
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.write_path(window, cx);
         self.complaint = None;
@@ -396,6 +523,14 @@ impl FilePanel {
             .when(self.picked.contains(&ix), |row| row.bg(colors.list_active))
             .hover(|row| row.bg(colors.list_hover))
             .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    if !this.picked.contains(&ix) {
+                        this.pick(ix, Modifiers::default(), cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let modifiers = event.modifiers();
                 if event.click_count() == 2 && !modifiers.modified() {
@@ -532,6 +667,7 @@ impl Render for FilePanel {
         .track_scroll(&self.scroll)
         .size_full();
         let complaint = self.complaint.clone().filter(|_| !self.is_unsupported);
+        let view = cx.entity();
         let list = div()
             .id("file list")
             .test_support()
@@ -568,8 +704,20 @@ impl Render for FilePanel {
                 }
             }))
             .on_action(cx.listener(|this, _: &FileParent, window, cx| this.go_up(window, cx)))
+            .on_action(cx.listener(|this, _: &FileRename, window, cx| this.rename(window, cx)))
+            .on_action(cx.listener(|this, _: &FileDelete, window, cx| {
+                this.ask_to_delete(window, cx);
+            }))
             .child(rows)
-            .child(Scrollbar::vertical(&self.scroll));
+            .child(Scrollbar::vertical(&self.scroll))
+            .context_menu(move |menu, _, cx| {
+                let this = view.read(cx);
+                if this.files.is_some() && this.works(cx) {
+                    this.menu(menu, &view)
+                } else {
+                    menu
+                }
+            });
         v_flex()
             .id("files")
             .test_support()
@@ -588,6 +736,18 @@ impl Render for FilePanel {
                     .border_color(colors.border)
                     .text_color(colors.danger)
                     .child(complaint)
+            }))
+            .children(self.doing.clone().map(|doing| {
+                div()
+                    .id("changing files")
+                    .test_support()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .text_color(colors.muted_foreground)
+                    .child(doing)
             }))
             .children(self.render_note(cx))
             .child(list)
