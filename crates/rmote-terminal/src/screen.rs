@@ -9,7 +9,7 @@ use std::{
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
-    index::{Boundary, Column, Direction, Line, Point, Side},
+    index::{Boundary, Column, Direction, Line as GridLine, Point, Side},
     selection::{Selection, SelectionRange, SelectionType},
     term::{
         ClipboardType, Config, Osc52, Term, TermMode,
@@ -22,6 +22,7 @@ use alacritty_terminal::{
 
 use crate::blocks::{Block, Blocks, HISTORY, SPARE};
 use crate::limits::{Commands, Limited, Part};
+use crate::line::Line;
 use crate::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
 
 /// What the limits are counted for.
@@ -234,6 +235,12 @@ impl Screen {
         self.blocks.is_heard()
     }
 
+    /// What the user is typing. `None` while a command runs, or something else fills the screen.
+    pub fn line(&self) -> Option<Line> {
+        let is_hidden = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.blocks.on_line(&self.term).filter(|_| !is_hidden)
+    }
+
     /// The letters of the row before the cursor, with every space.
     pub fn before_cursor(&self) -> String {
         let point = self.term.grid().cursor.point;
@@ -400,7 +407,7 @@ impl Screen {
     }
 
     fn point(&self, spot: Spot) -> (Point, Side) {
-        let line = Line(spot.line.min(self.size.lines - 1).into());
+        let line = GridLine(spot.line.min(self.size.lines - 1).into());
         let point = Point::new(
             line - self.term.grid().display_offset(),
             Column(spot.column.min(self.size.columns - 1).into()),
@@ -565,7 +572,7 @@ impl Screen {
     }
 
     /// Where a line of the terminal is on the screen, if it is there.
-    fn on_screen(&self, line: Line, offset: usize) -> Option<u16> {
+    fn on_screen(&self, line: GridLine, offset: usize) -> Option<u16> {
         let line = i64::from(line.0) + i64::try_from(offset).ok()?;
         u16::try_from(line)
             .ok()
@@ -576,8 +583,8 @@ impl Screen {
         let lines = range.start.line.0..=range.end.line.0;
         lines
             .filter_map(|line| {
-                let place = self.on_screen(Line(line), offset)?;
-                let is_edge = |edge: Line| range.is_block || edge.0 == line;
+                let place = self.on_screen(GridLine(line), offset)?;
+                let is_edge = |edge: GridLine| range.is_block || edge.0 == line;
                 let first = is_edge(range.start.line).then_some(narrow(range.start.column.0));
                 let last = is_edge(range.end.line).then_some(narrow(range.end.column.0) + 1);
                 Some((place, first.unwrap_or(0)..last.unwrap_or(self.size.columns)))

@@ -12,9 +12,11 @@ use std::{
 use alacritty_terminal::{
     event::EventListener,
     grid::Dimensions,
-    index::{Column, Line, Point},
+    index::{Column, Line},
     term::{Term, TermMode, cell::Hyperlink},
 };
+
+use crate::line;
 
 /// Lines that are kept above the screen.
 pub const HISTORY: usize = 10_000;
@@ -224,19 +226,20 @@ impl Blocks {
         }
     }
 
-    /// The letters between where typing began and the cursor.
-    fn typed<T: EventListener>(&self, term: &Term<T>, from: Place) -> String {
-        let Some(first) = self.line(term, from.0) else {
-            return String::new();
-        };
+    /// What was typed since the prompt.
+    fn typed<T>(&self, term: &Term<T>, from: Place) -> String {
         let cursor = term.grid().cursor.point;
-        let end = if cursor.line > first && cursor.column == Column(0) {
-            Point::new(cursor.line - 1, term.last_column())
-        } else {
-            cursor
-        };
-        let start = Point::new(first, Column(from.1).min(term.last_column()));
-        term.bounds_to_string(start, end).trim().to_owned()
+        self.line(term, from.0).map_or_else(String::new, |first| {
+            // The shell has gone to the next line before it runs anything.
+            line::typed(term, first, from.1, cursor.line.max(first + 1))
+        })
+    }
+
+    /// What stands on the line now.
+    pub fn on_line<T>(&self, term: &Term<T>) -> Option<line::Line> {
+        let (row, column) = self.typing?;
+        let row = self.line(term, row)?;
+        line::read(term, row, column)
     }
 
     /// Throws away the oldest lines above what is kept, and counts them.

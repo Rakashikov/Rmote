@@ -3,6 +3,7 @@
 mod blocks;
 mod keys;
 mod limits;
+mod line;
 mod screen;
 mod snapshot;
 mod words;
@@ -12,5 +13,6 @@ pub use alacritty_terminal::sync::FairMutex;
 
 pub use blocks::{Block, BlockState, Seen};
 pub use keys::{Act, Button, Held, Key, paste, paste_starts_commands, point, press};
+pub use line::{Line, Word, is_only_data, words};
 pub use screen::{Colors, Extent, Screen, ScreenEvent, Spot, Way};
 pub use snapshot::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
