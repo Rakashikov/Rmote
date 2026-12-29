@@ -90,7 +90,7 @@ pub fn delete(
                     .test_support()
                     .gap_4()
                     .child(controls::subject(
-                        icon.clone(),
+                        icon,
                         color,
                         name.clone().into(),
                         place.clone().into(),

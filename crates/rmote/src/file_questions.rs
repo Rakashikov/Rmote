@@ -349,7 +349,7 @@ pub fn clash(
                         .gap_2()
                         .text_size(theme::SMALL_TEXT)
                         .text_color(colors.muted_foreground)
-                        .child(Icon::new(icon.clone()).size(theme::SMALL_ICON))
+                        .child(Icon::new(*icon).size(theme::SMALL_ICON))
                         .child(*label),
                 )
                 .child(
