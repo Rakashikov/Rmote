@@ -2,7 +2,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
-    reason = "a failed setup must fail the test"
+    clippy::print_stdout,
+    reason = "a failed setup must fail the test, and measurements are read"
 )]
 
 mod server;
@@ -1051,4 +1052,118 @@ fn the_terminal_stays_quick_meanwhile() {
     assert!(queue.iter().any(runs), "it was over too early");
     times.sort();
     assert!(times[7] < ms(100), "{times:?}");
+}
+
+// Speed. `just measure-files`
+
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn measure() {
+    const SIZE: usize = 512 << 20;
+    let tree = Tree::default();
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let folder = tempfile::tempdir().unwrap();
+    let (here, back) = (folder.path().join("big"), folder.path().join("back"));
+    fs::create_dir(&back).unwrap();
+    fs::write(&here, vec![7; SIZE]).unwrap();
+    let there = RemotePath::new("/home/me/big");
+    let progress = Arc::new(Progress::default());
+    let told = |what: &str, time: Duration| {
+        #[allow(clippy::cast_precision_loss, reason = "a rough number")]
+        let speed = SIZE as f64 / 1e6 / time.as_secs_f64();
+        println!("{what}: {speed:.0} MB/s");
+    };
+    for _ in 0..3 {
+        let start = Instant::now();
+        let up = upload(&files, &here, &there, Clash::Replace, &progress);
+        assert_eq!(block_on(up).unwrap(), Outcome::Done);
+        told("up", start.elapsed());
+        let start = Instant::now();
+        let down = download(&files, &there, &back, Clash::Replace, &progress);
+        assert_eq!(block_on(down).unwrap(), Outcome::Done);
+        told("down", start.elapsed());
+    }
+}
+
+/// Against a server that is there already, for a check by hand. `RMOTE_SFTP` has its port, and
+/// `RMOTE_SFTP_HOME` a folder with `id_ed25519` and `known_hosts`.
+#[test]
+#[ignore = "needs a server"]
+fn a_real_server() {
+    let port = std::env::var("RMOTE_SFTP").unwrap().parse().unwrap();
+    let home = PathBuf::from(std::env::var("RMOTE_SFTP_HOME").unwrap());
+    let address = Address {
+        user: Some(std::env::var("USERNAME").unwrap()),
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let settings = Settings {
+        known_hosts: KnownHosts::new(home.join("known_hosts")),
+        keys: vec![home.join("id_ed25519")],
+        agent: Agent::None,
+        times: Times {
+            connect: Duration::from_secs(5),
+            alive: Duration::from_secs(5),
+            again: Vec::new(),
+        },
+        vault: Vault::in_memory(),
+        way: Way::Any,
+        first: None,
+    };
+    let (session, status) = Session::connect(address, settings);
+    until("work", || {
+        matches!(status.try_recv(), Ok(Status::Works { .. }))
+    });
+    let files = block_on(session.files()).unwrap();
+    let there = block_on(files.home()).unwrap().join("проба".as_bytes());
+    block_on(files.make_folder(&there)).unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let here = folder.path().join("from");
+    fs::create_dir_all(here.join("папка/внутри")).unwrap();
+    fs::write(here.join("папка/внутри/файл.txt"), "привет").unwrap();
+    let big: Vec<u8> = (0..200_000_000_u32).map(|ix| (ix / 7) as u8).collect();
+    fs::write(here.join("big"), &big).unwrap();
+    let transfers = session.transfers();
+    let changes = transfers.changes();
+    let done = |what: &str, count: usize| {
+        let start = Instant::now();
+        loop {
+            let now = changes.recv_blocking().unwrap();
+            let failed = now.iter().find(|one| matches!(one.state, State::Failed(_)));
+            assert!(failed.is_none(), "{failed:?}");
+            let is_done = |one: &Transfer| matches!(one.state, State::Done { .. });
+            if now.len() == count && now.iter().all(is_done) {
+                println!("{what}: {:?}", start.elapsed());
+                return;
+            }
+        }
+    };
+    transfers.upload(vec![here.join("папка"), here.join("big")], &there);
+    done("up", 2);
+    let back = folder.path().join("back");
+    fs::create_dir(&back).unwrap();
+    transfers.download(
+        vec![there.join("папка".as_bytes()), there.join(b"big")],
+        &back,
+    );
+    done("down", 4);
+    assert_eq!(
+        fs::read_to_string(back.join("папка/внутри/файл.txt")).unwrap(),
+        "привет"
+    );
+    assert!(fs::read(back.join("big")).unwrap() == big);
+
+    // Another one for the same name keeps the rights.
+    let script = block_on(files.home()).unwrap().join(b"run.sh");
+    fs::write(here.join("run.sh"), "#!/bin/sh\necho new\n").unwrap();
+    let told = Arc::new(Progress::default());
+    let replaced = upload(&files, &here.join("run.sh"), &script, Clash::Replace, &told);
+    assert_eq!(block_on(replaced).unwrap(), Outcome::Done);
+    let renamed = there.join("имя".as_bytes());
+    block_on(files.rename(&there.join(b"big"), &renamed)).unwrap();
+    block_on(files.delete(vec![there.clone()])).unwrap();
+    let left = block_on(files.list(&there.parent().unwrap())).unwrap();
+    assert!(left.iter().all(|item| item.name != "проба".as_bytes()));
 }

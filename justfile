@@ -53,3 +53,7 @@ measure:
 # How fast output comes from a server, without a network between
 measure-ssh:
     cargo test -p rmote-core --release --test session measure -- --ignored --nocapture
+
+# How fast files go to a server and come back, without a network between
+measure-files:
+    cargo test -p rmote-core --release --test files measure -- --ignored --nocapture
