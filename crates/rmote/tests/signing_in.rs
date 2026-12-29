@@ -9,11 +9,9 @@
 mod server;
 mod window;
 
-use std::time::Duration;
-
 use gpui_kit::TestAppContext;
 use rmote::terminal::State;
-use rmote_core::{AskMaster, Change, Credential, Entry, Policy, Secret, With};
+use rmote_core::{Change, Credential, Entry, Policy, Secret, With};
 use window::{Before, Fixture, prepare};
 
 fn secret(text: &str) -> Secret {
@@ -181,20 +179,20 @@ async fn a_server_with_a_credential_asks_nothing(cx: &mut TestAppContext) {
     assert!(!window.sees("save offer", cx));
 }
 
-fn with_master(ask: AskMaster) -> Before {
+/// A list with a master password that has come from another computer.
+fn with_master() -> Before {
     let before = Before::new();
     let address = format!("me@127.0.0.1:{}", before.server.port);
     let entry = Entry::password(&address.parse().unwrap());
     before.vault.put(&entry, &secret("right")).unwrap();
     before.vault.set_master(Some(&secret("master"))).unwrap();
-    before.vault.change(|rules| rules.ask_master = ask).unwrap();
     before.vault.lock();
     before
 }
 
 #[gpui_kit::test]
 async fn one_master_password_is_enough_for_two_tabs(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::WhenNeeded);
+    let before = with_master();
     let window = open(&before, cx).await;
     window.connect(cx);
     window.until_seen("password", cx);
@@ -223,7 +221,7 @@ async fn one_master_password_is_enough_for_two_tabs(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn without_the_master_password_the_server_asks(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::WhenNeeded);
+    let before = with_master();
     let window = open(&before, cx).await;
     window.connect(cx);
     window.until_seen("password", cx);
@@ -242,7 +240,7 @@ async fn without_the_master_password_the_server_asks(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn saving_behind_a_locked_list_asks_for_the_master_password(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::WhenNeeded);
+    let before = with_master();
     let window = open(&before, cx).await;
     window
         .server
@@ -272,40 +270,14 @@ async fn saving_behind_a_locked_list_asks_for_the_master_password(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn it_is_asked_at_the_start_when_wanted(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::AtStart);
+async fn a_master_password_is_not_needed_to_sign_in(cx: &mut TestAppContext) {
+    let before = with_master();
+    // Here, and not on another computer.
+    assert!(before.vault.unlock(&secret("master")).unwrap());
     let window = open(&before, cx).await;
-    window.until_seen("master password", cx);
-    window.types("wrong", cx);
-    window.keys("enter", cx);
-    window.until_seen("not right", cx);
-    window.let_time_pass(cx);
-    window.types("master", cx);
-    window.keys("enter", cx);
-    window.until("the lock", cx, |_| !before.vault.is_locked().unwrap());
-    window.let_time_pass(cx);
-    assert!(!window.sees("master password", cx));
     window.connect(cx);
     window.prompt(cx);
-}
-
-#[gpui_kit::test]
-async fn it_locks_when_nobody_is_there(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::AfterIdle(1));
-    before.vault.unlock(&secret("master")).unwrap();
-    let window = open(&before, cx).await;
-    window.until("the rules", cx, |cx| {
-        window.view.read_with(cx, |view, cx| {
-            view.keeper().read(cx).rules().ask_master == AskMaster::AfterIdle(1)
-        })
-    });
-    for _ in 0..4 {
-        cx.executor().advance_clock(Duration::from_secs(25));
-        window.keys("a", cx);
-    }
-    assert!(!before.vault.is_locked().unwrap());
-    cx.executor().advance_clock(Duration::from_secs(75));
-    window.until("the lock", cx, |_| before.vault.is_locked().unwrap());
+    assert!(!window.sees("password", cx));
 }
 
 #[gpui_kit::test]
@@ -329,7 +301,7 @@ async fn the_policy_decides_without_a_question(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn a_forgotten_master_password_can_only_be_erased(cx: &mut TestAppContext) {
-    let before = with_master(AskMaster::WhenNeeded);
+    let before = with_master();
     before.host("web-01", None);
     let window = open(&before, cx).await;
     window.connect(cx);

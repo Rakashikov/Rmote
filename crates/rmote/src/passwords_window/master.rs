@@ -74,7 +74,7 @@ impl Render for Form {
             .child(
                 div()
                     .text_color(colors.muted_foreground)
-                    .child("RMote cannot restore it. Without it the saved passwords are lost."),
+                    .child("RMote cannot restore it. Without it the saved passwords can be used, but never shown."),
             )
     }
 }
@@ -139,7 +139,7 @@ impl PasswordsWindow {
 
     pub(super) fn set_master(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let then: Then = Rc::new(|_, window, cx| {
-            let why = "RMote encrypts everything that is saved with it, and asks for it.";
+            let why = "RMote asks for it before it shows or exports passwords. Signing in to servers does not need it.";
             ask(why, Rc::new(|_, _, _| {}), window, cx);
         });
         if self.rules(cx).is_mastered() {

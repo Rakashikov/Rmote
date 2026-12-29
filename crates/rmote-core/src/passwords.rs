@@ -31,17 +31,6 @@ pub enum Keeping {
     File,
 }
 
-/// When the master password is asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AskMaster {
-    AtStart,
-    #[default]
-    WhenNeeded,
-    /// Once more when nobody has touched RMote for so many minutes.
-    AfterIdle(u32),
-}
-
 /// A name with a password or a key, for as many servers as one likes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credential {
@@ -74,7 +63,6 @@ impl Credential {
 pub struct Passwords {
     pub policy: Policy,
     pub saves_passphrases: bool,
-    pub ask_master: AskMaster,
     /// Those that the user never wants to save.
     pub never: Vec<Entry>,
     credentials: Vec<Credential>,

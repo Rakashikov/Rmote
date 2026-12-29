@@ -31,7 +31,7 @@ pub use options::{
     Bookmark, Hop, Network, Options, Proxy, ProxyKind, Route, Scheme, SshOptions, TERM,
     TerminalOptions, Through, What, Wsl,
 };
-pub use passwords::{AskMaster, Credential, Keeping, Passwords, Policy, With};
+pub use passwords::{Credential, Keeping, Passwords, Policy, With};
 pub use remote_path::{RemotePath, safe_name, shown};
 pub use secret::Secret;
 pub use secrets::{Keep, Offer};

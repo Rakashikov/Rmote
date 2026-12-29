@@ -27,8 +27,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rmote_core::{
-    AskMaster, Change, Confirmed, Entry, Host, Keeping, Passwords, Policy, Secret, Vault,
-    VaultError,
+    Change, Confirmed, Entry, Host, Keeping, Passwords, Policy, Secret, Vault, VaultError,
 };
 
 use crate::{keeper::Keeper, library::Library, theme, unlock};
@@ -43,14 +42,6 @@ enum Tab {
     Credentials,
 }
 
-/// Which of the three times to ask for the master password, without the minutes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum When {
-    Start,
-    Needed,
-    Idle,
-}
-
 type Act = Arc<dyn Fn(&Vault) -> Result<(), VaultError> + Send + Sync>;
 type Then = Rc<dyn Fn(&mut PasswordsWindow, &mut Window, &mut Context<PasswordsWindow>)>;
 
@@ -59,7 +50,6 @@ pub struct PasswordsWindow {
     library: Entity<Library>,
     tab: Tab,
     search: Entity<InputState>,
-    minutes: Entity<InputState>,
     /// The column, and whether it goes backwards.
     order: (usize, bool),
     chosen: Vec<Entry>,
@@ -83,11 +73,6 @@ impl PasswordsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let minutes = match keeper.read(cx).rules().ask_master {
-            AskMaster::AfterIdle(minutes) => minutes,
-            _ => 15,
-        };
-        let minutes = cx.new(|cx| InputState::new(window, cx).default_value(minutes.to_string()));
         // Another window may have changed something.
         keeper.update(cx, |keeper, cx| keeper.look(cx));
         let subscriptions = vec![
@@ -108,18 +93,12 @@ impl PasswordsWindow {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&minutes, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.ask_at(When::Idle, window, cx);
-                }
-            }),
         ];
         Self {
             keeper,
             library,
             tab: Tab::Passwords,
             search,
-            minutes,
             order: (0, false),
             chosen: Vec::new(),
             anchor: 0,
@@ -178,7 +157,7 @@ impl PasswordsWindow {
                                 });
                             }
                         };
-                        let why = "RMote needs your master password for this.";
+                        let why = "These passwords come from another computer. Enter their master password.";
                         unlock::ask(why, &this.keeper, again, window, cx);
                     }
                     Err(error) => {
@@ -484,21 +463,6 @@ impl PasswordsWindow {
 
     // Rules.
 
-    fn ask_at(&mut self, when: When, window: &mut Window, cx: &mut Context<Self>) {
-        let minutes = self.minutes.read(cx).value().trim().parse().ok();
-        let minutes = minutes.filter(|minutes| (1..=24 * 60).contains(minutes));
-        let ask = match (when, minutes) {
-            (When::Start, _) => AskMaster::AtStart,
-            (When::Needed, _) => AskMaster::WhenNeeded,
-            (When::Idle, Some(minutes)) => AskMaster::AfterIdle(minutes),
-            // It is being typed.
-            (When::Idle, None) => return,
-        };
-        if ask != self.rules(cx).ask_master {
-            self.change(move |rules| rules.ask_master = ask, window, cx);
-        }
-    }
-
     fn keep_in(&mut self, keeping: Keeping, window: &mut Window, cx: &mut Context<Self>) {
         if self.rules(cx).keeping() == keeping {
             return;
@@ -569,18 +533,6 @@ impl PasswordsWindow {
             (Keeping::Windows, "Windows Credential Manager"),
             (Keeping::File, "Encrypted file"),
         ];
-        let (when, whens) = (
-            match rules.ask_master {
-                AskMaster::AtStart => When::Start,
-                AskMaster::WhenNeeded => When::Needed,
-                AskMaster::AfterIdle(_) => When::Idle,
-            },
-            [
-                (When::Needed, "When needed"),
-                (When::Start, "At start"),
-                (When::Idle, "After a pause"),
-            ],
-        );
         let is_mastered = rules.is_mastered();
         let must_stay = rules.keeping() == Keeping::File;
         v_flex()
@@ -645,26 +597,12 @@ impl PasswordsWindow {
                                     this.remove_master(window, cx);
                                 })),
                         )
-                        .child(Self::choose(
-                            "when",
-                            whens,
-                            when,
-                            Self::ask_at,
-                            cx,
-                        ))
-                    })
-                    .when(is_mastered && when == When::Idle, |line| {
-                        line.child(
-                            div()
-                                .id("minutes")
-                                .test_support()
-                                .w(theme::DATE_WIDTH)
-                                .child(Input::new(&self.minutes).aria_label("Minutes")),
-                        )
-                        .child(Self::faint("minutes", cx))
                     })
                     .when(!is_mastered, |line| {
-                        line.child(Self::faint("Encrypts everything that is saved.", cx))
+                        line.child(Self::faint(
+                            "Asked before passwords are shown or exported. Servers do not need it.",
+                            cx,
+                        ))
                     }),
             )
     }
@@ -727,10 +665,6 @@ impl PasswordsWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
             )
     }
-
-    fn touch(&self, cx: &mut Context<Self>) {
-        self.keeper.update(cx, |keeper, cx| keeper.touch(cx));
-    }
 }
 
 impl Render for PasswordsWindow {
@@ -751,8 +685,6 @@ impl Render for PasswordsWindow {
             .id("passwords window")
             .size_full()
             .track_focus(&self.focus)
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.touch(cx)))
-            .capture_key_down(cx.listener(|this, _, _, cx| this.touch(cx)))
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()

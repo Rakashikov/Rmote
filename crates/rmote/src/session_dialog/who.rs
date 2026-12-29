@@ -108,7 +108,7 @@ impl SessionForm {
                             });
                         }
                     };
-                    let why = "RMote needs your master password to save this credential.";
+                    let why = "Your passwords come from another computer. Enter their master password to save this credential.";
                     unlock::ask(why, &keeper, then, window, cx);
                 }
                 Err(error) => {

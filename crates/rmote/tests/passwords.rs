@@ -13,9 +13,7 @@ use std::{fs, time::Duration};
 
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, test::TestWindowExt as _};
 use rmote::passwords_window::PasswordsWindow;
-use rmote_core::{
-    AskMaster, Change, Confirmed, Credential, Entry, Keeping, Policy, Secret, Vault, With,
-};
+use rmote_core::{Change, Confirmed, Credential, Entry, Keeping, Policy, Secret, Vault, With};
 use window::{Before, Fixture, prepare};
 
 fn secret(text: &str) -> Secret {
@@ -401,23 +399,6 @@ async fn everything_moves_to_the_other_place(cx: &mut TestAppContext) {
     });
     let kept = before.vault.get(&password("me@web")).unwrap().unwrap();
     assert_eq!(kept.reveal(), "one");
-}
-
-#[gpui_kit::test]
-async fn it_is_asked_when_the_user_wants(cx: &mut TestAppContext) {
-    let before = Before::new();
-    before.vault.set_master(Some(&secret("open"))).unwrap();
-    let window = Passwords::open(&before, cx).await;
-    window.click("At start", cx);
-    window.settle(cx);
-    let ask = || before.vault.rules().unwrap().ask_master;
-    assert_eq!(ask(), AskMaster::AtStart);
-    window.click("After a pause", cx);
-    window.settle(cx);
-    assert_eq!(ask(), AskMaster::AfterIdle(15));
-    window.fill("minutes", "5", cx);
-    window.settle(cx);
-    assert_eq!(ask(), AskMaster::AfterIdle(5));
 }
 
 #[gpui_kit::test]

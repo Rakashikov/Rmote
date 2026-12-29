@@ -40,8 +40,8 @@ pub fn ask(
             let form = Form {
                 title: "Unlock your passwords".into(),
                 text: format!(
-                    "The one for {name} is behind your master password. Without it RMote asks for \
-                     the password of the server."
+                    "They come from another computer. RMote needs their master password once to read \
+                     the one for {name}, or asks for the password of the server."
                 )
                 .into(),
                 fields: vec![("password".into(), SharedString::default(), false)],

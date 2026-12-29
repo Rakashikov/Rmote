@@ -1,5 +1,9 @@
 //! Secrets that the user wants to be remembered. Windows keeps them for this user on this computer,
 //! or the list itself does, encrypted. With a master password they are encrypted in both places.
+//!
+//! The master password guards the sight of them, not the way to the servers: Windows keeps the key that
+//! it encrypts, too, so RMote signs in without a question. Only a list from another computer needs
+//! the master password to be read.
 
 use std::{
     collections::HashMap,
@@ -29,7 +33,7 @@ pub struct Vault(Arc<Inner>);
 struct Inner {
     safe: Safe,
     list: List,
-    /// While it is unlocked, with the number of the key.
+    /// Once it has been needed, with its number.
     key: Mutex<Option<(u64, Key)>>,
     /// What a user says who is not there. For tests.
     answer: Mutex<Confirmed>,
@@ -109,6 +113,11 @@ impl Entry {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where Windows keeps the key of a list.
+fn key_name(id: u64) -> String {
+    format!("key/{id}")
 }
 
 fn into_secret(bytes: Zeroizing<Vec<u8>>) -> Result<Secret, VaultError> {
@@ -210,10 +219,17 @@ impl Vault {
         let Some(master) = &list.master else {
             return Ok(None);
         };
-        match &*lock(&self.0.key) {
-            Some((id, key)) if *id == master.id => Ok(Some(key.clone())),
-            _ => Err(VaultError::Locked),
+        let mut known = lock(&self.0.key);
+        if let Some((id, key)) = &*known
+            && *id == master.id
+        {
+            return Ok(Some(key.clone()));
         }
+        let kept = self.0.safe.get(&key_name(master.id))?;
+        let kept = kept.and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+        let key = Key::new(kept.ok_or(VaultError::Locked)?);
+        *known = Some((master.id, key.clone()));
+        Ok(Some(key))
     }
 
     fn bytes(
@@ -343,7 +359,7 @@ impl Vault {
         }
     }
 
-    /// `false` when it is the wrong one.
+    /// `false` when it is the wrong one. From now on this computer has the key.
     pub fn unlock(&self, password: &Secret) -> Result<bool, VaultError> {
         let list = self.rules()?;
         let Some(master) = &list.master else {
@@ -352,20 +368,35 @@ impl Vault {
         let Some(key) = master.open(password)? else {
             return Ok(false);
         };
+        // Without it the question comes again next time.
+        let _ = self.0.safe.put(&key_name(master.id), key.as_slice());
         *lock(&self.0.key) = Some((master.id, key));
         // Something may have come between last time. They can be read anyway.
         let _ = self.seal_rest();
         Ok(true)
     }
 
+    /// As if the list had come from another computer. For tests.
     pub fn lock(&self) {
-        *lock(&self.0.key) = None;
+        if let Ok(Passwords {
+            master: Some(master),
+            ..
+        }) = self.rules()
+        {
+            self.drop_key(master.id);
+        }
     }
 
-    /// Sets, changes, or takes away. What there is has to be unlocked.
+    fn drop_key(&self, id: u64) {
+        *lock(&self.0.key) = None;
+        // One without a list opens nothing.
+        let _ = self.0.safe.remove(&key_name(id));
+    }
+
+    /// Sets, changes, or takes away. Whoever calls it has asked for the old one.
     pub fn set_master(&self, password: Option<&Secret>) -> Result<(), VaultError> {
         let Some(password) = password else {
-            return self.work(|list| {
+            let old = self.work(|list| {
                 if list.keeping == Keeping::File {
                     return Err(VaultError::NeedsMaster);
                 }
@@ -376,18 +407,31 @@ impl Vault {
                     }
                 }
                 self.key(list)?;
-                list.master = None;
-                Ok(())
-            });
+                Ok(list.master.take())
+            })?;
+            if let Some(master) = old {
+                self.drop_key(master.id);
+            }
+            return Ok(());
         };
-        let (id, key) = self.work(|list| {
+        let mut fresh = None;
+        let done = self.work(|list| {
             let (id, key) = match (self.key(list)?, &list.master) {
                 (Some(key), Some(master)) => (master.id, key),
-                _ => new_key()?,
+                _ => {
+                    let (id, key) = new_key()?;
+                    self.0.safe.put(&key_name(id), key.as_slice())?;
+                    fresh = Some(id);
+                    (id, key)
+                }
             };
             list.master = Some(Master::new(password, id, &key)?);
             Ok((id, key))
-        })?;
+        });
+        if let (Err(_), Some(id)) = (&done, fresh) {
+            self.drop_key(id);
+        }
+        let (id, key) = done?;
         *lock(&self.0.key) = Some((id, key));
         self.seal_rest()
     }
@@ -461,7 +505,7 @@ impl Vault {
 
     /// Every secret and the master password. The names of the credentials stay.
     pub fn erase(&self) -> Result<(), VaultError> {
-        self.work(|list| {
+        let old = self.work(|list| {
             if list.keeping == Keeping::Windows {
                 for entry in &list.entries {
                     self.0.safe.remove(&entry.name())?;
@@ -469,11 +513,12 @@ impl Vault {
             }
             list.entries.clear();
             list.sealed.clear();
-            list.master = None;
             list.keeping = Keeping::Windows;
-            Ok(())
+            Ok(list.master.take())
         })?;
-        self.lock();
+        if let Some(master) = old {
+            self.drop_key(master.id);
+        }
         Ok(())
     }
 }
@@ -701,6 +746,34 @@ mod tests {
     }
 
     // The master password.
+
+    #[test]
+    fn signing_in_never_needs_the_master_password() {
+        let safe = || Safe::Memory(Mutex::default());
+        let (_folder, path, vault) = with_list();
+        let web = password("me@web");
+        vault.put(&web, &secret("one")).unwrap();
+        vault.set_master(Some(&secret("master"))).unwrap();
+        for keeping in [Keeping::Windows, Keeping::File] {
+            vault.move_to(keeping).unwrap();
+            // As after a new start: only what Windows and the file keep is left.
+            let Safe::Memory(kept) = &vault.0.safe else {
+                panic!("not in memory")
+            };
+            let again = Vault::new(safe(), Some(path.clone()));
+            if let Safe::Memory(new) = &again.0.safe {
+                *lock(new) = lock(kept).clone();
+            }
+            assert!(!again.is_locked().unwrap());
+            assert_eq!(says(&again, &web).as_deref(), Some("one"));
+            again.put(&web, &secret("one")).unwrap();
+            assert!(!again.unlock(&secret("wrong")).unwrap());
+        }
+        vault.erase().unwrap();
+        if let Safe::Memory(kept) = &vault.0.safe {
+            assert!(lock(kept).is_empty(), "something is left in Windows");
+        }
+    }
 
     #[test]
     fn a_master_password_locks_everything() {

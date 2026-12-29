@@ -30,8 +30,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rmote_core::{
-    Address, Answer, AskMaster, Change, Entry, Host, Keep, Offer, Program, Question, Recent,
-    Settings, Status, Store, Vault, VaultError, What,
+    Address, Answer, Change, Entry, Host, Keep, Offer, Program, Question, Recent, Settings, Status,
+    Store, Vault, VaultError, What,
 };
 
 use crate::{
@@ -297,32 +297,7 @@ impl Workspace {
         };
         this.restore(place, window, cx);
         this.focus_active(window, cx);
-        this.unlock_at_start(window, cx);
         this
-    }
-
-    fn unlock_at_start(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let looking = self.keeper.update(cx, |keeper, cx| {
-            let look = |vault: &Vault| {
-                let wants = vault.rules()?.ask_master == AskMaster::AtStart;
-                Ok(wants && vault.is_locked()?)
-            };
-            keeper.work(look, cx)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if !matches!(looking.await, Ok(true)) {
-                return;
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                let view = cx.entity();
-                let then = move |_: bool, window: &mut Window, cx: &mut App| {
-                    view.update(cx, |this, cx| this.focus_active(window, cx));
-                };
-                let why = "Your saved passwords are behind your master password.";
-                unlock::ask(why, &this.keeper, then, window, cx);
-            });
-        })
-        .detach();
     }
 
     /// Servers wait for a click: nothing goes out by itself.
@@ -1131,7 +1106,7 @@ impl Workspace {
                             this.focus_active(window, cx);
                         });
                     };
-                    let why = "RMote needs your master password to save this one.";
+                    let why = "These passwords come from another computer. Enter their master password to save this one.";
                     unlock::ask(why, &keeper, then, window, cx);
                 }
                 error => {
@@ -1630,7 +1605,7 @@ impl Workspace {
             ),
             Question::Unlock { .. } => (
                 "unlock",
-                "The password is behind your master password.",
+                "Your saved passwords come from another computer.",
                 "Unlock",
             ),
             Question::User { .. }
@@ -1867,12 +1842,6 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .key_context(CONTEXT)
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                this.keeper.update(cx, |keeper, cx| keeper.touch(cx));
-            }))
-            .capture_key_down(cx.listener(|this, _, _, cx| {
-                this.keeper.update(cx, |keeper, cx| keeper.touch(cx));
-            }))
             // Beside a tab it would take the keys with every click on the bars around it.
             .when(self.is_on_start(), |this| this.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
