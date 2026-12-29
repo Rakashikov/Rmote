@@ -56,6 +56,7 @@ use crate::{
     questions, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
+    start::grid,
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
@@ -2139,6 +2140,8 @@ impl Render for Workspace {
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()
+            .children(self.effects.read(cx).aurora(self.is_on_start(), cx))
+            .children(self.is_on_start().then(|| grid(cx)))
             .child(
                 TitleBar::new().h(theme::TITLE_BAR_HEIGHT).child(
                     h_flex()

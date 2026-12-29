@@ -110,29 +110,21 @@ impl Workspace {
                     .text_color(colors.muted_foreground)
                     .child(self.facts(cx)),
             );
-        let flow = (motion::is_vivid(cx) && motion::is_awake(cx))
-            .then(|| (motion::clock().as_secs_f32() / 14.).fract());
-        div()
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .children(self.effects().read(cx).aurora(cx))
-            .child(grid(flow))
-            .child(
-                self.arriving()
-                    .page(v_flex())
-                    .id("start")
-                    .key_context(START)
-                    .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
-                        this.leave_start(window, cx);
-                    }))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .items_center()
-                    .child(div().flex_1())
-                    .child(column)
-                    .child(div().flex_1()),
-            )
+        div().relative().size_full().overflow_hidden().child(
+            self.arriving()
+                .page(v_flex())
+                .id("start")
+                .key_context(START)
+                .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
+                    this.leave_start(window, cx);
+                }))
+                .size_full()
+                .overflow_y_scroll()
+                .items_center()
+                .child(div().flex_1())
+                .child(column)
+                .child(div().flex_1()),
+        )
     }
 
     /// What there is altogether.
@@ -294,7 +286,9 @@ impl Workspace {
 }
 
 /// The same grid as behind the graph of RGit. Light wanders through it.
-fn grid(flow: Option<f32>) -> impl IntoElement {
+pub(crate) fn grid(cx: &App) -> impl IntoElement + use<> {
+    let flow = (motion::is_vivid(cx) && motion::is_awake(cx))
+        .then(|| (motion::clock().as_secs_f32() / 14.).fract());
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {

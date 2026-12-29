@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="RMote">
   <rect x="6" y="6" width="244" height="244" rx="56" fill="#0b0d12" stroke="#fff" stroke-opacity=".18" stroke-width="4"/>
-  <g fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M84 62L160 98L84 134M122 116L172 196" stroke="#e39be8"/>
-    <path d="M84 62v134" stroke="#6fd6ff"/>
+  <g transform="translate(24.6 31.6) scale(.808)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="112" y="38" width="112" height="84" rx="18" stroke="#e39be8" stroke-width="16"/>
+    <path d="M190 146v36a22 22 0 0 1-22 22" stroke="#e39be8" stroke-width="12"/>
+    <rect x="32" y="110" width="124" height="92" rx="18" fill="#0b0d12" stroke="#6fd6ff" stroke-width="16"/>
+    <path d="M64 144l18 14-18 14M100 174h24" stroke="#eceff4" stroke-width="12"/>
   </g>
-  <g fill="#6fd6ff"><circle cx="84" cy="62" r="20"/><circle cx="84" cy="196" r="20"/></g>
-  <circle cx="172" cy="196" r="20" fill="#e39be8"/><circle cx="172" cy="196" r="9" fill="#0b0d12"/>
 </svg>

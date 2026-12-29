@@ -168,13 +168,13 @@ impl Effects {
         self.shown.len()
     }
 
-    /// The light behind the start page. `None` when there is none.
-    pub fn aurora(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+    /// The light behind the whole window. `None` when there is none.
+    pub fn aurora(&self, is_on_start: bool, cx: &App) -> Option<impl IntoElement + use<>> {
         let passed = self.drifted.as_secs_f32();
-        motion::is_vivid(cx).then(|| {
+        glow(is_on_start, motion::level(cx)).map(|strength| {
             canvas(
                 |_, _, _| (),
-                move |bounds, (), window, _| paint_aurora(window, bounds, passed, 0.12),
+                move |bounds, (), window, _| paint_aurora(window, bounds, passed, strength),
             )
             .absolute()
             .top_0()
@@ -409,6 +409,12 @@ fn paint_stream(window: &mut Window, shown: &Shown, from: Point<Pixels>, count: 
     }
 }
 
+/// How strong the light behind everything is. The same as in RGit.
+fn glow(is_on_start: bool, level: Motion) -> Option<f32> {
+    let strength = if is_on_start { 0.12 } else { 0.08 };
+    (level >= Motion::Vivid).then_some(strength)
+}
+
 /// Soft lights that wander slowly behind the views.
 fn paint_aurora(window: &mut Window, bounds: Bounds<Pixels>, passed: f32, strength: f32) {
     let (width, height) = (bounds.size.width, bounds.size.height);
@@ -429,5 +435,17 @@ fn paint_aurora(window: &mut Window, bounds: Bounds<Pixels>, passed: f32, streng
         let color = theme::light(own + passed * 0.012).opacity(strength * breath);
         let light = BoxShadow::new(Pixels::ZERO, Pixels::ZERO, color).blur_radius(radius * 0.7);
         window.paint_drop_shadows(place, Corners::all(radius * 0.6), &[light]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glow_is_weaker_behind_a_server() {
+        assert!(glow(true, Motion::Vivid) > glow(false, Motion::Vivid));
+        assert!(glow(false, Motion::Vivid).is_some());
+        assert_eq!(glow(true, Motion::Smooth), None);
     }
 }
