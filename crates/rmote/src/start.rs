@@ -1,105 +1,183 @@
-//! Where something new begins: an address, or one of the servers that were visited last.
+//! Where something new begins: an address, one of the servers that were visited last, or a shell.
+
+use std::collections::BTreeSet;
 
 use gpui_kit::{
-    ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    App, Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    assets::IconName,
+    canvas,
     component::{
-        ActiveTheme as _, StyledExt as _,
+        ActiveTheme as _, Icon, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
         menu::{ContextMenuExt as _, PopupMenuItem},
         v_flex,
     },
-    div,
+    div, fill, point, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use rmote_core::Recent;
 
 use crate::{
     actions::{CloseStart, START},
-    controls::{Dot, dot},
+    controls::{Dot, dot, kind_icon},
     logo::logo,
-    session_dialog, theme,
+    motion, session_dialog, theme,
     workspace::{Workspace, now},
 };
 
 impl Workspace {
-    pub(crate) fn render_start(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_start(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let colors = cx.theme();
-        let recent = self.library().read(cx).hosts().recent().iter().enumerate();
+        let library = self.library().read(cx);
+        let recent = library.hosts().recent().iter().enumerate();
         let recent: Vec<_> = recent
             .map(|(ix, recent)| self.render_recent(ix, recent, cx))
             .collect();
         let has_recent = !recent.is_empty();
-        v_flex()
-            .id("start")
-            .key_context(START)
-            .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
-                this.leave_start(window, cx);
-            }))
-            .size_full()
-            .overflow_y_scroll()
-            .items_center()
-            .child(div().flex_1())
+        let is_wide = window.viewport_size().width >= theme::CARDS_FROM;
+        let heading = |text: &'static str| {
+            div()
+                .pb_2()
+                .text_size(theme::SMALL_TEXT)
+                .font_semibold()
+                .text_color(colors.muted_foreground)
+                .child(text)
+        };
+        let column = v_flex()
+            .flex_none()
+            .w(theme::START_WIDTH)
+            .max_w_full()
+            .px_4()
+            .py_6()
+            .gap_5()
             .child(
                 v_flex()
-                    .flex_none()
-                    .w(theme::START_WIDTH)
-                    .max_w_full()
-                    .px_2()
-                    .py_6()
-                    .gap_4()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
-                            .self_center()
                             .size(theme::START_LOGO)
                             .child(logo(colors.background).size_full()),
                     )
-                    .child(
-                        div()
-                            .self_center()
-                            .text_lg()
-                            .font_medium()
-                            .child("Where to?"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                div().id("address").test_support().flex_1().min_w_0().child(
-                                    Input::new(self.address())
-                                        .font_family(colors.mono_font_family.clone()),
-                                ),
-                            )
-                            .child(Button::new("connect").primary().label("Connect").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.connect_as_typed(window, cx);
-                                }),
-                            )),
-                    )
-                    .children(self.complaint().map(|complaint| {
-                        div()
-                            .id("wrong address")
-                            .test_support()
-                            .text_color(colors.danger)
-                            .child(complaint.clone())
-                    }))
-                    .children(has_recent.then(|| {
-                        v_flex()
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .pb_1p5()
-                                    .text_size(theme::SMALL_TEXT)
-                                    .font_semibold()
-                                    .text_color(colors.muted_foreground)
-                                    .child("Recent"),
-                            )
-                            .children(recent)
-                    })),
+                    .child(div().text_lg().font_medium().child("Where to?")),
             )
-            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(div().id("address").test_support().flex_1().min_w_0().child(
+                        Input::new(self.address()).font_family(colors.mono_font_family.clone()),
+                    ))
+                    .child(Button::new("connect").primary().label("Connect").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.connect_as_typed(window, cx);
+                        }),
+                    )),
+            )
+            .children(self.complaint().map(|complaint| {
+                div()
+                    .id("wrong address")
+                    .test_support()
+                    .text_color(colors.danger)
+                    .child(complaint.clone())
+            }))
+            .children(has_recent.then(|| {
+                v_flex().child(heading("Recent")).child(
+                    div()
+                        .grid()
+                        .grid_cols(if is_wide { 2 } else { 1 })
+                        .gap_2()
+                        .children(recent),
+                )
+            }))
+            .child(
+                v_flex()
+                    .child(heading("On this computer"))
+                    .child(self.render_quick(cx)),
+            )
+            .child(
+                div()
+                    .id("start facts")
+                    .test_support()
+                    .self_center()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(colors.muted_foreground)
+                    .child(self.facts(cx)),
+            );
+        let flow = (motion::is_vivid(cx) && motion::is_awake(cx))
+            .then(|| (motion::clock().as_secs_f32() / 14.).fract());
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .children(self.effects().read(cx).aurora(cx))
+            .child(grid(flow))
+            .child(
+                self.arriving()
+                    .page(v_flex())
+                    .id("start")
+                    .key_context(START)
+                    .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
+                        this.leave_start(window, cx);
+                    }))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .items_center()
+                    .child(div().flex_1())
+                    .child(column)
+                    .child(div().flex_1()),
+            )
+    }
+
+    /// What there is altogether.
+    pub fn facts(&self, cx: &App) -> String {
+        let hosts = self.library().read(cx).hosts();
+        let folders: BTreeSet<_> = hosts
+            .hosts()
+            .iter()
+            .filter_map(|host| host.folder.as_ref())
+            .collect();
+        let servers = match hosts.hosts().len() {
+            0 => return "Servers that you save stand in the list on the left".to_owned(),
+            1 => "1 server".to_owned(),
+            count => format!("{count} servers"),
+        };
+        match folders.len() {
+            0 => format!("{servers}. Ctrl+K finds them"),
+            1 => format!("{servers}, 1 folder. Ctrl+K finds them"),
+            count => format!("{servers}, {count} folders. Ctrl+K finds them"),
+        }
+    }
+
+    fn render_quick(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let shells = self
+            .programs()
+            .iter()
+            .take(theme::QUICK_MOST)
+            .map(|program| {
+                let start = program.clone();
+                Button::new(SharedString::from(format!("quick {}", program.name)))
+                    .h(theme::CONTROL_HEIGHT)
+                    .icon(IconName::SquareTerminal)
+                    .label(program.name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open(start.clone(), window, cx);
+                    }))
+            });
+        let shells: Vec<_> = shells.collect();
+        h_flex().flex_wrap().gap_2().children(shells).child(
+            Button::new("quick passwords")
+                .h(theme::CONTROL_HEIGHT)
+                .icon(IconName::KeyRound)
+                .label("Passwords")
+                .on_click(cx.listener(|this, _, window, cx| this.show_passwords(window, cx))),
+        )
     }
 
     fn render_recent(
@@ -118,24 +196,55 @@ impl Workspace {
         let id = host.map(|host| host.id);
         let (target, view, copied) = (recent.address.clone(), cx.entity(), address.clone());
         let saved = recent.address.clone();
+        let connection = id.and_then(|id| self.connection_of(id, cx));
+        let works = connection.is_some_and(|one| one.read(cx).works());
+        let shape = connection.map_or(Dot::Hollow, |one| one.read(cx).dot());
+        let icon = host.and_then(|host| kind_icon(&host.what));
         h_flex()
             .id(("recent", ix))
             .test_support()
+            .relative()
             .h(theme::RECENT_HEIGHT)
-            .px_2p5()
+            .min_w_0()
+            .pl_4()
+            .pr_3()
             .gap_3()
+            .overflow_hidden()
             .rounded(colors.radius)
-            .hover(|row| row.bg(colors.list_hover))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.muted)
+            .cursor_pointer()
+            .hover(|row| row.border_color(color).bg(colors.list_hover))
             .on_click(cx.listener(move |this, _, window, cx| match id {
                 Some(id) => this.open_host(id, window, cx),
                 None => this.connect(target.clone(), window, cx),
             }))
-            .child(dot(color, Dot::Hollow))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(theme::MARK_WIDTH)
+                    .bg(color),
+            )
+            .child(dot(color, shape))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().font_medium().child(name))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(div().min_w_0().truncate().font_medium().child(name))
+                            .children(icon.map(|icon| {
+                                Icon::new(icon)
+                                    .size(theme::SMALL_ICON)
+                                    .flex_none()
+                                    .text_color(colors.muted_foreground)
+                            })),
+                    )
                     .child(
                         div()
                             .truncate()
@@ -146,10 +255,20 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id((if works { "works" } else { "visited" }, ix))
+                    .test_support()
                     .flex_none()
                     .text_size(theme::SMALL_TEXT)
-                    .text_color(colors.muted_foreground)
-                    .child(ago(recent.at, now(), &TimeZone::system())),
+                    .text_color(if works {
+                        colors.success
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .child(if works {
+                        "Connected".to_owned()
+                    } else {
+                        ago(recent.at, now(), &TimeZone::system())
+                    }),
             )
             .context_menu(move |menu, _, _| {
                 let copied = copied.clone();
@@ -171,8 +290,46 @@ impl Workspace {
     }
 }
 
+/// The same grid as behind the graph of RGit. Light wanders through it.
+fn grid(flow: Option<f32>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let step = theme::GRID_STEP;
+            let middle = bounds.center();
+            let far = f32::from(bounds.size.width).hypot(f32::from(bounds.size.height)) / 2.;
+            let mut y = bounds.top() + step / 2.;
+            while y < bounds.bottom() {
+                let mut x = bounds.left() + step / 2.;
+                while x < bounds.right() {
+                    let away = f32::from(x - middle.x).hypot(f32::from(y - middle.y)) / far;
+                    // Quiet behind the words.
+                    let mut light = 0.05 + 0.13 * away;
+                    let mut color = theme::bright();
+                    if let Some(flow) = flow {
+                        let place = f32::from(x) * 0.007 + f32::from(y) * 0.011;
+                        let near = (place - flow * std::f32::consts::TAU).sin().max(0.).powi(6);
+                        light += near * 0.4 * away;
+                        if near > 0.2 {
+                            color = theme::light(f32::from(x + y) / 420.);
+                        }
+                    }
+                    let dot = Bounds::new(point(x, y), size(theme::GRID_DOT, theme::GRID_DOT));
+                    window.paint_quad(fill(dot, color.opacity(light)));
+                    x += step;
+                }
+                y += step;
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// How long ago a visit was, in the words of people.
-fn ago(at: u64, now: u64, zone: &TimeZone) -> String {
+pub(crate) fn ago(at: u64, now: u64, zone: &TimeZone) -> String {
     match now.saturating_sub(at) {
         0..60 => return "Just now".to_owned(),
         passed @ 60..3600 => return format!("{} min ago", passed / 60),

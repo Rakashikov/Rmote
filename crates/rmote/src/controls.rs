@@ -3,8 +3,9 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, Styled as _, Window,
+    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, SharedString, Styled as _, TestSupportExt as _, Window,
+    assets::IconName,
     component::{
         ActiveTheme as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
@@ -13,6 +14,8 @@ use gpui_kit::{
     div, fill,
     prelude::FluentBuilder as _,
 };
+
+use rmote_core::What;
 
 use crate::{motion::Slider, theme};
 
@@ -24,6 +27,31 @@ pub fn icon(id: impl Into<ElementId>) -> Button {
 /// A quiet button in a bar: only its icon and word, until the mouse is over it.
 pub fn tool(id: impl Into<ElementId>) -> Button {
     Button::new(id).ghost().h(theme::CONTROL_HEIGHT).px_2p5()
+}
+
+/// What is behind a name, when it is not the usual terminal on a server.
+pub fn kind_icon(what: &What) -> Option<IconName> {
+    match what {
+        What::Ssh => None,
+        What::Sftp => Some(IconName::FolderOpen),
+        What::Wsl(_) => Some(IconName::SquareTerminal),
+    }
+}
+
+/// A quiet line below a list.
+pub fn foot(id: &'static str, text: String, cx: &App) -> AnyElement {
+    h_flex()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .px_3()
+        .py_1()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .text_size(theme::SMALL_TEXT)
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+        .into_any_element()
 }
 
 /// How a server or a program is.
@@ -55,6 +83,7 @@ pub struct Segment {
     id: SharedString,
     label: SharedString,
     is_chosen: bool,
+    is_marked: bool,
     pick: OnPick,
 }
 
@@ -69,6 +98,7 @@ impl Segment {
             id: label.clone(),
             label,
             is_chosen,
+            is_marked: false,
             pick: Rc::new(pick),
         }
     }
@@ -76,6 +106,12 @@ impl Segment {
     /// When its label is taken by something else in the same window.
     pub fn named(mut self, id: impl Into<SharedString>) -> Self {
         self.id = id.into();
+        self
+    }
+
+    /// With a dot: there is something behind it.
+    pub fn marked(mut self, is_marked: bool) -> Self {
+        self.is_marked = is_marked;
         self
     }
 }
@@ -113,6 +149,17 @@ impl RenderOnce for Segments {
         let color = colors.secondary_active;
         let choices = self.choices.into_iter().map(|choice| {
             let pick = choice.pick;
+            let mark = choice.is_marked.then(|| {
+                div()
+                    .id(SharedString::from(format!("mark {}", choice.label)))
+                    .test_support()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .size(theme::MARK_WIDTH * 2.)
+                    .rounded_full()
+                    .bg(colors.primary)
+            });
             let button = Button::new(choice.id)
                 .ghost()
                 .h(theme::SEGMENT_HEIGHT)
@@ -134,6 +181,7 @@ impl RenderOnce for Segments {
                 .when(!is_wide, |place| place.flex_none())
                 .when(choice.is_chosen, |place| place.child(slider.target()))
                 .child(button)
+                .children(mark)
         });
         let choices: Vec<_> = choices.collect();
         h_flex()

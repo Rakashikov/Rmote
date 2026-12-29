@@ -6,6 +6,7 @@ mod network;
 mod read;
 mod ssh;
 mod terminal;
+mod way;
 mod who;
 mod wsl;
 
@@ -33,6 +34,7 @@ use rmote_core::{Address, Host, ProxyKind, Through, Way, What};
 
 use crate::{
     controls::{self, Segment},
+    motion::Entrance,
     theme,
     workspace::Workspace,
 };
@@ -158,6 +160,7 @@ pub struct SessionForm {
     /// What is ticked or chosen. The texts in it are old.
     draft: Host,
     wrong: Option<Wrong>,
+    entrance: Entrance<Part>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -395,6 +398,7 @@ impl SessionForm {
             proxy: proxy.map(|proxy| proxy.kind),
             draft,
             wrong: None,
+            entrance: Entrance::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -622,6 +626,7 @@ impl SessionForm {
                 });
             })
             .named(format!("part {}", part.name()))
+            .marked(self.is_changed(part, cx))
         });
         controls::segments("parts", parts).wide()
     }
@@ -629,11 +634,12 @@ impl SessionForm {
 
 impl Render for SessionForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.part, window, cx);
         let part = match self.part {
-            Part::Ssh => self.render_ssh(cx).into_any_element(),
-            Part::Terminal => self.render_terminal(window, cx).into_any_element(),
-            Part::Network => self.render_network(cx).into_any_element(),
-            Part::Bookmark => self.render_bookmark(cx).into_any_element(),
+            Part::Ssh => self.render_ssh(cx),
+            Part::Terminal => self.render_terminal(window, cx),
+            Part::Network => self.render_network(cx),
+            Part::Bookmark => self.render_bookmark(cx),
         };
         let set = |this: &mut Self, kind: Kind| {
             this.kind = kind;
@@ -648,8 +654,9 @@ impl Render for SessionForm {
             .text_sm()
             .child(Self::choose("kind", Kind::ALL, self.kind, set, cx))
             .child(self.render_main(cx))
+            .child(self.render_road(cx))
             .child(self.render_parts(cx))
-            .child(part)
+            .child(self.entrance.page(part))
             .when(self.kind == Kind::Sftp, |form| {
                 form.child(Self::faint(
                     "It opens the files of the server, without a terminal.",

@@ -53,6 +53,8 @@ fn main() {
                             workspace.read_programs(cx);
                             if let Some(id) = visit {
                                 workspace.visit(id, window, cx);
+                            } else {
+                                workspace.begin(cx);
                             }
                             workspace
                         })

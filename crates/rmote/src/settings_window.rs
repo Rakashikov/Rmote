@@ -22,7 +22,7 @@ use rmote_terminal::Ink;
 use crate::{
     controls::{self, Segment},
     keeper::Keeper,
-    motion::{Motion, Slider},
+    motion::{Entrance, Motion, Slider},
     session_dialog::FONTS,
     settings::{self, Choices, Cursor, Held},
     theme::{self, Accent, TextSize, Tone},
@@ -67,6 +67,7 @@ impl Section {
 struct SettingsView {
     section: Section,
     slider: Slider,
+    entrance: Entrance<Section>,
     /// Those that are installed here.
     fonts: Vec<SharedString>,
     keeper: Entity<Keeper>,
@@ -162,6 +163,7 @@ impl SettingsView {
         Self {
             section: Section::Appearance,
             slider: Slider::default(),
+            entrance: Entrance::default(),
             fonts: fonts.map(SharedString::from).collect(),
             _subscriptions: [
                 cx.observe_global::<Held>(|_, cx| cx.notify()),
@@ -520,7 +522,8 @@ fn render_sample(choices: &Choices, cx: &App) -> AnyElement {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.section, window, cx);
         let choices = settings::get(cx).clone();
         let page = match self.section {
             Section::General => Self::general(&choices, cx),
@@ -543,7 +546,7 @@ impl Render for SettingsView {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .children(page),
+                    .child(self.entrance.page(v_flex().children(page))),
             )
     }
 }

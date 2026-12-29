@@ -19,16 +19,18 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    uniform_list,
+    relative, uniform_list,
 };
-use rmote_core::{Change, Color, Host, Program};
+use jiff::tz::TimeZone;
+use rmote_core::{Change, Color, Host, Program, What};
 
 use crate::{
     actions::{HOSTS, HostDown, HostFold, HostLeave, HostUnfold, HostUp},
     controls::{self, dot},
     library::Library,
+    start::ago,
     theme,
-    workspace::Workspace,
+    workspace::{Workspace, now},
 };
 
 /// The folder of the shells. No folder of servers can have a name like this.
@@ -276,6 +278,7 @@ impl Sidebar {
         } else {
             name.clone()
         };
+        let working = if is_here { 0 } else { self.working(name, cx) };
         let toggled = name.clone();
         let row = h_flex()
             .id(SharedString::from(format!("folder {label}")))
@@ -300,15 +303,18 @@ impl Sidebar {
                 .size(theme::SMALL_ICON),
             )
             .child(div().flex_1().min_w_0().truncate().child(label))
-            .when(!is_open, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .font_normal()
-                        .text_size(theme::SMALL_TEXT)
-                        .child(count.to_string()),
-                )
-            });
+            .child(
+                div()
+                    .flex_none()
+                    .font_normal()
+                    .text_size(theme::SMALL_TEXT)
+                    .when(working > 0, |count| count.text_color(colors.success))
+                    .child(if working > 0 {
+                        format!("{working} of {count}")
+                    } else {
+                        count.to_string()
+                    }),
+            );
         if is_here {
             return row.into_any_element();
         }
@@ -332,16 +338,35 @@ impl Sidebar {
         let is_lost = connection.is_some_and(|one| one.read(cx).is_lost());
         let note = connection.map(|one| one.read(cx).short_note());
         let color = if is_lost { colors.danger } else { color };
-        let address = SharedString::from(host.address.to_string());
+        let hint = SharedString::from(self.hint(host, cx));
+        let icon = controls::kind_icon(&host.what);
+        // Beside a name that says the same it would only be noise.
+        let place = Some(&host.address.host).filter(|place| **place != host.name);
+        let place = place.filter(|_| connection.is_none() && !matches!(host.what, What::Wsl(_)));
         let (view, shown) = (cx.entity(), host.clone());
         self.place(ix, is_in_sight, cx)
             .id(("host", id))
             .test_support()
             .when(connection.is_some(), |row| row.font_semibold())
-            .tooltip(move |window, cx| Tooltip::new(address.clone()).build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wish::Open(id))))
             .child(dot(color, shape))
             .child(div().flex_1().min_w_0().truncate().child(host.name.clone()))
+            .children(place.map(|place| {
+                div()
+                    .min_w_0()
+                    .max_w(relative(0.45))
+                    .truncate()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(colors.muted_foreground.opacity(0.7))
+                    .child(place.clone())
+            }))
+            .children(icon.map(|icon| {
+                Icon::new(icon)
+                    .flex_none()
+                    .size(theme::SMALL_ICON)
+                    .text_color(colors.muted_foreground)
+            }))
             .children(note.map(|note| {
                 div()
                     .flex_none()
@@ -356,6 +381,51 @@ impl Sidebar {
             }))
             .context_menu(move |menu, _, _| host_menu(menu, &view, &shown))
             .into_any_element()
+    }
+
+    /// What the list has no room for.
+    fn hint(&self, host: &Host, cx: &App) -> String {
+        let library = self.library.read(cx);
+        let mut lines = vec![host.address.to_string()];
+        let workspace = self.workspace.upgrade();
+        let rules = workspace.map(|workspace| workspace.read(cx).rules(cx).clone());
+        let signs_in = host.credential.zip(rules);
+        if let Some(name) =
+            signs_in.and_then(|(id, rules)| Some(rules.credential(id)?.name.clone()))
+        {
+            lines.push(format!("Signs in as {name}"));
+        }
+        let mut recent = library.hosts().recent().iter();
+        if let Some(visit) = recent.find(|one| one.host == Some(host.id)) {
+            let ago = ago(visit.at, now(), &TimeZone::system());
+            lines.push(format!("Last visit: {ago}"));
+        }
+        if !host.options.bookmark.note.is_empty() {
+            lines.push(host.options.bookmark.note.clone());
+        }
+        lines.join("\n")
+    }
+
+    /// How many servers of a folder work now.
+    fn working(&self, folder: &str, cx: &App) -> usize {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return 0;
+        };
+        let workspace = workspace.read(cx);
+        let hosts = self.library.read(cx).hosts().hosts().iter();
+        let inside = hosts.filter(|host| host.folder.as_deref().unwrap_or_default() == folder);
+        let works = |host: &&Host| {
+            let connection = workspace.connection_of(host.id, cx);
+            connection.is_some_and(|one| one.read(cx).works())
+        };
+        inside.filter(works).count()
+    }
+
+    /// The hint of a server, and how many beside it in its folder work.
+    pub fn told_of(&self, id: u64, cx: &App) -> Option<(String, usize)> {
+        let host = self.library.read(cx).hosts().host(id)?;
+        let folder = host.folder.as_deref().unwrap_or_default();
+        Some((self.hint(host, cx), self.working(folder, cx)))
     }
 
     fn render_shell(&self, ix: usize, program: usize, cx: &Context<Self>) -> AnyElement {

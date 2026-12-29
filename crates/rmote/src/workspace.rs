@@ -1,20 +1,21 @@
 //! The window: its title bar, one tab for every shell, and the status bar.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle,
-    Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, TestSupportExt as _, Window, WindowBounds, WindowOptions,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
+    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    WindowBounds, WindowOptions,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, TitleBar, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogId,
         h_flex,
@@ -26,12 +27,13 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
-    div,
+    div, fill,
     prelude::FluentBuilder as _,
+    relative,
 };
 use rmote_core::{
-    Address, Answer, Change, Entry, Host, Keep, Offer, Program, Question, Recent, Settings, Status,
-    Store, Vault, VaultError, What, With,
+    Address, Answer, Change, Direction, Entry, Host, Keep, Offer, Program, Question, Recent,
+    Settings, Status, Store, Through, Vault, VaultError, What, With,
 };
 
 use crate::{
@@ -39,14 +41,17 @@ use crate::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
         Quit, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
-    connection::{Connection, StatusChanged, seconds_until},
+    connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
-    file_panel::{FilePanel, Leave},
+    effects::{self, Cue, Effects, Spot},
+    file_panel::{FilePanel, Leave, bytes},
     file_questions,
+    intro::Intro,
     keeper::{self, Keeper},
     library::{Kept, Library, NotWritten},
     local_files::LocalFiles,
     logo::logo,
+    motion::{self, Entrance, Slider},
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
     questions, session_dialog, settings, settings_window,
@@ -55,7 +60,7 @@ use crate::{
     terminal::{Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
-    transfer_list::{Downloads, unfinished},
+    transfer_list::{Downloads, progress, unfinished},
     unlock,
     wire::wire,
 };
@@ -71,6 +76,8 @@ pub struct Workspace {
     loose: Vec<Host>,
     /// Those that the user knows to be lost.
     lost: HashSet<EntityId>,
+    /// Those that have had their light, and in which round.
+    greeted: HashMap<EntityId, usize>,
     desktop: Option<PathBuf>,
     keeper: Entity<Keeper>,
     passwords: Option<AnyWindowHandle>,
@@ -104,6 +111,14 @@ pub struct Workspace {
     asking: Option<(Entity<Connection>, DialogId)>,
     tabs: Vec<Tab>,
     active: usize,
+    effects: Entity<Effects>,
+    intro: Entity<Intro>,
+    /// The start page comes into sight.
+    arriving: Entrance<bool>,
+    /// The mark of the tab in sight.
+    slider: Slider,
+    /// Draws again what moves by itself.
+    _beating: Task<()>,
     /// With many tabs only some are in sight.
     scroll: ScrollHandle,
     /// What can be started here.
@@ -150,7 +165,7 @@ impl Tab {
         }
     }
 
-    fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
+    pub fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
         match self.terminal.read(cx).source() {
             Source::Program(_) => None,
             Source::Server(connection) => Some(connection),
@@ -227,6 +242,11 @@ impl Workspace {
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
         let subscriptions = vec![
             subscription,
+            // Keys that go to a terminal count as well.
+            cx.observe_keystrokes(|this, _, _, cx| {
+                motion::touch(cx);
+                this.intro.update(cx, Intro::skip);
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, wish, window, cx| {
                 this.fulfil(wish, window, cx);
             }),
@@ -263,6 +283,19 @@ impl Workspace {
                 window.push_notification(Notification::warning(why.clone()), cx);
             }),
         ];
+        let beating = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(motion::BEAT).await;
+                let beaten = this.update(cx, |this: &mut Self, cx| {
+                    if this.is_moving(cx) && motion::is_awake(cx) {
+                        cx.notify();
+                    }
+                });
+                if beaten.is_err() {
+                    return;
+                }
+            }
+        });
         let mut this = Self {
             menu_bar: AppMenuBar::new(cx),
             focus,
@@ -270,6 +303,7 @@ impl Workspace {
             library,
             loose: Vec::new(),
             lost: HashSet::new(),
+            greeted: HashMap::new(),
             desktop: kept_desktop,
             keeper,
             passwords: None,
@@ -292,6 +326,11 @@ impl Workspace {
             asking: None,
             tabs: Vec::new(),
             active: 0,
+            effects: Effects::install(cx),
+            intro: cx.new(|_| Intro::new()),
+            arriving: Entrance::default(),
+            slider: Slider::default(),
+            _beating: beating,
             scroll: ScrollHandle::new(),
             programs: vec![Program::powershell()],
             _subscriptions: subscriptions,
@@ -613,6 +652,20 @@ impl Workspace {
     }
 
     /// Once for every loss, and only when the user looks elsewhere.
+    /// A light for the tab in sight when the server has let the user in.
+    fn greet(&mut self, connection: &Entity<Connection>, cx: &mut Context<Self>) {
+        let one = connection.read(cx);
+        let (works, round) = (one.works(), one.round());
+        let is_new = works && self.greeted.insert(connection.entity_id(), round) != Some(round);
+        if is_new && self.is_in_sight(connection, cx) {
+            effects::play(Cue::Connected(effects::place(Spot::Server)), cx);
+        }
+    }
+
+    fn is_in_sight(&self, connection: &Entity<Connection>, cx: &App) -> bool {
+        !self.is_start && self.connection(cx) == Some(connection)
+    }
+
     fn tell_of_loss(
         &mut self,
         connection: &Entity<Connection>,
@@ -628,11 +681,68 @@ impl Workspace {
         }
         let host = one.host().and_then(|id| self.host(id, cx));
         let wants = host.is_some_and(|host| host.options.bookmark.tells_of_loss);
-        let in_sight = !self.is_start && self.connection(cx) == Some(connection);
+        let in_sight = self.is_in_sight(connection, cx);
         if wants && !(in_sight && window.is_window_active()) {
             let text = format!("{}: connection lost", one.name());
             window.push_notification(Notification::warning(text).autohide(false), cx);
         }
+        effects::play(Cue::Lost, cx);
+    }
+
+    /// Something lives by itself: a server that works, or the light on the start page.
+    fn is_moving(&self, cx: &App) -> bool {
+        let works = |tab: &Tab| {
+            tab.connection(cx)
+                .is_some_and(|connection| connection.read(cx).works())
+        };
+        if self.is_on_start() {
+            motion::is_vivid(cx)
+        } else {
+            motion::is_smooth(cx) && self.tabs.get(self.active).is_some_and(works)
+        }
+    }
+
+    /// The window opens. Never when something else shall be seen at once.
+    pub fn begin(&self, cx: &mut App) {
+        self.intro.update(cx, Intro::begin);
+    }
+
+    pub fn effects(&self) -> &Entity<Effects> {
+        &self.effects
+    }
+
+    pub fn is_opening(&self, cx: &App) -> bool {
+        !self.intro.read(cx).is_over()
+    }
+
+    pub fn sidebar(&self) -> &Entity<Sidebar> {
+        &self.sidebar
+    }
+
+    pub(crate) fn arriving(&self) -> &Entrance<bool> {
+        &self.arriving
+    }
+
+    pub(crate) fn rules<'a>(&self, cx: &'a App) -> &'a rmote_core::Passwords {
+        self.keeper.read(cx).rules()
+    }
+
+    /// Who stands between here and there.
+    pub fn between(&self, connection: &Connection, cx: &App) -> Option<SharedString> {
+        let host = self.host(connection.host()?, cx)?;
+        let network = &host.options.network;
+        match (&network.through, &network.proxy) {
+            (Some(Through::Host(id)), _) => Some(self.host(*id, cx)?.name.clone().into()),
+            (Some(Through::Address(address)), _) => Some(address.to_string().into()),
+            (None, Some(proxy)) => Some(format!("proxy {}", proxy.address.host).into()),
+            (None, None) => None,
+        }
+    }
+
+    /// How far the files of a tab are, from 0 to 1. `None` when nothing is on its way.
+    pub fn progress(&self, ix: usize, cx: &App) -> Option<f32> {
+        let transfers = self.tabs.get(ix)?.connection(cx)?.read(cx).transfers();
+        progress(transfers)
     }
 
     /// Of a tab of this server, best the one in sight.
@@ -969,10 +1079,26 @@ impl Workspace {
             Source::Program(program) => system_name.unwrap_or(program.name.clone()).into(),
             Source::Server(connection) => {
                 subscriptions.push(cx.observe(connection, |_, _, cx| cx.notify()));
+                subscriptions.push(cx.subscribe(connection, |_, connection, arrived, cx| {
+                    let is_down = matches!(arrived, Arrived(Direction::Down));
+                    cx.spawn(async move |this, cx| {
+                        // A small file is there before its row was drawn once.
+                        cx.background_executor().timer(motion::BEAT * 2).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.is_in_sight(&connection, cx) {
+                                let ends = [Spot::Server, Spot::Transfers].map(effects::place);
+                                let [from, to] = if is_down { ends } else { [ends[1], ends[0]] };
+                                effects::play(Cue::Arrived(from, to), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }));
                 subscriptions.push(cx.subscribe_in(
                     connection,
                     window,
                     |this, connection, _: &StatusChanged, window, cx| {
+                        this.greet(connection, cx);
                         this.withdraw(connection, window, cx);
                         this.tell_of_loss(connection, window, cx);
                         this.ask(window, cx);
@@ -1160,7 +1286,7 @@ impl Workspace {
             .is_some_and(|connection| connection.read(cx).question().is_some())
     }
 
-    fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
+    pub fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
         self.tabs.get(self.active)?.connection(cx)
     }
 
@@ -1358,6 +1484,15 @@ impl Workspace {
             None => own.map_or_else(theme::this_computer, |own| theme::folder(Some(own))),
         };
         let name = connection.map_or_else(|| tab.name.clone(), Connection::name);
+        let progress = self.progress(ix, cx);
+        let waits = connection.is_some_and(|one| one.question().is_some());
+        let icon = if tab.local.is_some() {
+            Some(IconName::FolderOpen)
+        } else if connection.is_none() {
+            Some(IconName::SquareTerminal)
+        } else {
+            None
+        };
         let title = self.hint(ix, cx);
         let view = cx.entity();
         h_flex()
@@ -1377,15 +1512,7 @@ impl Workspace {
             .text_sm()
             .map(|row| {
                 if is_active {
-                    row.bg(colors.list_active).child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(theme::MARK_WIDTH)
-                            .bg(colors.list_active_border),
-                    )
+                    row.bg(colors.list_active).child(self.slider.target())
                 } else {
                     row.text_color(colors.muted_foreground)
                         .hover(|row| row.bg(colors.list_hover))
@@ -1409,8 +1536,31 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| this.close(ix, window, cx)),
             )
+            .children(progress.map(|part| {
+                div()
+                    .id(("tab progress", ix))
+                    .test_support()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(part.max(0.02)))
+                    .h(theme::MARK_WIDTH)
+                    .bg(colors.primary)
+            }))
             .child(dot(dot_color, shape))
+            .children(icon.map(|icon| {
+                Icon::new(icon)
+                    .flex_none()
+                    .size(theme::SMALL_ICON)
+                    .text_color(colors.muted_foreground)
+            }))
             .child(div().flex_1().min_w_0().truncate().child(name))
+            .children(waits.then(|| {
+                Icon::new(IconName::CircleQuestionMark)
+                    .flex_none()
+                    .size(theme::SMALL_ICON)
+                    .text_color(colors.warning)
+            }))
             .child(
                 controls::icon(SharedString::from(format!("close {ix}")))
                     .size(theme::SEGMENT_HEIGHT)
@@ -1458,6 +1608,7 @@ impl Workspace {
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let programs = self.programs.clone();
+        let mark = cx.theme().primary;
         let view = cx.entity();
         let tabs: Vec<_> = self
             .tabs
@@ -1472,12 +1623,17 @@ impl Workspace {
             .child(
                 h_flex()
                     .id("tabs")
+                    .relative()
                     .h_full()
                     .min_w_0()
                     .border_l_1()
                     .border_color(cx.theme().border)
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
+                    .child(self.slider.mark(move |bounds, window| {
+                        let line = gpui_kit::size(bounds.size.width, theme::MARK_WIDTH);
+                        window.paint_quad(fill(Bounds::new(bounds.origin, line), mark));
+                    }))
                     .children(tabs),
             )
             .child(
@@ -1731,7 +1887,7 @@ impl Workspace {
             )
     }
 
-    fn render_active(&self, tab: &Tab, cx: &Context<Self>) -> AnyElement {
+    fn render_active(&self, tab: &Tab, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(connection) = tab.connection(cx) else {
             return tab.view.clone().into_any_element();
         };
@@ -1740,6 +1896,8 @@ impl Workspace {
             .child(wire(
                 connection.read(cx),
                 self.color_of(connection.read(cx), cx),
+                self.between(connection.read(cx), cx),
+                window,
                 cx,
             ))
             .children(self.render_lost(tab, cx))
@@ -1823,7 +1981,17 @@ impl Workspace {
                 "transfers running",
             ),
         ];
-        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+        let speed: u64 = connections
+            .iter()
+            .flat_map(|one| one.read(cx).transfers())
+            .map(|one| match one.state {
+                rmote_core::State::Runs { per_second, .. } => per_second,
+                _ => 0,
+            })
+            .sum();
+        let speed = (speed > 0).then(|| format!("{}/s", bytes(speed)));
+        let parts = parts.into_iter().chain([speed]);
+        parts.flatten().collect::<Vec<_>>().join(", ")
     }
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1872,12 +2040,14 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        effects::forget_places();
+        self.arriving.update(self.is_on_start(), window, cx);
         let colors = cx.theme();
         // The bar would grow with its tabs and push the buttons of the window out of it.
         let bar = window.viewport_size().width - theme::TITLE_BAR_SIDES;
         let middle = match self.tabs.get(self.active) {
-            Some(tab) if !self.is_start => self.render_active(tab, cx),
-            _ => self.render_start(cx).into_any_element(),
+            Some(tab) if !self.is_start => self.render_active(tab, window, cx),
+            _ => self.render_start(window, cx).into_any_element(),
         };
         let width = window.viewport_size().width;
         // Too little of the terminal would be left.
@@ -1938,6 +2108,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 this.step(this.tabs.len().saturating_sub(1), window, cx);
             }))
+            .on_mouse_move(|_, _, cx| motion::touch(cx))
+            .capture_any_mouse_down(|event, _, cx| {
+                motion::touch(cx);
+                effects::click(event.position, cx);
+            })
+            .relative()
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()
@@ -1952,6 +2128,8 @@ impl Render for Workspace {
                             div()
                                 .flex_none()
                                 .size(theme::LOGO_SIZE)
+                                .relative()
+                                .child(self.intro.read(cx).target())
                                 .child(logo(colors.background).size_full()),
                         )
                         .child(
@@ -1979,5 +2157,7 @@ impl Render for Workspace {
                 ),
             )
             .child(self.render_status(cx))
+            .child(self.effects.clone())
+            .child(self.intro.clone())
     }
 }

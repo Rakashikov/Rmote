@@ -456,6 +456,42 @@ fn key(id: &'static str, label: &str, fingerprint: &str, cx: &App) -> impl IntoE
                 .font_medium()
                 .font_family(colors.mono_font_family.clone())
                 .text_size(colors.mono_font_size)
-                .child(fingerprint.to_owned()),
+                .children(fingerprint.lines().map(|line| {
+                    let (kind, groups) = groups(line);
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .child(div().text_color(colors.muted_foreground).child(kind))
+                        .children(groups.into_iter().enumerate().map(|(ix, group)| {
+                            // The eye finds its place again in what changes.
+                            let light = if ix % 2 == 0 { 1. } else { 0.7 };
+                            div()
+                                .text_color(colors.foreground.opacity(light))
+                                .child(group)
+                        }))
+                })),
         )
+}
+
+/// `SHA256:`, and the rest in groups of four, which can be read out on the phone.
+fn groups(line: &str) -> (String, Vec<String>) {
+    let (kind, print) = line
+        .rsplit_once(':')
+        .map_or(("", line), |(kind, print)| (kind, print));
+    let letters: Vec<char> = print.chars().collect();
+    let groups = letters.chunks(4).map(|group| group.iter().collect());
+    (kind.to_owned(), groups.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_stands_in_groups() {
+        let (kind, print) = groups("SHA256:AbCdEfGhIj");
+        assert_eq!(kind, "SHA256");
+        assert_eq!(print, ["AbCd", "EfGh", "Ij"]);
+        assert_eq!(groups("abc"), (String::new(), vec!["abc".to_owned()]));
+    }
 }

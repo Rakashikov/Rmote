@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Error, FileError, Files, Host, Offer, Question, Route, Said, Session,
-    Settings, Shell, SshOptions, Start, Status, Transfer, Transfers,
+    Address, Answer, Direction, Error, FileError, Files, Host, Offer, Question, Route, Said,
+    Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
 };
 use rmote_terminal::Size;
 
@@ -23,6 +23,8 @@ pub struct Connection {
     settings: Settings,
     options: SshOptions,
     status: Status,
+    /// When it began to work.
+    since: Option<Instant>,
     /// How many times it has begun to work.
     round: usize,
     /// The user has asked for it, and expects its questions. After a loss it comes back by itself,
@@ -38,6 +40,11 @@ pub struct Connection {
     offers: Vec<Offer>,
     offering: Option<Task<()>>,
 }
+
+/// Something has gone this way as a whole.
+pub struct Arrived(pub Direction);
+
+impl EventEmitter<Arrived> for Connection {}
 
 /// It has another status.
 pub struct StatusChanged;
@@ -68,6 +75,7 @@ impl Connection {
             session: None,
             settings,
             status: Status::Closed,
+            since: None,
             round: 0,
             is_expected: true,
             counting: None,
@@ -87,6 +95,17 @@ impl Connection {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Ok(transfers) = changes.recv().await {
                     let seen = this.update(cx, |this, cx| {
+                        let is_done = |one: &Transfer| matches!(one.state, State::Done { .. });
+                        let was_done = |id| {
+                            this.transfers
+                                .iter()
+                                .any(|one| one.id == id && is_done(one))
+                        };
+                        let mut arrived = transfers.iter().filter(|one| is_done(one));
+                        // One light for all that end together.
+                        if let Some(one) = arrived.find(|one| !was_done(one.id)) {
+                            cx.emit(Arrived(one.direction));
+                        }
                         this.transfers = transfers;
                         cx.emit(Moved);
                         cx.notify();
@@ -174,6 +193,13 @@ impl Connection {
         self.is_expected = true;
         cx.emit(StatusChanged);
         cx.notify();
+    }
+
+    /// How long it works already.
+    pub fn since(&self) -> Option<Duration> {
+        self.since
+            .filter(|_| self.works())
+            .map(|since| since.elapsed())
     }
 
     pub fn round(&self) -> usize {
@@ -324,6 +350,10 @@ impl Connection {
         self.status = status;
         self.is_expected &= !matches!(self.status, Status::Lost { .. });
         self.round += usize::from(!worked && self.works());
+        self.since = match self.since {
+            Some(since) if worked && self.works() => Some(since),
+            _ => self.works().then(Instant::now),
+        };
         self.counting = matches!(self.status, Status::Lost { .. }).then(|| {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 loop {

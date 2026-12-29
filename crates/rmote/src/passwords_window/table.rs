@@ -7,7 +7,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _,
     assets::IconName,
-    component::{ActiveTheme as _, Icon, h_flex, v_flex},
+    component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex},
     div,
     prelude::FluentBuilder as _,
     uniform_list,
@@ -156,6 +156,7 @@ impl PasswordsWindow {
         let is_chosen = self.chosen.contains(&row.entry);
         let (secret, is_real) = self.secret(&row.entry, row.is_kept);
         let [first, second, third] = row.cells.clone();
+        let users = SharedString::from(self.used_by(&row.entry, cx).unwrap_or_default());
         let cell = |text: String| div().flex_1().min_w_0().truncate().child(text);
         h_flex()
             .id(("password row", ix))
@@ -172,6 +173,20 @@ impl PasswordsWindow {
                     this.edit_credential(window, cx);
                 }
             }))
+            .opacity(self.entrance.part(ix))
+            .when(!users.is_empty(), |row| {
+                row.tooltip(move |window, cx| Tooltip::new(users.clone()).build(window, cx))
+            })
+            .child(
+                Icon::new(match &row.entry {
+                    Entry::Password { .. } => IconName::KeyRound,
+                    Entry::Passphrase { .. } => IconName::FileKey,
+                    Entry::Credential(_) => IconName::UserRound,
+                })
+                .flex_none()
+                .size(theme::SMALL_ICON)
+                .text_color(colors.muted_foreground),
+            )
             .child(cell(first))
             .child(cell(second))
             .child(cell(third))
@@ -188,6 +203,13 @@ impl PasswordsWindow {
                     .child(secret),
             )
             .into_any_element()
+    }
+
+    /// The names of the servers that sign in with it.
+    pub fn used_by(&self, entry: &Entry, cx: &App) -> Option<String> {
+        let users = self.users(std::slice::from_ref(entry), cx);
+        let names: Vec<_> = users.into_iter().map(|host| host.name).collect();
+        (!names.is_empty()).then(|| format!("Used by {}", names.join(", ")))
     }
 
     pub(super) fn render_table(&self, cx: &Context<Self>) -> impl IntoElement + use<> {

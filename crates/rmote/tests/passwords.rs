@@ -455,3 +455,27 @@ async fn it_goes_with_the_main_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.update_window(there, |_, _, _| {}).is_err());
 }
+
+#[gpui_kit::test]
+async fn tiles_count_what_is_kept(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    let one = Credential::new("Work".to_owned(), "root".to_owned(), With::Password);
+    before
+        .vault
+        .change(|rules| rules.put_credential(one.clone()))
+        .unwrap();
+    for name in ["web", "db"] {
+        let mut host = before.host(name, None);
+        host.credential = Some(one.id);
+        let put = Change::Put(host);
+        before.hosts().change(|hosts| hosts.apply(put)).unwrap();
+    }
+    before.host("other", None);
+    let window = Passwords::open(&before, cx).await;
+    window.view.read_with(cx, |view, cx| {
+        assert_eq!(view.counts(cx), [3, 1, 1, 2]);
+        let users = view.used_by(&Entry::Credential(one.id), cx);
+        assert_eq!(users.unwrap(), "Used by db, web");
+    });
+}

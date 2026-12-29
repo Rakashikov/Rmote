@@ -1,8 +1,9 @@
 //! The files of a server, beside its terminal. The tabs on one server share the panel.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
+    time::Instant,
 };
 
 use gpui_kit::{
@@ -34,8 +35,11 @@ use crate::{
         FileUp, FilesLeave,
     },
     connection::{Connection, StatusChanged},
-    controls, file_questions,
+    controls,
+    file_kind::{self, FileKind},
+    file_questions, loading,
     local_files::{Carried, Fetched, LocalFiles, load},
+    motion::Entrance,
     theme,
     transfer_list::{Asking, Downloads, Moved, wakes_for_drops},
     workspace::now,
@@ -75,6 +79,10 @@ pub struct FilePanel {
     round: usize,
     /// A newer one takes its place, so that an old answer never comes.
     reading: Option<Task<()>>,
+    began: Instant,
+    entrance: Entrance<Option<RemotePath>>,
+    /// How fast every transfer was, the newest at the end.
+    pub(crate) speeds: HashMap<u64, Vec<u64>>,
     /// Something has changed since it began.
     is_stale: bool,
     scroll: UniformListScrollHandle,
@@ -144,6 +152,9 @@ impl FilePanel {
             is_shown,
             round: 0,
             reading: None,
+            began: Instant::now(),
+            entrance: Entrance::default(),
+            speeds: HashMap::new(),
             is_stale: false,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -225,6 +236,7 @@ impl FilePanel {
         }
         self.complaint = None;
         self.is_stale = false;
+        self.began = Instant::now();
         self.heading = match &goal {
             Goal::Folder(path) => Some(path.clone()),
             Goal::Home | Goal::Typed(_) => None,
@@ -568,11 +580,16 @@ impl FilePanel {
             Some(minute) => format!("{name}\n{minute}"),
             None => name.to_string(),
         };
+        let kind = if item.opens() {
+            FileKind::Folder
+        } else {
+            FileKind::of(&name)
+        };
         let icon = match item.kind {
             Kind::Folder => IconName::Folder,
             Kind::Link if item.leads_to_folder => IconName::FolderSymlink,
             Kind::Link => IconName::FileSymlink,
-            Kind::File | Kind::Other => IconName::File,
+            Kind::File | Kind::Other => kind.icon(),
         };
         let note = || {
             div()
@@ -606,11 +623,7 @@ impl FilePanel {
                     this.pick(ix, modifiers, cx);
                 }
             }))
-            .child(Icon::new(icon).flex_none().text_color(if item.opens() {
-                colors.link
-            } else {
-                colors.muted_foreground
-            }))
+            .child(Icon::new(icon).flex_none().text_color(kind.color(cx)))
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(note().child(size))
             .child(note().w(theme::DATE_WIDTH).text_right().child(date));
@@ -694,6 +707,20 @@ impl FilePanel {
             .child(self.render_buttons(cx))
     }
 
+    /// What there is, or what is picked of it.
+    pub fn foot(&self) -> String {
+        let all = |item: &Item| (item.opens(), item.size);
+        if self.picked.is_empty() {
+            return file_kind::sum(self.items.iter().map(all));
+        }
+        let picked = file_kind::sum(self.picked().into_iter().map(all));
+        format!("{picked} picked")
+    }
+
+    fn render_foot(&self, cx: &App) -> Option<AnyElement> {
+        (!self.items.is_empty()).then(|| controls::foot("files foot", self.foot(), cx))
+    }
+
     /// Instead of a list.
     fn render_note(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let (id, text) = if self.is_unsupported {
@@ -701,7 +728,7 @@ impl FilePanel {
         } else if !self.items.is_empty() || self.complaint.is_some() {
             return None;
         } else if self.reading.is_some() {
-            ("reading files", "Reading the folder…")
+            return Some(div().id("reading files").test_support().into_any_element());
         } else if self.path.is_some() {
             ("empty folder", "This folder is empty.")
         } else {
@@ -773,14 +800,22 @@ impl Focusable for FilePanel {
 }
 
 impl Render for FilePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.path.clone(), window, cx);
+        let is_waiting = self.reading.is_some() && self.items.is_empty();
+        let loading = is_waiting.then(|| loading::rows(self.began, window, cx));
         let colors = cx.theme();
         let rows = uniform_list(
             "files list",
             self.items.len(),
             cx.processor(|this, range: Range<usize>, _, cx| {
                 let zone = TimeZone::system();
-                let rows = range.map(|ix| this.render_row(ix, &zone, cx));
+                let first = range.start;
+                let rows = range.map(|ix| {
+                    let part = this.entrance.part(ix - first);
+                    let row = div().opacity(part).child(this.render_row(ix, &zone, cx));
+                    row.into_any_element()
+                });
                 rows.collect::<Vec<_>>()
             }),
         )
@@ -831,6 +866,7 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &FileDelete, window, cx| {
                 this.ask_to_delete(window, cx);
             }))
+            .children(loading)
             .child(rows)
             .child(Scrollbar::vertical(&self.scroll))
             .context_menu(move |menu, _, cx| {
@@ -874,6 +910,7 @@ impl Render for FilePanel {
             }))
             .children(self.render_note(cx))
             .child(list)
+            .children(self.render_foot(cx))
             .when(has_folder, |panel| panel.child(Self::render_drop_hint(cx)))
             .children(self.render_transfers(cx))
     }

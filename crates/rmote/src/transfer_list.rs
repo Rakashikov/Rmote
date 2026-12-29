@@ -3,7 +3,7 @@
 use std::{collections::HashSet, ops::Range, path::PathBuf};
 
 use gpui_kit::{
-    AnyElement, App, Context, DispatchPhase, Entity, EventEmitter, Focusable as _, Hsla,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, EventEmitter, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, PathPromptOptions,
     PlatformInput, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     Window,
@@ -17,15 +17,16 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
-    div,
+    div, fill, point,
     prelude::FluentBuilder as _,
-    relative, uniform_list,
+    relative, size, uniform_list,
 };
 use rmote_core::{Clash, Direction, RemotePath, State, Transfer};
 
 use crate::{
     connection::Connection,
     controls,
+    effects::{self, Spot},
     file_panel::{FilePanel, bytes},
     file_questions, theme,
 };
@@ -60,6 +61,19 @@ impl FilePanel {
         let arrived: HashSet<u64> = arrived.map(|one| one.id).collect();
         let is_news = arrived.iter().any(|id| !self.arrived.contains(id));
         self.arrived = arrived;
+        let transfers = self.connection.read(cx).transfers();
+        self.speeds.retain(|id, _| {
+            let one = transfers.iter().find(|one| one.id == *id);
+            one.is_some_and(|one| matches!(one.state, State::Runs { .. }))
+        });
+        for one in transfers {
+            if let State::Runs { per_second, .. } = one.state {
+                let speeds = self.speeds.entry(one.id).or_default();
+                speeds.push(per_second);
+                let old = speeds.len().saturating_sub(theme::SPEEDS);
+                speeds.drain(..old);
+            }
+        }
         if is_news {
             self.look_again(window, cx);
         }
@@ -286,13 +300,17 @@ impl FilePanel {
             cx.processor(|this, range: Range<usize>, _, cx| {
                 let transfers = this.connection.read(cx).transfers();
                 let shown = range.filter_map(|ix| transfers.get(ix));
-                shown.map(|one| render(one, cx)).collect::<Vec<_>>()
+                shown
+                    .map(|one| render(one, this.speeds.get(&one.id), cx))
+                    .collect::<Vec<_>>()
             }),
         )
         .h(height);
         let section = v_flex()
             .id("transfers")
             .test_support()
+            .relative()
+            .child(effects::mark(Spot::Transfers))
             .flex_none()
             .border_t_1()
             .border_color(colors.border)
@@ -345,7 +363,13 @@ fn said(state: &State) -> String {
             done,
             total,
             per_second,
-        } => format!("{}%, {}/s", percent(*done, *total), bytes(*per_second)),
+        } => {
+            let speed = format!("{}%, {}/s", percent(*done, *total), bytes(*per_second));
+            match left(*done, *total, *per_second) {
+                Some(left) => format!("{speed}, {left}"),
+                None => speed,
+            }
+        }
         State::Asks { .. } => "Waiting for you".to_owned(),
         State::Done { skipped: 0 } => "Done".to_owned(),
         State::Done { skipped } => format!("Done, {skipped} skipped"),
@@ -354,7 +378,51 @@ fn said(state: &State) -> String {
     }
 }
 
-fn render(transfer: &Transfer, cx: &Context<FilePanel>) -> AnyElement {
+/// How long it still takes, if it goes on like that.
+fn left(done: u64, total: u64, per_second: u64) -> Option<String> {
+    let seconds = total.saturating_sub(done).checked_div(per_second)?;
+    match seconds {
+        0 => None,
+        1..60 => Some(format!("{seconds} s left")),
+        60..3600 => Some(format!("{} min left", seconds.div_ceil(60))),
+        _ => Some(format!(
+            "{} h {} min left",
+            seconds / 3600,
+            seconds / 60 % 60
+        )),
+    }
+}
+
+/// How the speed went, as small bars.
+fn speeds(all: &[u64], color: Hsla) -> impl IntoElement + use<> {
+    let most = all.iter().copied().max().unwrap_or(0).max(1);
+    #[allow(clippy::cast_precision_loss, reason = "a few pixels")]
+    let parts: Vec<f32> = all
+        .iter()
+        .map(|speed| (*speed as f32 / most as f32).max(0.08))
+        .collect();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let step = theme::MARK_WIDTH * 1.5;
+            // The newest stands at the right end.
+            for (ix, part) in (1_u16..).zip(parts.iter().rev()) {
+                let height = bounds.size.height * *part;
+                let at = point(
+                    bounds.right() - step * f32::from(ix),
+                    bounds.bottom() - height,
+                );
+                let bar = Bounds::new(at, size(theme::MARK_WIDTH, height));
+                window.paint_quad(fill(bar, color.opacity(0.35 + 0.45 * part)));
+            }
+        },
+    )
+    .flex_none()
+    .w(theme::SPEEDS_WIDTH)
+    .h(theme::SMALL_ICON)
+}
+
+fn render(transfer: &Transfer, history: Option<&Vec<u64>>, cx: &Context<FilePanel>) -> AnyElement {
     let colors = cx.theme();
     let (id, state) = (transfer.id, &transfer.state);
     let is_done = matches!(state, State::Done { .. });
@@ -411,6 +479,7 @@ fn render(transfer: &Transfer, cx: &Context<FilePanel>) -> AnyElement {
                 })
                 .child(note),
         )
+        .children(history.map(|history| speeds(history, color)))
         .when(matches!(state, State::Asks { .. }), |row| {
             row.child(
                 button("Answer").on_click(cx.listener(move |this, _, window, cx| {
@@ -479,6 +548,18 @@ pub(crate) fn wakes_for_drops() -> impl IntoElement {
     .absolute()
 }
 
+/// How far all of them are together, from 0 to 1. `None` when nothing is on its way.
+pub fn progress(transfers: &[Transfer]) -> Option<f32> {
+    let runs = transfers.iter().filter_map(|one| match one.state {
+        State::Runs { done, total, .. } => Some((done, total)),
+        _ => None,
+    });
+    let (done, total) = runs.reduce(|(a, b), (c, d)| (a + c, b + d))?;
+    #[allow(clippy::cast_precision_loss, reason = "not more than a hundred")]
+    let part = percent(done, total) as f32 / 100.;
+    Some(part)
+}
+
 /// How many are not over, on all these servers.
 pub fn unfinished<'a>(
     connections: impl IntoIterator<Item = &'a Entity<Connection>>,
@@ -508,6 +589,10 @@ mod tests {
         assert_eq!(said(&runs(1999, 2000)), "99%, 12.4 MB/s");
         assert_eq!(said(&runs(5, 0)), "Starting");
         assert_eq!(percent(300, 200), 100);
+        assert_eq!(left(0, 90, 1).unwrap(), "2 min left");
+        assert_eq!(left(50, 90, 1).unwrap(), "40 s left");
+        assert_eq!(left(0, 3900, 1).unwrap(), "1 h 5 min left");
+        assert_eq!((left(0, 90, 0), left(90, 90, 5)), (None, None));
         assert_eq!(said(&State::Done { skipped: 2 }), "Done, 2 skipped");
     }
 }

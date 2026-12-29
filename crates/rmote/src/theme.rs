@@ -7,7 +7,7 @@ use std::{borrow::Cow, cell::Cell, sync::Arc};
 use gpui_kit::{
     Anchor, App, Bounds, DisplayId, FontFeatures, Hsla, Pixels, Size, WindowBounds,
     component::{Theme, ThemeMode},
-    point, px, rgb, rgba, size,
+    hsla, point, px, rgb, rgba, size,
 };
 use rmote_core::{Color, Scheme};
 use rmote_terminal::{Colors, Ink};
@@ -59,13 +59,16 @@ pub const DROP_HEIGHT: Pixels = px(56.);
 pub const TRANSFER_HEIGHT: Pixels = px(36.);
 /// More of them scroll.
 pub const TRANSFERS_MOST: usize = 5;
+/// So many speeds of a transfer are drawn, in so much room.
+pub const SPEEDS: usize = 16;
+pub const SPEEDS_WIDTH: Pixels = px(48.);
 pub const DATE_WIDTH: Pixels = px(56.);
 pub const SMALL_ICON: Pixels = px(12.);
 /// Between the title bar and a terminal on a server.
 pub const WIRE_HEIGHT: Pixels = px(36.);
 pub const WIRE_WIDTH: Pixels = px(132.);
-/// A broken line has so many parts, and so much between them.
-pub const WIRE_DASHES: usize = 12;
+/// A broken line has parts of this length, and so much between them.
+pub const WIRE_DASH: Pixels = px(6.);
 pub const WIRE_GAP: Pixels = px(5.);
 /// Says that there is no connection.
 pub const LOST_HEIGHT: Pixels = px(46.);
@@ -81,9 +84,30 @@ pub const SETTING_HEIGHT: Pixels = px(54.);
 pub const NUMBER_WIDTH: Pixels = px(48.);
 /// Of what lies in a field.
 pub const CHIP_RADIUS: Pixels = px(4.);
-pub const START_WIDTH: Pixels = px(440.);
+pub const HAIRLINE: Pixels = px(1.);
+/// The grid on the start page.
+pub const GRID_STEP: Pixels = px(20.);
+pub const GRID_DOT: Pixels = px(1.4);
+/// Where words will stand as soon as they were read.
+pub const LOADING_BAR: Pixels = px(8.);
+pub const LOADING_WIDTH: Pixels = px(320.);
+/// How far new content comes in from the side.
+pub const ENTRY: Pixels = px(12.);
+/// The lights of the lively animations.
+pub const SPARK_RADIUS: Pixels = px(2.1);
+pub const COMET_LENGTH: Pixels = px(46.);
+pub const EDGE_DEPTH: Pixels = px(90.);
+pub const AURORA_RADIUS: Pixels = px(210.);
+/// The sign while the window opens, and the light of the wave.
+pub const INTRO_LOGO: Pixels = px(150.);
+pub const INTRO_LIGHT: Pixels = px(130.);
+pub const START_WIDTH: Pixels = px(680.);
+/// A wider window has two cards in a row.
+pub const CARDS_FROM: Pixels = px(900.);
+/// Shells on the start page. The rest is in the list.
+pub const QUICK_MOST: usize = 4;
 pub const START_LOGO: Pixels = px(84.);
-pub const RECENT_HEIGHT: Pixels = px(50.);
+pub const RECENT_HEIGHT: Pixels = px(56.);
 pub const PORT_WIDTH: Pixels = px(116.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
@@ -354,6 +378,23 @@ pub fn folder(color: Option<Color>) -> Hsla {
         Color::Ice => ACCENT,
     })
     .into()
+}
+
+/// The accent and its shades. `part` goes round from 0 to 1.
+pub fn light(part: f32) -> Hsla {
+    let accent = accent();
+    let (sin, cos) = (part * std::f32::consts::TAU).sin_cos();
+    hsla(
+        (accent.h + 0.045 * sin).rem_euclid(1.),
+        accent.s,
+        accent.l + 0.14 * cos.max(0.) - 0.08 * (-cos).max(0.),
+        1.,
+    )
+}
+
+/// The brightest of all: where something is drawn just now.
+pub fn bright() -> Hsla {
+    rgb(TEXT).into()
 }
 
 pub fn this_computer() -> Hsla {

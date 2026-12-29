@@ -127,7 +127,7 @@ impl SessionForm {
         Self::address(&host, port, user, (Field::Host, Field::User))
     }
 
-    fn read_way(&self, cx: &App) -> Result<Way, Wrong> {
+    pub(super) fn read_way(&self, cx: &App) -> Result<Way, Wrong> {
         Ok(match self.choice {
             Choice::Any => Way::Any,
             Choice::Password => Way::Password,
@@ -141,7 +141,7 @@ impl SessionForm {
         })
     }
 
-    fn read_terminal(&self, host: &mut Host, cx: &App) -> Result<(), Wrong> {
+    pub(super) fn read_terminal(&self, host: &mut Host, cx: &App) -> Result<(), Wrong> {
         let fields = &self.fields;
         let number = |field: &Entity<InputState>, least: u16, most: u16, wrong: Field| {
             let Some(text) = Self::some(field, cx) else {

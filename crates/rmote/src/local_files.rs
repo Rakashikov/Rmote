@@ -6,7 +6,7 @@ use std::{
     ops::Range,
     os::windows::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 
 use gpui_kit::{
@@ -35,7 +35,10 @@ use crate::{
         FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileUp,
     },
     controls,
+    file_kind::{self, FileKind},
     file_panel::{FilePanel, bytes, day_of},
+    loading,
+    motion::Entrance,
     theme,
     transfer_list::Moved,
 };
@@ -95,6 +98,8 @@ pub struct LocalFiles {
     anchor: usize,
     complaint: Option<SharedString>,
     reading: Option<Task<()>>,
+    began: Instant,
+    entrance: Entrance<Option<PathBuf>>,
     is_stale: bool,
     /// Downloads that the list shows already.
     arrived: HashSet<u64>,
@@ -155,6 +160,8 @@ impl LocalFiles {
             anchor: 0,
             complaint: None,
             reading: None,
+            began: Instant::now(),
+            entrance: Entrance::default(),
             is_stale: false,
             arrived: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
@@ -183,6 +190,7 @@ impl LocalFiles {
     ) {
         self.complaint = None;
         self.is_stale = false;
+        self.began = Instant::now();
         let wanted = folder.clone();
         let looking = cx
             .background_executor()
@@ -347,6 +355,11 @@ impl LocalFiles {
             bytes(item.size)
         };
         let date = item.modified.map(day_of).unwrap_or_default();
+        let kind = if item.is_folder {
+            FileKind::Folder
+        } else {
+            FileKind::of(&item.name)
+        };
         let folder = item.is_folder.then(|| item.path.clone());
         h_flex()
             .id(SharedString::from(format!("here {}", item.name)))
@@ -382,19 +395,25 @@ impl LocalFiles {
                 Icon::new(match (item.is_folder, &self.path) {
                     (true, None) => IconName::HardDrive,
                     (true, _) => IconName::Folder,
-                    _ => IconName::File,
+                    _ => kind.icon(),
                 })
                 .flex_none()
-                .text_color(if item.is_folder {
-                    colors.link
-                } else {
-                    colors.muted_foreground
-                }),
+                .text_color(kind.color(cx)),
             )
             .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
             .child(note().child(size))
             .child(note().w(theme::DATE_WIDTH).text_right().child(date))
             .into_any_element()
+    }
+
+    /// What there is, or what is picked of it.
+    fn foot(&self) -> String {
+        let all = |item: &Item| (item.is_folder, item.size);
+        if self.picked.is_empty() {
+            return file_kind::sum(self.items.iter().map(all));
+        }
+        let picked = self.picked.iter().filter_map(|ix| self.items.get(*ix));
+        format!("{} picked", file_kind::sum(picked.map(all)))
     }
 
     fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -444,20 +463,27 @@ impl Focusable for LocalFiles {
 }
 
 impl Render for LocalFiles {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.path.clone(), window, cx);
+        let is_waiting = self.reading.is_some() && self.items.is_empty();
+        let loading = is_waiting.then(|| loading::rows(self.began, window, cx));
         let colors = cx.theme();
         let rows = uniform_list(
             "files here list",
             self.items.len(),
             cx.processor(|this, range: Range<usize>, _, cx| {
-                range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                let first = range.start;
+                let rows = range.map(|ix| {
+                    let part = this.entrance.part(ix - first);
+                    div().opacity(part).child(this.render_row(ix, cx))
+                });
+                rows.collect::<Vec<_>>()
             }),
         )
         .track_scroll(&self.scroll)
         .size_full();
         let note = match (&self.reading, self.items.is_empty()) {
-            (_, false) => None,
-            (Some(_), true) => Some("Reading the folder…"),
+            (_, false) | (Some(_), true) => None,
             (None, true) if self.complaint.is_none() => Some("This folder is empty."),
             _ => None,
         };
@@ -519,8 +545,12 @@ impl Render for LocalFiles {
                     .on_action(cx.listener(|this, _: &FileParent, window, cx| {
                         this.go_up(window, cx);
                     }))
+                    .children(loading)
                     .child(rows)
                     .child(Scrollbar::vertical(&self.scroll)),
+            )
+            .children(
+                (!self.items.is_empty()).then(|| controls::foot("foot here", self.foot(), cx)),
             )
     }
 }

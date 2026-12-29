@@ -13,8 +13,9 @@ use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, TitleBar, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -33,6 +34,7 @@ use crate::{
     controls::{self, Segment, Segments},
     keeper::Keeper,
     library::Library,
+    motion::Entrance,
     theme, unlock,
 };
 use table::Row;
@@ -64,6 +66,7 @@ pub struct PasswordsWindow {
     hiding: Option<Task<()>>,
     /// What takes a while.
     busy: Option<&'static str>,
+    entrance: Entrance<Tab>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -109,6 +112,7 @@ impl PasswordsWindow {
             shown: None,
             hiding: None,
             busy: None,
+            entrance: Entrance::default(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -529,6 +533,61 @@ impl PasswordsWindow {
         controls::segments(id, choices)
     }
 
+    /// How many passwords, keys and credentials there are, and servers that sign in with one.
+    pub fn counts(&self, cx: &App) -> [usize; 4] {
+        let rules = self.rules(cx);
+        let count =
+            |fits: fn(&Entry) -> bool| rules.entries().iter().filter(|one| fits(one)).count();
+        let hosts = self.library.read(cx).hosts().hosts().iter();
+        [
+            count(|one| matches!(one, Entry::Password { .. })),
+            count(|one| matches!(one, Entry::Passphrase { .. })),
+            rules.credentials().len(),
+            hosts.filter(|host| host.credential.is_some()).count(),
+        ]
+    }
+
+    fn render_tiles(&self, cx: &App) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let about = [
+            (IconName::KeyRound, "Server passwords", colors.primary),
+            (IconName::FileKey, "Key passphrases", colors.success),
+            (IconName::UserRound, "Credentials", colors.magenta),
+            (IconName::Server, "Servers using them", colors.cyan),
+        ];
+        let tiles = about.into_iter().zip(self.counts(cx));
+        h_flex()
+            .id("tiles")
+            .test_support()
+            .flex_none()
+            .gap_3()
+            .children(tiles.map(|((icon, label, color), count)| {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(colors.radius)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.muted)
+                    .child(Icon::new(icon).flex_none().text_color(color))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().text_lg().font_semibold().child(count.to_string()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::SMALL_TEXT)
+                                    .text_color(colors.muted_foreground)
+                                    .child(label),
+                            ),
+                    )
+            }))
+    }
+
     fn line(label: &'static str, cx: &App) -> Div {
         h_flex()
             .flex_wrap()
@@ -702,7 +761,8 @@ impl PasswordsWindow {
 }
 
 impl Render for PasswordsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.tab, window, cx);
         let tabs = [
             (Tab::Passwords, "Passwords"),
             (Tab::Credentials, "Credentials"),
@@ -733,6 +793,7 @@ impl Render for PasswordsWindow {
                     .min_h_0()
                     .p_4()
                     .gap_4()
+                    .child(self.render_tiles(cx))
                     .child(self.render_rules(cx))
                     .children(problem.map(|problem| {
                         div()
