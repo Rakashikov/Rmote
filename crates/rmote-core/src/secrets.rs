@@ -44,7 +44,7 @@ impl Secrets {
     pub(crate) fn typed(&mut self, entry: &Entry) -> Option<(Secret, bool)> {
         match entry {
             Entry::Password { .. } => self.first.take(),
-            Entry::Passphrase { .. } => None,
+            Entry::Passphrase { .. } | Entry::Credential(_) => None,
         }
     }
 
@@ -54,7 +54,8 @@ impl Secrets {
         }
         let (vault, wanted) = (self.vault.clone(), entry.clone());
         // Without the vault there is simply a question.
-        let secret = aside(move || vault.get(&wanted)).await.ok().flatten()?;
+        let secret = aside(move || Ok(vault.get(&wanted).ok().flatten())).await;
+        let secret = secret.ok().flatten()?;
         if matches!(entry, Entry::Password { .. }) {
             if self.sent >= TRIES {
                 self.wrong.push(entry.clone());
@@ -112,12 +113,13 @@ impl Secrets {
             let vault = self.vault.clone();
             let wanted = entry.clone();
             let done = aside(move || {
-                if remember {
+                let done = if remember {
                     vault.put(&wanted, &secret)
                 } else {
                     // An old one would only be wrong next time.
                     vault.forget(&wanted)
-                }
+                };
+                done.map_err(std::io::Error::other)
             });
             if done.await.is_ok() {
                 self.wrong.retain(|one| *one != entry);

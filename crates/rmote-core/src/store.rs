@@ -83,6 +83,18 @@ impl<T: Stored> Store<T> {
         Ok(kept)
     }
 
+    /// Writes nothing when `act` fails. Other windows of RMote wait for it.
+    pub(crate) fn try_change<R, E: From<StoreError>>(
+        &self,
+        act: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let _lock = self.lock()?;
+        let mut kept = self.read()?;
+        let done = act(&mut kept)?;
+        self.write(&kept)?;
+        Ok(done)
+    }
+
     /// For what is not worth repairing. Only the file of a newer RMote stays.
     pub fn replace(&self, kept: &T) -> Result<(), StoreError> {
         let _lock = self.lock()?;

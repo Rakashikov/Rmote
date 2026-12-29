@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
+use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{Address, Change, Entry, Hosts, Store, StoreError, Vault};
 
 use crate::place::Place;
@@ -205,6 +205,22 @@ impl Library {
             self.hosts = there;
             cx.notify();
         }
+    }
+
+    /// Those that an RMote without a list of passwords has kept come into it.
+    pub fn adopt_secrets(&self, keys: &[PathBuf], cx: &App) {
+        // Without the servers nobody knows where to look. The next start may.
+        if self.problem.is_some() {
+            return;
+        }
+        let (vault, wanted) = (self.vault.clone(), self.hosts.may_have_secrets(keys));
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = vault.adopt(&wanted) {
+                    tracing::warn!(%error, "the older passwords are not in the list");
+                }
+            })
+            .detach();
     }
 
     /// The password for this address, unless a server of the list still uses it.

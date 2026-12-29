@@ -142,7 +142,11 @@ impl Workspace {
     ) -> Self {
         let (places, place) = (kept.places.clone(), kept.place.clone());
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
+        let keys = settings.as_ref().map(|settings| settings.keys.clone());
         let library = cx.new(|cx| Library::new(kept, vault.unwrap_or_else(Vault::in_memory), cx));
+        library
+            .read(cx)
+            .adopt_secrets(&keys.unwrap_or_default(), cx);
         let focus = cx.focus_handle();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("user@host or user@host:port"));

@@ -9,9 +9,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
 async-channel.workspace = true
 data-encoding.workspace = true
 hmac.workspace = true
+getrandom.workspace = true
 keyring-core.workspace = true
 portable-pty.workspace = true
 russh.workspace = true

@@ -413,6 +413,7 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -6884,9 +6885,12 @@ dependencies = [
 name = "rmote-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
  "async-channel",
  "data-encoding",
  "futures-lite",
+ "getrandom 0.4.4",
  "hmac",
  "keyring-core",
  "portable-pty",

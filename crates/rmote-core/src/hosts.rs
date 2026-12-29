@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, store::Stored};
+use crate::{Address, Entry, store::Stored};
 
 /// So many servers are remembered as used last.
 const RECENT: usize = 8;
@@ -142,6 +142,22 @@ impl Hosts {
                 && one.port == address.port
                 && one.host.eq_ignore_ascii_case(&address.host)
         })
+    }
+
+    /// Everything that an RMote without a list of passwords may have remembered. `keys` are the usual
+    /// ones.
+    pub fn may_have_secrets(&self, keys: &[PathBuf]) -> Vec<Entry> {
+        let hosts = self.hosts.iter().map(|host| &host.address);
+        let addresses = hosts.chain(self.recent.iter().map(|recent| &recent.address));
+        let own = self.hosts.iter().filter_map(|host| match &host.way {
+            Way::Key(file) => Some(file),
+            _ => None,
+        });
+        let files = own.chain(keys).cloned();
+        addresses
+            .map(Entry::password)
+            .chain(files.map(|file| Entry::Passphrase { file }))
+            .collect()
     }
 
     pub fn color(&self, host: &Host) -> Option<Color> {
@@ -399,6 +415,28 @@ mod tests {
         assert_eq!(hosts.recent()[0].address, one.address);
         hosts.apply(Change::Remove(one.id));
         assert_eq!(hosts.recent(), []);
+    }
+
+    #[test]
+    fn it_knows_where_an_older_rmote_kept_secrets() {
+        let mut one = host("web", "me@web:2222", None);
+        one.way = Way::Key("C:/keys/own".into());
+        let mut hosts = with([one]);
+        hosts.apply(Change::Used(Recent {
+            address: "me@mail".parse().unwrap(),
+            host: None,
+            at: 1,
+        }));
+        let passphrase = |file: &str| Entry::Passphrase { file: file.into() };
+        assert_eq!(
+            hosts.may_have_secrets(&["C:/keys/usual".into()]),
+            [
+                Entry::password(&"me@web:2222".parse().unwrap()),
+                Entry::password(&"me@mail".parse().unwrap()),
+                passphrase("C:/keys/own"),
+                passphrase("C:/keys/usual"),
+            ]
+        );
     }
 
     #[test]
