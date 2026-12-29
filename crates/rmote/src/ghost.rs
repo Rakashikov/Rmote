@@ -15,8 +15,8 @@ pub(crate) struct Ghost {
     /// `None` when the cursor is not at the end of a command line.
     seen: Option<String>,
     ahead: String,
-    /// A key was pressed of which nobody knows what it does to the line.
-    is_unsure: bool,
+    /// So many keys were pressed of which nobody knows yet what they do to the line.
+    unsure: usize,
     /// The whole command that is suggested.
     full: Option<String>,
 }
@@ -35,7 +35,7 @@ impl Ghost {
         };
         let ahead = added.and_then(|added| self.ahead.strip_prefix(added));
         self.ahead = ahead.unwrap_or_default().to_owned();
-        self.is_unsure = false;
+        self.unsure = self.unsure.saturating_sub(1);
         self.seen = now;
         self.keep_what_fits();
         true
@@ -49,7 +49,12 @@ impl Ghost {
 
     /// Another key is.
     pub fn press(&mut self) {
-        self.is_unsure = true;
+        self.unsure += 1;
+    }
+
+    /// Nothing is on its way to the line.
+    pub fn is_settled(&self) -> bool {
+        self.ahead.is_empty() && self.unsure == 0
     }
 
     /// The line with everything that is on its way.
@@ -64,12 +69,16 @@ impl Ghost {
         });
     }
 
+    /// Nothing came for a while. A letter that never came was not one for the line.
+    pub fn settle(&mut self) {
+        self.unsure = 0;
+        self.ahead.clear();
+    }
+
     /// The pause is over. Whether there is something to draw now, or no longer.
     pub fn offer(&mut self, history: &History, folder: Option<&str>) -> bool {
-        self.is_unsure = false;
+        self.settle();
         let before = self.full.take();
-        // A letter that never came was not one for the line.
-        self.ahead.clear();
         let seen = self.seen.as_deref().unwrap_or_default();
         self.full = history.suggest(seen, folder).map(str::to_owned);
         self.full != before
@@ -86,7 +95,7 @@ impl Ghost {
 
     /// What has to be typed for it, or for the next word of it. `None` when the key is not for it.
     pub fn take(&mut self, is_word: bool) -> Option<String> {
-        if self.is_unsure {
+        if self.unsure > 0 {
             return None;
         }
         let begun = self.begun()?;

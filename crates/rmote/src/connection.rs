@@ -8,9 +8,9 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Error, FileError, Files, Health, Host, Offer, Question, RemotePath,
-    Route, Said, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status, Transfer,
-    Transfers,
+    Address, Answer, Direction, Error, FileError, Files, Health, Helper, Host, Offer, Question,
+    RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status,
+    Transfer, Transfers,
 };
 use rmote_terminal::Size;
 
@@ -178,6 +178,12 @@ impl Connection {
         let session = session.filter(|_| self.options.command.is_none());
         let said = session.map(|session| session.ask(ShellKind::QUESTION));
         async move { ShellKind::of(&String::from_utf8_lossy(&said?.await?)) }
+    }
+
+    /// Somebody there who knows what a command line can go on with.
+    pub(crate) fn helper(&self) -> impl Future<Output = Option<Helper>> + Send + use<> {
+        let helper = self.session.as_ref().map(rmote_core::Session::helper);
+        async move { helper?.await }
     }
 
     pub fn is_asleep(&self) -> bool {

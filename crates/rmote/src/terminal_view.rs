@@ -39,6 +39,7 @@ use crate::{
     arrival::Arrival,
     block_view::{self, BUTTONS, columns, free_row, room},
     boxes,
+    completion_list::{CompletionList, Place, Sight, Typed},
     connection::Connection,
     find_bar::{Closed, FindBar},
     ghost::{Ghost, PAUSE},
@@ -72,9 +73,10 @@ pub struct TerminalView {
     /// Draws the time of a command that runs once a second.
     ticking: Option<Task<()>>,
     ghost: Ghost,
+    list: Entity<CompletionList>,
     /// Until the user stops typing.
     pausing: Option<Task<()>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 /// The commands in sight, for what lies over the terminal.
@@ -105,6 +107,7 @@ enum Pressed {
 impl TerminalView {
     pub fn new(terminal: Entity<Terminal>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        let list = cx.new(|_| CompletionList::new(terminal.clone()));
         let subscriptions = [
             cx.observe(&terminal, |this, _, cx| {
                 this.follow_the_line(cx);
@@ -116,12 +119,23 @@ impl TerminalView {
                 }
                 TerminalEvent::Arrived(_) => {
                     this.arrival.begin(cx);
+                    this.list.update(cx, CompletionList::begin_anew);
                     cx.notify();
                 }
                 _ => {}
             }),
+            cx.subscribe(&list, |this, _, Typed(edit), _| {
+                if edit.delete == 0 {
+                    this.ghost.type_letters(&edit.text);
+                } else {
+                    this.ghost.press();
+                }
+            }),
             cx.on_focus(&focus, window, |this, _, cx| this.tell_focus(true, cx)),
-            cx.on_blur(&focus, window, |this, _, cx| this.tell_focus(false, cx)),
+            cx.on_blur(&focus, window, |this, _, cx| {
+                this.list.update(cx, CompletionList::hide);
+                this.tell_focus(false, cx);
+            }),
         ];
         Self {
             terminal,
@@ -139,6 +153,7 @@ impl TerminalView {
             hovered: None,
             ticking: None,
             ghost: Ghost::default(),
+            list,
             pausing: None,
             _subscriptions: subscriptions,
         }
@@ -185,13 +200,19 @@ impl TerminalView {
             text: keystroke.key_char.as_deref(),
             held: held(keystroke.modifiers),
         };
+        // A list for a line that is no longer in sight would be about nothing.
+        let is_theirs = self.list.update(cx, |list, cx| list.key(&key, cx));
+        if is_theirs {
+            cx.stop_propagation();
+            return;
+        }
         if self.takes_suggestion(&key, cx) {
             cx.stop_propagation();
             return;
         }
         let bytes = press(&key, self.terminal.read(cx).modes());
         if let Some(bytes) = bytes {
-            self.ghost.press();
+            self.press_other(cx);
             cx.stop_propagation();
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
@@ -200,20 +221,38 @@ impl TerminalView {
 
     /// The line of the shell may have become another one.
     fn follow_the_line(&mut self, cx: &mut Context<Self>) {
-        let line = self.terminal.read(cx).line();
-        if !self.ghost.see(line.as_ref()) {
+        let terminal = self.terminal.read(cx);
+        let line = terminal.line();
+        let is_other = self.ghost.see(line.as_ref());
+        // While an input method is at work, or a paste, nobody chooses anything.
+        let is_busy = self.unfinished.is_some() || terminal.is_pasting();
+        let (has_line, is_settled) = (line.is_some(), self.ghost.is_settled());
+        let line = line.filter(|_| !is_busy);
+        let is_moved = self
+            .list
+            .update(cx, |list, cx| list.follow(line, is_settled, cx));
+        if !is_other && !is_moved {
             return;
         }
-        self.pausing = line.map(|_| {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(PAUSE).await;
-                let _ = this.update(cx, Self::after_the_pause);
-            })
-        });
+        self.pausing = None;
+        if has_line {
+            self.begin_pause(cx);
+        }
+    }
+
+    fn begin_pause(&mut self, cx: &mut Context<Self>) {
+        self.pausing = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let _ = this.update(cx, Self::after_the_pause);
+        }));
     }
 
     fn after_the_pause(&mut self, cx: &mut Context<Self>) {
         self.pausing = None;
+        self.ghost.settle();
+        if self.unfinished.is_none() && self.terminal.read(cx).snapshot().offset == 0 {
+            self.list.update(cx, CompletionList::rest);
+        }
         if !settings::get(cx).suggests {
             self.ghost.hide();
             return;
@@ -239,6 +278,7 @@ impl TerminalView {
         let Some(text) = is_one.then(|| self.ghost.take(control)).flatten() else {
             return false;
         };
+        self.list.update(cx, |list, _| list.press());
         self.terminal
             .update(cx, |terminal, cx| terminal.type_text(&text, cx));
         true
@@ -306,7 +346,7 @@ impl TerminalView {
             (terminal.is_at_prompt(), terminal.modes())
         };
         let runs = runs && is_free;
-        self.ghost.press();
+        self.press_other(cx);
         self.terminal.update(cx, Terminal::clear_line);
         let has_lines = command.contains(['\n', '\r']);
         if has_lines && (runs || !modes.bracketed_paste) {
@@ -326,6 +366,18 @@ impl TerminalView {
 
     pub(crate) fn focus(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// The list at the cursor.
+    pub fn completions(&self, cx: &App) -> Option<Sight> {
+        self.list.read(cx).sight()
+    }
+
+    fn press_other(&mut self, cx: &mut Context<Self>) {
+        self.ghost.press();
+        self.list.update(cx, |list, _| list.press());
+        // A key that does nothing to the line must not keep it unsure.
+        self.begin_pause(cx);
     }
 
     /// What stands after the cursor in grey.
@@ -636,7 +688,7 @@ impl TerminalView {
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.ghost.press();
+        self.press_other(cx);
         self.terminal.update(cx, |terminal, cx| {
             let bytes = paste(text, terminal.modes());
             terminal.send_pasted(bytes, cx);
@@ -736,6 +788,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
+        self.list.update(cx, CompletionList::hide);
         let Some(spot) = self.spot(event.position, cx) else {
             return;
         };
@@ -852,6 +905,7 @@ impl TerminalView {
             }
             return;
         }
+        self.list.update(cx, CompletionList::hide);
         let lines = if whole > 0. { lines } else { -lines };
         self.terminal.update(cx, |terminal, cx| {
             terminal.look(|screen| screen.scroll(lines), cx)
@@ -901,6 +955,12 @@ impl TerminalView {
         } else if let Some(cursor) = snapshot.cursor {
             pen.cursor(cursor, &snapshot, is_active, &mut picture, window);
         }
+        let place = Place {
+            cell: pen.cell,
+            bounds: bounds.size,
+            cursor: snapshot.cursor.map_or(0, |cursor| cursor.line),
+        };
+        self.list.update(cx, |list, _| list.set_place(place));
         self.pen = Some(pen);
         picture
     }
@@ -1246,6 +1306,7 @@ impl EntityInputHandler for TerminalView {
         if !text.is_empty() {
             let bytes = text.as_bytes().to_vec();
             self.ghost.type_letters(text);
+            self.list.update(cx, |list, _| list.press());
             self.terminal
                 .update(cx, |terminal, cx| terminal.send(bytes, cx));
         }
@@ -1357,6 +1418,7 @@ impl Render for TerminalView {
             .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
             .children(self.render_above(paper, cx))
             .children(self.render_buttons(cx))
+            .child(self.list.clone())
             .children(self.arrival.render(paper, window, cx));
         // The bar stands beside the terminal: what is typed there must not reach the program.
         div()

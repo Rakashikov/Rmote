@@ -1,0 +1,344 @@
+# What usual commands do, in our own words. A command begins a line: its marks and its meaning follow.
+# files: it takes names of files. ends=N: so many words follow it, and then it is complete.
+# Below it, after a tab, stand its words.
+systemctl|ends=2|Start, stop and look at services
+	status|Is it running, and its last lines
+	restart|Stop and start again
+	start|Start it now
+	stop|Stop it now
+	reload|Read its settings again, without a stop
+	enable|Start it with the computer
+	disable|Do not start it with the computer
+	is-active|One word: active or not
+	is-enabled|Whether it starts with the computer
+	cat|Show its unit file
+	edit|Change its unit file
+	list-units|All that are loaded
+	list-timers|What runs by the clock
+	daemon-reload|Read changed unit files
+	mask|Make it impossible to start
+	unmask|Allow it to start again
+	show|All its properties
+	kill|Send a signal to its processes
+	reboot|Start the computer again
+	poweroff|Switch the computer off
+service|ends=2 at=2|Start and stop services, the older way
+	status|Is it running
+	restart|Stop and start again
+	start|Start it now
+	stop|Stop it now
+	reload|Read its settings again
+	force-reload|Read its settings, or restart
+journalctl||Read the journal of services
+	-u|Only of this service
+	-f|Go on with new lines
+	-n|Only so many last lines
+	-b|Since the last start
+	-e|Jump to the end
+	-k|Only of the kernel
+	-p|Only as important as this
+	--since|From this time on
+	--until|Up to this time
+	--disk-usage|How much room it takes
+docker||Containers
+	ps|What is running
+	logs|What a container says
+	exec|Run something inside
+	restart|Stop and start again
+	start|Start it
+	stop|Stop it
+	compose|Several containers together
+	images|What is stored here
+	inspect|Everything about it
+	run|A new container from an image
+	build|Make an image
+	pull|Get an image
+	push|Send an image
+	rm|Remove a container
+	rmi|Remove an image
+	stats|Memory and processor of each
+	cp|Copy files in or out
+	system|Room on the disk, and cleaning
+	volume|Where data is kept
+	network|How containers reach each other
+docker compose||Several containers together
+	up|Create and start them
+	down|Stop and remove them
+	ps|What is running
+	logs|What they say
+	exec|Run something inside one
+	restart|Stop and start again
+	build|Make their images
+	pull|Get their images
+	stop|Stop them
+	start|Start them
+	config|The file as it is understood
+git||Versions of files
+	status|What has changed
+	pull|Get and merge new commits
+	push|Send your commits
+	checkout|Go to a branch, or restore files
+	switch|Go to a branch
+	restore|Take back changes in files
+	commit|Keep what is staged
+	add|Stage files
+	log|Commits, the latest first
+	diff|What has changed, line by line
+	branch|List, make or delete branches
+	merge|Join another branch
+	fetch|Get new commits, change nothing
+	clone|A copy of a repository
+	stash|Put changes aside
+	reset|Move the branch back
+	revert|A commit that undoes another
+	rebase|Put commits onto another base
+	remote|Where to pull from and push to
+	show|One commit
+	tag|Names for commits
+	blame|Who wrote each line
+	cherry-pick|Take one commit over
+	init|A new repository here
+	rm|Delete files and stage it
+	mv|Rename a file
+apt||Programs of Ubuntu and Debian
+	install|Get and install
+	update|Read what is available
+	upgrade|Bring everything up to date
+	full-upgrade|The same, and remove what is in the way
+	remove|Remove, but keep settings
+	purge|Remove with its settings
+	autoremove|Remove what nobody needs
+	search|Find by a word
+	show|What it is, and how large
+	list|What there is
+	policy|Which version comes from where
+apt-get||Programs of Ubuntu and Debian
+	install|Get and install
+	update|Read what is available
+	upgrade|Bring everything up to date
+	remove|Remove, but keep settings
+	purge|Remove with its settings
+	autoremove|Remove what nobody needs
+	clean|Delete what was downloaded
+dnf||Programs of Fedora and Red Hat
+	install|Get and install
+	update|Bring everything up to date
+	remove|Remove it
+	search|Find by a word
+	info|What it is, and how large
+	list|What there is
+yum||Programs of older Red Hat systems
+	install|Get and install
+	update|Bring everything up to date
+	remove|Remove it
+	search|Find by a word
+npm||Packages for Node.js
+	install|Get what the project needs
+	ci|Exactly what the lock file says
+	run|A script of the project
+	start|Start the project
+	test|Run its tests
+	update|Newer versions
+	outdated|What has newer versions
+composer||Packages for PHP
+	install|What the lock file says
+	update|Newer versions
+	require|Add a package
+	remove|Remove a package
+	dump-autoload|Build the list of classes anew
+php|files|Run PHP
+	artisan|Commands of Laravel
+	-v|Which version it is
+	-m|Its modules
+	-i|All its settings
+	-S|A small web server
+php artisan||Commands of Laravel
+	migrate|Bring the database up to date
+	tinker|Try code out
+	serve|A small web server
+	queue:work|Work through the queue
+	queue:restart|Let workers begin anew
+	cache:clear|Empty the cache
+	config:cache|Keep the settings in one file
+	config:clear|Forget the kept settings
+	route:list|All addresses
+	optimize|Keep settings and addresses ready
+	down|Close the site for a while
+	up|Open the site again
+supervisorctl|ends=2|Programs that must keep running
+	status|What is running
+	restart|Stop and start again
+	start|Start it
+	stop|Stop it
+	tail|Its last lines
+	reread|Read changed settings
+	update|Use changed settings
+nginx||Web server
+	-t|Check the settings
+	-s|Send a signal, such as reload
+	-T|Check and show the settings
+	-v|Which version it is
+kubectl||Clusters of containers
+	get|List things
+	describe|Everything about one
+	logs|What a pod says
+	exec|Run something inside
+	apply|Make it as in the file
+	delete|Remove it
+	rollout|How an update goes
+	scale|How many of them run
+	top|Memory and processor
+ufw||Firewall
+	status|Is it on, and its rules
+	allow|Open a port
+	deny|Close a port
+	enable|Switch it on
+	disable|Switch it off
+	delete|Remove a rule
+	reload|Read the rules again
+ip||Network
+	a|Addresses of this computer
+	addr|Addresses of this computer
+	route|Where packets go
+	link|Network cards
+	neigh|Who is near
+tmux||Sessions that survive a lost connection
+	attach|Back into a session
+	ls|Which there are
+	new|A new session
+	detach|Leave it running
+	kill-session|End one
+crontab|files|What runs by the clock
+	-e|Change it
+	-l|Show it
+	-r|Delete all of it
+tar|files|Pack and unpack
+	-czf|Pack into a .tar.gz
+	-xzf|Unpack a .tar.gz
+	-tzf|What is in a .tar.gz
+	-xf|Unpack anything
+ls|files|What is in a folder
+	-l|One in a row, with details
+	-a|Hidden ones, too
+	-h|Sizes for people
+	-t|The latest first
+	-S|The largest first
+	-R|With everything below
+tail|files|The end of a file
+	-f|Go on with new lines
+	-n|So many lines
+	-F|The same when the file is replaced
+head|files|The beginning of a file
+	-n|So many lines
+grep|files|Lines with a word
+	-r|In all files below
+	-i|Large and small letters alike
+	-n|With the numbers of the lines
+	-v|Lines without it
+	-l|Only names of files
+	-c|Only how many
+	-E|With a pattern
+	-A|Lines after it, too
+	-B|Lines before it, too
+	-C|Lines around it, too
+ps||What is running
+	-e|Everything
+	-f|With details
+	-u|Of one user
+	aux|Everything, with details
+df||Room on the disks
+	-h|Sizes for people
+	-i|How many files still fit
+	-T|With the kind of each
+du|files|How much a folder takes
+	-h|Sizes for people
+	-s|Only the sum
+free||Memory
+	-h|Sizes for people
+	-m|In megabytes
+ss||Open ports and connections
+	-t|TCP
+	-u|UDP
+	-l|Only those that wait
+	-n|Numbers instead of names
+	-p|With the program
+curl||Get something from the web
+	-I|Only the head
+	-L|Follow to the new address
+	-o|Into this file
+	-O|Into a file of the same name
+	-s|Without the progress
+	-v|Tell everything
+	-X|Which method
+	-H|One more header
+chmod|files|Who may do what with a file
+	-R|With everything below
+	+x|It may be run
+chown|files|Whose a file is
+	-R|With everything below
+rm|files|Delete files
+	-r|Folders, too
+	-f|Without questions
+	-i|Ask for each
+cp|files|Copy files
+	-r|Folders, too
+	-a|Exactly as they are
+	-i|Ask before replacing
+mv|files|Move or rename
+mkdir|files|A new folder
+	-p|With those above it
+rmdir|files|Remove an empty folder
+cat|files|Show a file
+less|files|Read a file page by page
+nano|files|Edit a file
+vim|files|Edit a file
+vi|files|Edit a file
+touch|files|An empty file, or a new time
+ln|files|Another name for a file
+	-s|A symbolic one
+find|files|Look for files
+	-name|By name
+	-iname|By name, large and small alike
+	-type|f for files, d for folders
+	-mtime|By days since the last change
+	-size|By size
+	-delete|Delete what is found
+	-exec|Run something with each
+sort|files|Put lines in order
+	-n|By numbers
+	-r|Backwards
+	-h|By sizes for people
+	-u|Each only once
+wc|files|Count lines and words
+	-l|Only lines
+diff|files|How two files differ
+stat|files|Everything about a file
+file|files|What kind of file it is
+source|files|Run a file in this shell
+bash|files|Run a script
+sh|files|Run a script
+python3|files|Run Python
+node|files|Run JavaScript
+unzip|files|Unpack a .zip
+tee|files|Show and write at once
+cd|files|Go to a folder
+kill||End a process
+	-9|At once, without a farewell
+	-15|Ask it to end
+	-l|Which signals there are
+sudo||Run as the administrator
+make||Build a project
+htop|ends=0|Processes, live
+uptime|ends=0|How long it has been running
+clear|ends=0|Empty the screen
+pwd|ends=0|Where you are
+whoami|ends=0|Who you are
+reset|ends=0|Repair the screen
+tty|ends=0|Name of this terminal
+logout|ends=0|Leave
+exit|ends=0|Leave
+true|ends=0|Do nothing, well
+false|ends=0|Do nothing, badly
+w|ends=0|Who is here, and what they do
+lsblk|ends=0|Disks and their parts
+nproc|ends=0|How many processors

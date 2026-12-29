@@ -34,6 +34,8 @@ pub struct Choices {
     pub remembers: bool,
     /// What a command line may go on with stands after the cursor.
     pub suggests: bool,
+    /// When the list with the next words comes.
+    pub completes: Completes,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -59,6 +61,7 @@ impl Default for Choices {
             marks: true,
             remembers: true,
             suggests: true,
+            completes: Completes::AfterPause,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,
@@ -71,6 +74,14 @@ impl Default for Choices {
             animations: Motion::default(),
         }
     }
+}
+
+/// When a terminal offers the next word of a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Completes {
+    AfterPause,
+    OnTab,
+    Never,
 }
 
 /// Until a program wants another one.

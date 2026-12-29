@@ -150,6 +150,14 @@ pub const HISTORY_WIDTH: Pixels = px(820.);
 pub const HISTORY_LIST: Pixels = px(316.);
 pub const HISTORY_ROW: Pixels = px(36.);
 pub const HISTORY_NOTE: Pixels = px(200.);
+/// The list at the cursor.
+pub const COMPLETION_WIDTH: Pixels = px(420.);
+pub const COMPLETION_ROW: Pixels = px(27.);
+pub const COMPLETION_EDGE: Pixels = px(4.);
+/// How far it comes from.
+pub const COMPLETION_WAY: Pixels = px(4.);
+/// How strong the chosen row is.
+pub const COMPLETION_MARK: f32 = 0.18;
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);

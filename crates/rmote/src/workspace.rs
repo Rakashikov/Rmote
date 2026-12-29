@@ -41,6 +41,7 @@ use crate::{
         Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
     block_view::{ended_with, lasts},
+    completion_list::Sight,
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     effects::{self, Cue, Effects, Spot},
@@ -108,6 +109,8 @@ pub struct Workspace {
     is_asking_to_stop: bool,
     /// Something ends when its files have arrived.
     ending: Option<Task<()>>,
+    /// Servers of which the user knows what they are missing.
+    advised: HashSet<Option<u64>>,
     /// `None` when nothing is remembered.
     places: Option<Store<Place>>,
     window_place: Option<WindowPlace>,
@@ -382,6 +385,7 @@ impl Workspace {
             downloads,
             is_asking_to_stop: false,
             ending: None,
+            advised: HashSet::new(),
             window_place: place.window,
             place: place.clone(),
             remembering: None,
@@ -1072,6 +1076,11 @@ impl Workspace {
         view.read(cx).suggested().map(str::to_owned)
     }
 
+    /// The list at the cursor.
+    pub fn completions(&self, cx: &App) -> Option<Sight> {
+        self.active_view()?.read(cx).completions(cx)
+    }
+
     pub(crate) fn name_of_tab(&self, cx: &App) -> SharedString {
         let tab = self.tabs.get(self.active);
         let connection = tab.and_then(|tab| tab.connection(cx));
@@ -1358,6 +1367,16 @@ impl Workspace {
             |this, terminal, event, window, cx| match event {
                 TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
                 TerminalEvent::Folder(path) => this.follow_shell(terminal, path, window, cx),
+                TerminalEvent::Advice(what) => {
+                    // Once for every server is enough.
+                    let host = match terminal.read(cx).source() {
+                        Source::Server(connection) => connection.read(cx).host(),
+                        Source::Program(_) => None,
+                    };
+                    if this.advised.insert(host) {
+                        window.push_notification(Notification::info(what.clone()), cx);
+                    }
+                }
                 TerminalEvent::Trouble(why) => {
                     window.push_notification(Notification::warning(why.clone()), cx);
                 }

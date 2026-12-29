@@ -613,7 +613,8 @@ impl server::Handler for Guest {
     }
 }
 
-/// Plays the script that completes. A word `hangs` never gets an answer, and `late` a late one.
+/// Plays the script that completes. A word `hangs` never gets an answer, `late` one that is too late, and
+/// `slow` one that is just in time.
 async fn helper(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Completes) {
     shared.open_helpers.fetch_add(1, Ordering::SeqCst);
     let (mut heard, mut is_ready) = (String::new(), false);
@@ -644,6 +645,9 @@ async fn helper(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Complete
             }
             if words.iter().any(|word| word == "late") {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            if words.iter().any(|word| word == "slow") {
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
             let said = answer(&words, fields[2].parse().unwrap());
             let mut told = format!("#{}\0{}\0", fields[0], said.len());

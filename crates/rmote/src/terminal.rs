@@ -12,7 +12,7 @@ use gpui_kit::{
     Subscription, Task,
 };
 use rmote_core::{
-    Done, Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
+    Done, Error, Health, Helper, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
     TerminalOptions, may_be_kept, new_word,
 };
 use rmote_terminal::{
@@ -20,6 +20,7 @@ use rmote_terminal::{
 };
 
 use crate::{
+    completing::Edit,
     connection::{Connection, StatusChanged},
     greeting::{Facts, greeting},
     hooking::{Act, Hooking, Look, Typed},
@@ -64,6 +65,8 @@ pub enum TerminalEvent {
     Folder(Vec<u8>),
     /// Something beside the program does not work.
     Trouble(SharedString),
+    /// Something would work better.
+    Advice(SharedString),
     /// A command of the shell is over.
     Finished(Finished),
 }
@@ -431,19 +434,46 @@ impl Terminal {
         let Some(line) = self.line() else {
             return;
         };
-        let modes = self.modes();
-        let key = |name, count: usize| {
-            let held = rmote_terminal::Held::default();
-            let text = None;
-            let bytes = press(&Key { name, text, held }, modes).unwrap_or_default();
-            bytes.repeat(count)
-        };
         let count = line.text.chars().count();
-        let mut bytes = key("right", count.saturating_sub(line.cursor));
-        bytes.extend(key("backspace", count));
+        let mut bytes = self.keys("right", count.saturating_sub(line.cursor));
+        bytes.extend(self.keys("backspace", count));
         if !bytes.is_empty() {
             self.send(bytes, cx);
         }
+    }
+
+    /// Somebody who knows what a command line can go on with.
+    pub(crate) fn helper(
+        &self,
+        cx: &App,
+    ) -> Option<impl Future<Output = Option<Helper>> + Send + use<>> {
+        match &self.source {
+            Source::Server(connection) => Some(connection.read(cx).helper()),
+            Source::Program(_) => None,
+        }
+    }
+
+    pub(crate) fn advise(&mut self, what: SharedString, cx: &mut Context<Self>) {
+        cx.emit(TerminalEvent::Advice(what));
+    }
+
+    pub(crate) fn edit(&mut self, edit: &Edit, cx: &mut Context<Self>) {
+        let mut bytes = self.keys("right", edit.right);
+        bytes.extend(self.keys("backspace", edit.delete));
+        let letters = edit.text.chars().filter(|letter| !letter.is_control());
+        bytes.extend(letters.collect::<String>().into_bytes());
+        self.send(bytes, cx);
+    }
+
+    fn keys(&self, name: &str, count: usize) -> Vec<u8> {
+        let held = rmote_terminal::Held::default();
+        let key = Key {
+            name,
+            text: None,
+            held,
+        };
+        let bytes = press(&key, self.modes()).unwrap_or_default();
+        bytes.repeat(count)
     }
 
     /// The commands that were used here before. Those of a server that is not in the list are gone
