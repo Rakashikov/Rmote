@@ -13,9 +13,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogId,
-        h_flex,
-        tooltip::Tooltip,
-        v_flex,
+        h_flex, v_flex,
     },
     div, fill, point,
     prelude::FluentBuilder as _,
@@ -515,7 +513,7 @@ fn render(transfer: &Transfer, history: Option<&Vec<u64>>, cx: &Context<FilePane
         .h(theme::TRANSFER_HEIGHT)
         .w_full()
         .px_3()
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(move |window, cx| controls::hint(tooltip.clone(), window, cx))
         .child(row)
         .child(
             div()

@@ -3,13 +3,15 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, Styled as _, TestSupportExt as _, Window,
+    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled as _,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _,
+        ActiveTheme as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        tooltip::Tooltip,
     },
     div, fill,
     prelude::FluentBuilder as _,
@@ -198,5 +200,25 @@ impl RenderOnce for Segments {
                 window.paint_quad(fill(bounds, color).corner_radii(theme::CHIP_RADIUS));
             }))
             .children(choices)
+    }
+}
+
+/// What is told under the mouse.
+struct Hint {
+    text: AnyView,
+}
+
+/// Like a tooltip, but never over a menu or a question, which may open while it is on its way.
+pub fn hint(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    let text = Tooltip::new(text.into()).build(window, cx);
+    cx.new(|_| Hint { text }).into()
+}
+
+impl Render for Hint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stack = window.context_stack();
+        let is_menu_open = stack.iter().any(|part| part.contains("PopupMenu"));
+        let is_free = !is_menu_open && !window.has_active_dialog(cx);
+        div().children(is_free.then(|| div().id("hint").test_support().child(self.text.clone())))
     }
 }

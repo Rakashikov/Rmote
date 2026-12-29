@@ -7,7 +7,7 @@ mod window;
 
 use std::time::Duration;
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 use rmote_core::{Change, Through};
 use server::sftp::Tree;
 use window::{Before, Fixture, prepare};
@@ -173,4 +173,22 @@ async fn the_foot_tells_what_is_picked(cx: &mut TestAppContext) {
     assert_eq!(foot(cx), "1 folder, 1 file, 5 B");
     window.click("file notes.txt".to_owned(), cx);
     assert_eq!(foot(cx), "1 file, 5 B picked");
+}
+
+#[gpui_kit::test]
+async fn a_hint_never_lies_over_a_menu(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = before.host("web", None);
+    let window = before.open(cx).await;
+    window.in_window(cx, |window, cx| window.hover(("host", host.id), cx));
+    window.let_time_pass(cx);
+    assert!(window.sees("hint", cx));
+    window.click("address", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("hint", cx));
+    // Quicker than the hint.
+    window.in_window(cx, |window, cx| window.hover(("host", host.id), cx));
+    window.right_click(("host", host.id), cx);
+    assert!(!window.sees("hint", cx));
 }

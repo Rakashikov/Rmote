@@ -24,7 +24,6 @@ use gpui_kit::{
         notification::Notification,
         resizable::{ResizableState, h_resizable, resizable_panel},
         status_bar::StatusBar,
-        tooltip::Tooltip,
         v_flex,
     },
     div, fill,
@@ -1530,7 +1529,7 @@ impl Workspace {
                     .h(theme::MARK_WIDTH)
                     .bg(theme::folder(Some(own)))
             }))
-            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .tooltip(move |window, cx| controls::hint(title.clone(), window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
             .on_mouse_down(
                 MouseButton::Middle,

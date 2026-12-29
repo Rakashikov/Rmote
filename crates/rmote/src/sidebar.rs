@@ -14,7 +14,6 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -348,7 +347,7 @@ impl Sidebar {
             .id(("host", id))
             .test_support()
             .when(connection.is_some(), |row| row.font_semibold())
-            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .tooltip(move |window, cx| controls::hint(hint.clone(), window, cx))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wish::Open(id))))
             .child(dot(color, shape))
             .child(div().flex_1().min_w_0().truncate().child(host.name.clone()))
@@ -386,7 +385,12 @@ impl Sidebar {
     /// What the list has no room for.
     fn hint(&self, host: &Host, cx: &App) -> String {
         let library = self.library.read(cx);
-        let mut lines = vec![host.address.to_string()];
+        let mut lines = vec![match &host.what {
+            What::Wsl(wsl) => format!("WSL {}", wsl.system.as_deref().unwrap_or_default())
+                .trim()
+                .to_owned(),
+            _ => host.address.to_string(),
+        }];
         let workspace = self.workspace.upgrade();
         let rules = workspace.map(|workspace| workspace.read(cx).rules(cx).clone());
         let signs_in = host.credential.zip(rules);

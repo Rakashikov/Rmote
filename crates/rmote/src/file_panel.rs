@@ -18,7 +18,6 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
-        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -606,7 +605,7 @@ impl FilePanel {
             .gap_2()
             .when(self.picked.contains(&ix), |row| row.bg(colors.list_active))
             .hover(|row| row.bg(colors.list_hover))
-            .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx))
+            .tooltip(move |window, cx| controls::hint(said.clone(), window, cx))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {

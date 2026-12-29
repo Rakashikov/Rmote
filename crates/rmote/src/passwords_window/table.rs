@@ -178,16 +178,22 @@ impl PasswordsWindow {
                 row.tooltip(move |window, cx| Tooltip::new(users.clone()).build(window, cx))
             })
             .child(
-                Icon::new(match &row.entry {
-                    Entry::Password { .. } => IconName::KeyRound,
-                    Entry::Passphrase { .. } => IconName::FileKey,
-                    Entry::Credential(_) => IconName::UserRound,
-                })
-                .flex_none()
-                .size(theme::SMALL_ICON)
-                .text_color(colors.muted_foreground),
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        Icon::new(match &row.entry {
+                            Entry::Password { .. } => IconName::KeyRound,
+                            Entry::Passphrase { .. } => IconName::FileKey,
+                            Entry::Credential(_) => IconName::UserRound,
+                        })
+                        .flex_none()
+                        .size(theme::SMALL_ICON)
+                        .text_color(colors.muted_foreground),
+                    )
+                    .child(cell(first)),
             )
-            .child(cell(first))
             .child(cell(second))
             .child(cell(third))
             .child(
