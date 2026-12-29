@@ -24,6 +24,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("Close the tab", "Ctrl+Shift+W"),
             ("Show or hide servers", "Ctrl+Shift+B"),
             ("Show or hide files", "Ctrl+Shift+E"),
+            ("Show or hide both sides", "Ctrl+Shift+M"),
         ],
     ),
     (

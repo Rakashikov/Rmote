@@ -36,6 +36,8 @@ pub const MARK_WIDTH: Pixels = px(2.);
 pub const DOT_SIZE: Pixels = px(8.);
 /// A small button in something bigger.
 pub const SEGMENT_HEIGHT: Pixels = px(22.);
+/// The bars at both edges of the window.
+pub const EDGE_WIDTH: Pixels = px(38.);
 pub const TOOLBAR_HEIGHT: Pixels = px(46.);
 /// Buttons and fields in a bar.
 pub const CONTROL_HEIGHT: Pixels = px(32.);

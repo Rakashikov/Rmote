@@ -5,7 +5,7 @@
 mod server;
 mod window;
 
-use gpui_kit::{Action, MenuItem, TestAppContext};
+use gpui_kit::{Action, MenuItem, TestAppContext, test::TestWindowExt as _};
 use rmote::terminal::State;
 use rmote::{actions, settings};
 use rmote_core::{Status, What};
@@ -123,6 +123,45 @@ async fn the_servers_panel_hides(cx: &mut TestAppContext) {
     assert!(!window.sees("sidebar", cx));
     window.acts(actions::ToggleServers, cx);
     assert!(window.sees("sidebar", cx));
+}
+
+#[gpui_kit::test]
+async fn the_edges_hide_both_sides(cx: &mut TestAppContext) {
+    let window = connected(cx).await;
+    let width = |cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| window.find("terminal").bounds().size.width)
+    };
+    let before = width(cx);
+    window.click("toggle servers", cx);
+    assert!(!window.sees("sidebar", cx) && window.sees("files", cx));
+    let wider = width(cx);
+    assert!(wider > before);
+    window.click("toggle files", cx);
+    assert!(!window.sees("files", cx));
+    assert!(width(cx) > wider);
+    // The keys are in the terminal again.
+    window.command("echo here", cx);
+    window.until_row("here", cx);
+    // Both were away already, so they come.
+    window.click("only the middle", cx);
+    assert!(window.sees("files", cx) && window.sees("sidebar", cx));
+}
+
+#[gpui_kit::test]
+async fn both_sides_come_back_as_they_were(cx: &mut TestAppContext) {
+    let window = connected(cx).await;
+    window.click("toggle servers", cx);
+    window.keys("ctrl-shift-m", cx);
+    assert!(!window.sees("files", cx) && !window.sees("sidebar", cx));
+    window.keys("ctrl-shift-m", cx);
+    assert!(window.sees("files", cx) && !window.sees("sidebar", cx));
+}
+
+#[gpui_kit::test]
+async fn a_page_without_files_has_one_edge(cx: &mut TestAppContext) {
+    let window = Fixture::open(cx).await;
+    assert!(window.sees("toggle servers", cx));
+    assert!(!window.sees("toggle files", cx));
 }
 
 #[gpui_kit::test]

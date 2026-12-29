@@ -9,7 +9,7 @@ use crate::{
         self, About, Connect, Copy, CopyAddress, Disconnect, DownloadFiles, EditServer,
         FileRefresh, Find, LargerText, MakeShortcut, NewConnection, NewFile, NewFolder, OpenFiles,
         OpenSettingsFolder, Paste, Reach, Reconnect, SelectAll, ShowShortcuts, SmallerText,
-        ToggleFullScreen, ToggleHidden, ToggleServers, UploadFiles, UploadFolder,
+        ToggleFullScreen, ToggleHidden, ToggleServers, ToggleSides, UploadFiles, UploadFolder,
     },
     file_panel::FilePanel,
     help,
@@ -80,9 +80,10 @@ impl Workspace {
             this.with_terminal(cx, |view, cx| view.find(&Find, window, cx));
         }))
         .on_action(cx.listener(|this, _: &ToggleServers, window, cx| {
-            this.servers_hidden = !this.servers_hidden;
-            this.focus_active(window, cx);
-            cx.notify();
+            this.toggle_servers(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSides, window, cx| {
+            this.toggle_sides(window, cx);
         }))
         .on_action(cx.listener(|this, _: &LargerText, _, cx| this.grow_letters(true, cx)))
         .on_action(cx.listener(|this, _: &SmallerText, _, cx| this.grow_letters(false, cx)))
@@ -142,6 +143,36 @@ impl Workspace {
                 cx.open_with_system(folder);
             }
         }))
+    }
+
+    pub(crate) fn shows_servers(&self) -> bool {
+        !self.servers_hidden
+    }
+
+    pub(crate) fn toggle_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.servers_hidden = !self.servers_hidden;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Nothing beside the terminal that could be hidden is in sight.
+    pub(crate) fn is_bare(&self, cx: &Context<Self>) -> bool {
+        self.servers_hidden && (self.files_hidden || !self.can_hide_files(cx))
+    }
+
+    /// Hides both sides, or brings back those that were there.
+    pub(crate) fn toggle_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_bare = self.is_bare(cx);
+        let before = self.sides.take();
+        (self.servers_hidden, self.files_hidden) = if is_bare {
+            before.unwrap_or_default()
+        } else {
+            self.sides = Some((self.servers_hidden, self.files_hidden));
+            (true, true)
+        };
+        self.show_files(window, cx);
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     fn with_terminal(

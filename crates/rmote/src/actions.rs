@@ -73,6 +73,7 @@ actions!(
         PreviousTab,
         SelectAll,
         ToggleServers,
+        ToggleSides,
         LargerText,
         SmallerText,
         ToggleFullScreen,
@@ -120,6 +121,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", ShowPalette, window),
         KeyBinding::new("ctrl-n", NewConnection, window),
         KeyBinding::new("ctrl-shift-b", ToggleServers, window),
+        KeyBinding::new("ctrl-shift-m", ToggleSides, window),
         KeyBinding::new("ctrl-=", LargerText, window),
         KeyBinding::new("ctrl-+", LargerText, window),
         KeyBinding::new("ctrl--", SmallerText, window),
@@ -251,6 +253,7 @@ pub fn menus(reach: &Reach) -> [Menu; 6] {
             MenuItem::action("Servers", ToggleServers).checked(reach.shows_servers),
             when(reach.can_hide_files, "Files", ToggleFiles)
                 .checked(reach.can_hide_files && reach.shows_files),
+            MenuItem::action("Hide or Show Both Sides", ToggleSides),
             line(),
             MenuItem::action("Larger Text", LargerText),
             MenuItem::action("Smaller Text", SmallerText),

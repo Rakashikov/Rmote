@@ -101,6 +101,8 @@ pub struct Workspace {
     files_width: Pixels,
     /// The user does not want to see the files of servers.
     files_hidden: bool,
+    /// Which sides were hidden before both were.
+    sides: Option<(bool, bool)>,
     downloads: Entity<Downloads>,
     /// The question whether the transfers may stop is in sight.
     is_asking_to_stop: bool,
@@ -340,6 +342,7 @@ impl Workspace {
             sidebar_width: theme::sidebar_width(place.sidebar),
             files_width: theme::files_width(place.files_width),
             files_hidden: place.files_hidden,
+            sides: None,
             downloads,
             is_asking_to_stop: false,
             window_place: place.window,
@@ -560,6 +563,16 @@ impl Workspace {
 
     pub(crate) fn is_remote(&self, cx: &App) -> bool {
         self.has_tab() && self.connection(cx).is_some()
+    }
+
+    /// Without them, too little of the terminal would be left.
+    pub(crate) fn has_room_for_files(&self, window: &Window) -> bool {
+        let servers = if self.servers_hidden {
+            self.sidebar_width
+        } else {
+            gpui_kit::Pixels::ZERO
+        };
+        window.viewport_size().width + servers >= theme::WORDS_WIDTH
     }
 
     pub(crate) fn shows_files(&self) -> bool {
@@ -2142,12 +2155,16 @@ impl Render for Workspace {
             Some(tab) if !self.is_start => self.render_active(tab, window, cx),
             _ => self.render_start(window, cx).into_any_element(),
         };
-        let width = window.viewport_size().width;
-        // Too little of the terminal would be left.
-        let has_room = width >= theme::WORDS_WIDTH;
+        let width = window.viewport_size().width - theme::EDGE_WIDTH * 2.;
+        let has_room = self.has_room_for_files(window);
         let files = self.files_in_sight(cx).filter(|_| has_room).cloned();
         let sidebar = self.columns.read(cx).sizes().first().copied();
-        let rest = width - sidebar.unwrap_or(self.sidebar_width) - theme::MIDDLE_LEAST;
+        let sidebar = if self.servers_hidden {
+            gpui_kit::Pixels::ZERO
+        } else {
+            sidebar.unwrap_or(self.sidebar_width)
+        };
+        let rest = width - sidebar - theme::MIDDLE_LEAST;
         let files_most = rest.clamp(theme::FILES_LEAST, theme::FILES_MOST);
         // Until somebody has moved the edge, a small window leaves the terminal more.
         let files_width = if self.place.files_width.is_none() {
@@ -2241,23 +2258,31 @@ impl Render for Workspace {
                 ),
             )
             .child(self.render_toolbar(window, cx))
-            .child(div().flex_1().min_h_0().map(|place| {
-                if self.servers_hidden {
-                    return place.child(middle);
-                }
-                place.child(
-                    h_resizable("columns")
-                        .with_state(&self.columns)
-                        .child(
-                            resizable_panel()
-                                .size(self.sidebar_width)
-                                .size_range(theme::SIDEBAR_LEAST..theme::SIDEBAR_MOST)
-                                .fixed()
-                                .child(self.sidebar.clone()),
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(self.render_left_edge(cx))
+                    .child(div().flex_1().min_w_0().h_full().map(|place| {
+                        if self.servers_hidden {
+                            return place.child(middle);
+                        }
+                        place.child(
+                            h_resizable("columns")
+                                .with_state(&self.columns)
+                                .child(
+                                    resizable_panel()
+                                        .size(self.sidebar_width)
+                                        .size_range(theme::SIDEBAR_LEAST..theme::SIDEBAR_MOST)
+                                        .fixed()
+                                        .child(self.sidebar.clone()),
+                                )
+                                .child(resizable_panel().child(middle)),
                         )
-                        .child(resizable_panel().child(middle)),
-                )
-            }))
+                    }))
+                    .children(self.render_right_edge(window, cx)),
+            )
             .child(self.render_status(cx))
             .child(self.effects.clone())
             .child(self.intro.clone())

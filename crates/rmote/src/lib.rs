@@ -4,6 +4,7 @@ pub mod actions;
 mod boxes;
 pub mod connection;
 mod controls;
+mod edges;
 pub mod effects;
 mod file_kind;
 pub mod file_panel;

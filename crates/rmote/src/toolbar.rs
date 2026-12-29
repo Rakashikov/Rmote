@@ -33,7 +33,7 @@ impl Workspace {
         // In a small window the pictures have to do. Every button has a tooltip.
         let has_words = window.viewport_size().width >= theme::TOOLBAR_WORDS;
         let tools = if self.reach().has_tab {
-            self.tools_of_tab(has_words, window, cx)
+            self.tools_of_tab(has_words, cx)
         } else {
             self.tools_of_start(has_words, cx)
         };
@@ -177,12 +177,7 @@ impl Workspace {
         tools
     }
 
-    fn tools_of_tab(
-        &self,
-        has_words: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn tools_of_tab(&self, has_words: bool, cx: &Context<Self>) -> Vec<AnyElement> {
         let reach = self.reach();
         let tool = |id: &'static str, label: &'static str, icon: IconName| {
             let tool = controls::tool(id).icon(icon);
@@ -209,9 +204,6 @@ impl Workspace {
         let mut tools: Vec<_> = tools.into_iter().map(Button::into_any_element).collect();
         // Files alone have buttons of their own between both sides.
         if reach.can_hide_files {
-            // The panel needs room beside the terminal.
-            let has_room = window.viewport_size().width >= theme::WORDS_WIDTH;
-            let is_on = self.shows_files() && has_room;
             tools.push(
                 tool("upload tool", "Upload", IconName::Upload)
                     .disabled(!reach.has_files)
@@ -229,18 +221,6 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.download_picked(window, cx);
                     }))
-                    .into_any_element(),
-            );
-            tools.push(
-                tool("toggle files", "Files", IconName::PanelRight)
-                    .disabled(!has_room)
-                    .tooltip(if has_room {
-                        "Show or hide the files of the server (Ctrl+Shift+E)"
-                    } else {
-                        "A wider window has room for the files of the server"
-                    })
-                    .when(is_on, |button| controls::lit(button, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_files(window, cx)))
                     .into_any_element(),
             );
         }
