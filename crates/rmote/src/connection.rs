@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Error, FileError, Files, Host, Question, Said, Session, Settings, Shell,
-    Status, Transfer, Transfers,
+    Address, Answer, Error, FileError, Files, Host, Offer, Question, Said, Session, Settings,
+    Shell, Status, Transfer, Transfers,
 };
 
 use crate::{controls::Dot, transfer_list::Moved};
@@ -32,6 +32,9 @@ pub struct Connection {
     /// What goes to and from it.
     transfers: Vec<Transfer>,
     watching: Option<Task<()>>,
+    /// What the user may want to save, one after the other.
+    offers: Vec<Offer>,
+    offering: Option<Task<()>>,
 }
 
 /// It has another status.
@@ -68,6 +71,8 @@ impl Connection {
             hearing: None,
             transfers: Vec::new(),
             watching: None,
+            offers: Vec::new(),
+            offering: None,
         }
     }
 
@@ -89,8 +94,22 @@ impl Connection {
                 }
             }),
         );
-        // The session has it now.
-        self.settings.first = None;
+        let offers = session.offers();
+        self.offers.clear();
+        self.offering = Some(
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(offer) = offers.recv().await {
+                    let seen = this.update(cx, |this, cx| {
+                        this.offers.retain(|one| one.entry != offer.entry);
+                        this.offers.push(offer);
+                        cx.notify();
+                    });
+                    if seen.is_err() {
+                        return;
+                    }
+                }
+            }),
+        );
         self.session = Some(session);
         self.status = Status::Connecting;
         self.hearing = Some(
@@ -173,13 +192,18 @@ impl Connection {
             return;
         }
         self.rename(&host.name, cx);
-        if !is_elsewhere && self.settings.way == host.way {
+        let is_same_way =
+            self.settings.way == host.way && self.settings.credential == host.credential;
+        if !is_elsewhere && is_same_way {
             return;
         }
+        self.settings.credential = host.credential;
         self.address = host.address.clone();
         self.settings.way = host.way.clone();
         match &self.session {
-            Some(session) if self.works() || is_busy => session.sign_in_by(host.way.clone()),
+            Some(session) if self.works() || is_busy => {
+                session.sign_in_by(host.way.clone(), host.credential);
+            }
             _ => self.sleep(cx),
         }
     }
@@ -188,6 +212,8 @@ impl Connection {
     fn sleep(&mut self, cx: &mut Context<Self>) {
         self.hearing = None;
         self.watching = None;
+        self.offering = None;
+        self.offers.clear();
         self.transfers.clear();
         self.session = None;
         self.is_expected = true;
@@ -277,6 +303,16 @@ impl Connection {
         });
         cx.emit(StatusChanged);
         cx.notify();
+    }
+
+    /// What worked, and may be saved.
+    pub fn offer(&self) -> Option<&Offer> {
+        self.offers.first()
+    }
+
+    pub fn take_offer(&mut self, cx: &mut Context<Self>) -> Option<Offer> {
+        cx.notify();
+        (!self.offers.is_empty()).then(|| self.offers.remove(0))
     }
 
     pub fn transfers(&self) -> &[Transfer] {

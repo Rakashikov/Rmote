@@ -20,8 +20,8 @@ use async_channel::Receiver;
 use futures_lite::future::block_on;
 use rmote_core::{
     Address, Agent, Clash, Clashing, FileError, Files, Inside, Item, Kind, KnownHosts, Outcome,
-    Progress, RemotePath, Said, Secret, Session, Settings, Side, Status, Times, Vault, Way,
-    download, upload,
+    Progress, RemotePath, Said, Session, Settings, Side, Status, Times, Vault, Way, download,
+    upload,
 };
 use rmote_core::{State, Transfer};
 use server::{Rules, Server, sftp::Tree};
@@ -78,7 +78,7 @@ impl Guest {
             times,
             vault: Vault::in_memory(),
             way: Way::Any,
-            first: Some((Secret::from("right".to_owned()), false)),
+            credential: None,
         };
         let (session, status) = Session::connect(address, settings);
         let guest = Self {
@@ -87,6 +87,7 @@ impl Guest {
             status,
             _folder: folder,
         };
+        guest.signs_in_again();
         guest.works();
         guest
     }
@@ -109,10 +110,8 @@ impl Guest {
         until("a question", || {
             matches!(self.status.try_recv(), Ok(Status::Asks(_)))
         });
-        self.session.answer(rmote_core::Answer::Secret {
-            secret: "right".to_owned().into(),
-            remember: false,
-        });
+        self.session
+            .answer(rmote_core::Answer::Secret("right".to_owned().into()));
     }
 
     fn files(&self) -> Files {
@@ -1209,7 +1208,7 @@ fn a_real_server() {
         },
         vault: Vault::in_memory(),
         way: Way::Any,
-        first: None,
+        credential: None,
     };
     let (session, status) = Session::connect(address, settings);
     until("work", || {

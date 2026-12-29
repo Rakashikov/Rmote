@@ -21,7 +21,8 @@ use russh::{
 use tokio::time::timeout;
 
 use crate::{
-    Agent, Answer, Entry, Prompt, Question, Secret, Way,
+    Agent, Answer, Entry, Prompt, Question, Secret, Way, With,
+    secrets::Kept,
     session::{Server, Stop, Worker, aside},
 };
 
@@ -54,7 +55,8 @@ impl Worker {
                 return Err(self.no_key("There is no key"));
             }
         }
-        let user = self.user.clone();
+        let user = self.who(server).await?;
+        self.user.clone_from(&user);
         let asked = server.authenticate_none(&user);
         let asked = self.unless_closed(asked).await?;
         let mut accepted = match asked.map_err(|error| Stop::Failed(self.words(&error)))? {
@@ -133,6 +135,67 @@ impl Worker {
         }
     }
 
+    /// Asks only when neither the server in the list nor a credential tells it.
+    async fn who(&mut self, server: &Server) -> Result<String, Stop> {
+        let known = self.credential.as_ref().map(|one| one.user.clone());
+        let known = known.or(self.address.user.clone()).or(self.typed.clone());
+        if let Some(user) = known {
+            return Ok(user);
+        }
+        let (vault, address) = (self.settings.vault.clone(), self.address.clone());
+        let looking = aside(move || {
+            let list = vault.rules().map_err(std::io::Error::other)?;
+            Ok(list.names_at(&address))
+        });
+        let kept = self.unless_closed(looking).await?.unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        let own = kept.is_empty().then(|| self.address.user_name());
+        for name in self.last.clone().into_iter().chain(kept).chain(own) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        loop {
+            let question = Question::User {
+                names: names.clone(),
+            };
+            let Answer::User(user) = self.ask_beside(server, question).await? else {
+                return Err(Stop::Closed);
+            };
+            self.given = None;
+            let user = user.trim();
+            if !user.is_empty() {
+                self.typed = Some(user.to_owned());
+                return Ok(user.to_owned());
+            }
+        }
+    }
+
+    /// Whether the vault can be read now.
+    async fn open_vault(&mut self, server: &Server) -> Result<bool, Stop> {
+        let mut is_again = false;
+        loop {
+            let question = Question::Unlock { is_again };
+            let Answer::Secret(master) = self.ask_beside(server, question).await? else {
+                return Err(Stop::Closed);
+            };
+            self.given = None;
+            let (vault, is_empty) = (self.settings.vault.clone(), master.text().is_empty());
+            let trying = aside(move || {
+                // Another tab may have been faster.
+                let is_open = !vault.is_locked().map_err(std::io::Error::other)?;
+                Ok(is_open || !is_empty && vault.unlock(&master).unwrap_or(false))
+            });
+            if self.unless_closed(trying).await?.unwrap_or(false) {
+                return Ok(true);
+            }
+            if is_empty {
+                return Ok(false);
+            }
+            is_again = true;
+        }
+    }
+
     fn no_key(&self, what: &str) -> Stop {
         Stop::Refused(match &self.settings.way {
             Way::Key(file) => format!("{what} {}", file.display()),
@@ -142,7 +205,10 @@ impl Worker {
 
     /// Asks only when nobody has told it before.
     async fn password(&mut self, server: &Server, is_again: bool) -> Result<Secret, Stop> {
-        let entry = Entry::password(&self.address);
+        let entry = match &self.credential {
+            Some(one) if one.with == With::Password => Entry::Credential(one.id),
+            _ => Entry::password_of(&self.user, &self.address),
+        };
         let was_kept = self.secrets.is_wrong(&entry);
         let question = Question::Password {
             user: self.user.clone(),
@@ -158,27 +224,24 @@ impl Worker {
         entry: &Entry,
         question: Question,
     ) -> Result<Secret, Stop> {
-        if !self.has_late(&question)
-            && let Some((secret, remember)) = self.secrets.typed(entry)
-        {
-            let answer = Answer::Secret {
-                secret: secret.clone(),
-                remember,
-            };
-            self.given = Some((question, answer));
-            self.secrets.uses(entry, &secret, Some(remember));
-            return Ok(secret);
+        while !self.has_late(&question) {
+            match self.secrets.kept(entry).await {
+                Kept::Yes(secret) => {
+                    self.given = None;
+                    return Ok(secret);
+                }
+                Kept::Locked => {
+                    if !self.open_vault(server).await? {
+                        self.secrets.stay_locked();
+                    }
+                }
+                Kept::No => break,
+            }
         }
-        if !self.has_late(&question)
-            && let Some(secret) = self.secrets.kept(entry).await
-        {
-            self.given = None;
-            return Ok(secret);
-        }
-        let Answer::Secret { secret, remember } = self.ask_beside(server, question).await? else {
+        let Answer::Secret(secret) = self.ask_beside(server, question).await? else {
             return Err(Stop::Closed);
         };
-        self.secrets.uses(entry, &secret, Some(remember));
+        self.secrets.uses(entry, &secret, true);
         Ok(secret)
     }
 
@@ -412,8 +475,8 @@ impl Worker {
                 };
                 match self.ask_beside(server, question).await? {
                     Answer::Secrets(answers) => answers,
-                    Answer::Secret { secret, .. } => vec![secret],
-                    Answer::Trust | Answer::Cancel => return Err(Stop::Closed),
+                    Answer::Secret(secret) => vec![secret],
+                    Answer::Trust | Answer::User(_) | Answer::Cancel => return Err(Stop::Closed),
                 }
             };
             let answers = answers.iter().map(|one| one.text().to_owned()).collect();

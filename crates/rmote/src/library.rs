@@ -226,14 +226,23 @@ impl Library {
     /// The password for this address, unless a server of the list still uses it.
     pub fn forget(&self, address: &Address, cx: &Context<Self>) {
         let entry = Entry::password(address);
-        let is_used = |host: &rmote_core::Host| Entry::password(&host.address) == entry;
+        let is_used = |host: &rmote_core::Host| {
+            let other = &host.address;
+            let is_same_name = other.user.is_none() || other.user == address.user;
+            entry.is_at(other) && (is_same_name || address.user.is_none())
+        };
         if self.hosts.hosts().iter().any(is_used) {
             return;
         }
-        let vault = self.vault.clone();
+        let (vault, address) = (self.vault.clone(), address.clone());
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = vault.forget(&entry) {
+                // Without a name it was open to everybody.
+                let forgotten = match address.user {
+                    Some(_) => vault.forget(&entry),
+                    None => vault.forget_server(&address),
+                };
+                if let Err(error) = forgotten {
                     tracing::warn!(%error, "a password was not forgotten");
                 }
             })

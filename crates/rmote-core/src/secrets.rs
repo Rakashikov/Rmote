@@ -1,81 +1,154 @@
 //! Which secret to use without a question, and which to remember afterwards.
 
-use crate::{Entry, Secret, Vault, session::aside};
+use async_channel::Sender;
+
+use crate::{Entry, Policy, Secret, Vault, VaultError, session::aside};
 
 /// A server that hangs up instead of an answer gets a remembered secret once more, because the
 /// network may have been the reason. After that it may be wrong, and somebody has to look at it.
 const TRIES: usize = 2;
 
+/// Something worked, and the rules say that the user decides whether it is remembered. Forgets the
+/// secret when it is dropped.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub entry: Entry,
+    /// There is one already, and it is not right any more.
+    pub is_newer: bool,
+    secret: Secret,
+    vault: Vault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Yes,
+    NotNow,
+    /// Nobody asks again for this server.
+    Never,
+}
+
+impl Offer {
+    /// Takes a moment, so never call it from the thread of the window.
+    pub fn answer(&self, keep: Keep) -> Result<(), VaultError> {
+        match keep {
+            Keep::Yes => return self.vault.put(&self.entry, &self.secret),
+            Keep::NotNow => {}
+            Keep::Never => {
+                self.vault.change(|list| {
+                    if !list.never.contains(&self.entry) {
+                        list.never.push(self.entry.clone());
+                    }
+                })?;
+            }
+        }
+        if self.is_newer {
+            drop_old(&self.vault, &self.entry)?;
+        }
+        Ok(())
+    }
+}
+
+/// An old one would only be wrong next time. Other servers may still take that of a credential.
+fn drop_old(vault: &Vault, entry: &Entry) -> Result<(), VaultError> {
+    match entry {
+        Entry::Credential(_) => Ok(()),
+        _ => vault.forget(entry),
+    }
+}
+
+pub(crate) enum Kept {
+    Yes(Secret),
+    No,
+    /// There is one, behind the master password.
+    Locked,
+}
+
 pub(crate) struct Secrets {
     vault: Vault,
-    /// Typed before the connection began.
-    first: Option<(Secret, bool)>,
-    /// The entries whose secret did not work. They are not used again: servers lock an account
-    /// after a few wrong ones.
-    wrong: Vec<Entry>,
+    offers: Sender<Offer>,
+    /// Those that did not work. They are not used again: servers lock an account after a few wrong
+    /// ones.
+    wrong: Vec<(Entry, Secret)>,
     /// How often one from the vault was sent since the last success.
     sent: usize,
     /// In use now, but nobody knows whether it is right.
     open: Option<Used>,
     /// Was right. Is written down when the user is in.
     right: Vec<Used>,
+    /// Nobody is asked twice about the same.
+    offered: Vec<(Entry, Secret)>,
+    /// The user does not want to unlock the vault now.
+    stays_locked: bool,
 }
 
 struct Used {
     entry: Entry,
     secret: Secret,
-    /// `None` when it comes from the vault.
-    remember: Option<bool>,
+    is_typed: bool,
+}
+
+fn is_in(list: &[(Entry, Secret)], entry: &Entry, secret: &Secret) -> bool {
+    let is_it = |(one, other): &(Entry, Secret)| one == entry && other.text() == secret.text();
+    list.iter().any(is_it)
 }
 
 impl Secrets {
-    pub(crate) fn new(vault: Vault, first: Option<(Secret, bool)>) -> Self {
+    pub(crate) fn new(vault: Vault, offers: Sender<Offer>) -> Self {
         Self {
             vault,
-            first,
+            offers,
             wrong: Vec::new(),
             sent: 0,
             open: None,
             right: Vec::new(),
+            offered: Vec::new(),
+            stays_locked: false,
         }
     }
 
-    /// Typed before, for the first question about a password.
-    pub(crate) fn typed(&mut self, entry: &Entry) -> Option<(Secret, bool)> {
-        match entry {
-            Entry::Password { .. } => self.first.take(),
-            Entry::Passphrase { .. } | Entry::Credential(_) => None,
-        }
-    }
-
-    pub(crate) async fn kept(&mut self, entry: &Entry) -> Option<Secret> {
-        if self.wrong.contains(entry) {
-            return None;
-        }
+    pub(crate) async fn kept(&mut self, entry: &Entry) -> Kept {
         let (vault, wanted) = (self.vault.clone(), entry.clone());
-        // Without the vault there is simply a question.
-        let secret = aside(move || Ok(vault.get(&wanted).ok().flatten())).await;
-        let secret = secret.ok().flatten()?;
-        if matches!(entry, Entry::Password { .. }) {
+        let looking = aside(move || {
+            Ok(match vault.get(&wanted) {
+                Ok(Some(secret)) => Kept::Yes(secret),
+                Err(VaultError::Locked) => Kept::Locked,
+                // Without the vault there is simply a question.
+                Ok(None) | Err(_) => Kept::No,
+            })
+        });
+        let secret = match looking.await.unwrap_or(Kept::No) {
+            Kept::Yes(secret) => secret,
+            Kept::Locked if !self.stays_locked => return Kept::Locked,
+            _ => return Kept::No,
+        };
+        // Somebody may have changed it meanwhile. Then it gets its chance.
+        if is_in(&self.wrong, entry, &secret) {
+            return Kept::No;
+        }
+        if !matches!(entry, Entry::Passphrase { .. }) {
             if self.sent >= TRIES {
-                self.wrong.push(entry.clone());
-                return None;
+                self.wrong.push((entry.clone(), secret));
+                return Kept::No;
             }
             self.sent += 1;
         }
-        self.uses(entry, &secret, None);
-        Some(secret)
+        self.uses(entry, &secret, false);
+        Kept::Yes(secret)
+    }
+
+    pub(crate) fn stay_locked(&mut self) {
+        self.stays_locked = true;
     }
 
     pub(crate) fn is_wrong(&self, entry: &Entry) -> bool {
-        self.wrong.contains(entry)
+        self.wrong.iter().any(|(one, _)| one == entry)
     }
 
-    pub(crate) fn uses(&mut self, entry: &Entry, secret: &Secret, remember: Option<bool>) {
+    pub(crate) fn uses(&mut self, entry: &Entry, secret: &Secret, is_typed: bool) {
         self.open = Some(Used {
             entry: entry.clone(),
             secret: secret.clone(),
-            remember,
+            is_typed,
         });
     }
 
@@ -85,9 +158,9 @@ impl Secrets {
 
     pub(crate) fn was_wrong(&mut self) {
         if let Some(used) = self.open.take()
-            && used.remember.is_none()
+            && !used.is_typed
         {
-            self.wrong.push(used.entry);
+            self.wrong.push((used.entry, used.secret));
         }
     }
 
@@ -97,32 +170,43 @@ impl Secrets {
         self.right.clear();
     }
 
+    /// The user begins anew, and may think otherwise about the vault.
+    pub(crate) fn begin_anew(&mut self) {
+        self.stays_locked = false;
+    }
+
     /// The user is in. Secrets are only worth remembering now.
     pub(crate) async fn settle(&mut self) {
         self.was_right();
         self.sent = 0;
-        for used in std::mem::take(&mut self.right) {
-            let Used {
-                entry,
-                secret,
-                remember,
-            } = used;
-            let Some(remember) = remember else {
-                continue;
-            };
-            let vault = self.vault.clone();
-            let wanted = entry.clone();
+        let typed = std::mem::take(&mut self.right).into_iter();
+        for used in typed.filter(|used| used.is_typed && !used.secret.text().is_empty()) {
+            let Used { entry, secret, .. } = used;
+            let is_newer = self.is_wrong(&entry);
+            let (vault, wanted, kept) = (self.vault.clone(), entry.clone(), secret.clone());
             let done = aside(move || {
-                let done = if remember {
-                    vault.put(&wanted, &secret)
-                } else {
-                    // An old one would only be wrong next time.
-                    vault.forget(&wanted)
+                let policy = vault.rules().map(|list| list.policy_for(&wanted));
+                let done = match policy {
+                    Ok(Policy::Always) => vault.put(&wanted, &kept),
+                    Ok(Policy::Never) if is_newer => drop_old(&vault, &wanted),
+                    Ok(Policy::Never) => Ok(()),
+                    Ok(Policy::Ask) => return Ok(true),
+                    Err(error) => Err(error),
                 };
-                done.map_err(std::io::Error::other)
+                done.map(|()| false).map_err(std::io::Error::other)
             });
-            if done.await.is_ok() {
-                self.wrong.retain(|one| *one != entry);
+            match done.await {
+                Ok(true) if !is_in(&self.offered, &entry, &secret) => {
+                    self.offered.push((entry.clone(), secret.clone()));
+                    let _ = self.offers.try_send(Offer {
+                        entry,
+                        is_newer,
+                        secret,
+                        vault: self.vault.clone(),
+                    });
+                }
+                Ok(false) => self.wrong.retain(|(one, _)| *one != entry),
+                _ => {}
             }
         }
     }

@@ -77,12 +77,23 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// Without a name it is the one of Windows, as an older RMote kept it.
     pub fn password(address: &Address) -> Self {
+        Self::password_of(&address.user_name(), address)
+    }
+
+    pub fn password_of(user: &str, address: &Address) -> Self {
         Self::Password {
-            user: address.user_name(),
+            user: user.to_owned(),
             host: address.host.to_lowercase(),
             port: address.port,
         }
+    }
+
+    /// Whether it is a password for this server, whoever signs in.
+    pub fn is_at(&self, address: &Address) -> bool {
+        matches!(self, Self::Password { host, port, .. }
+            if *port == address.port && *host == address.host.to_lowercase())
     }
 
     fn name(&self) -> String {
@@ -254,6 +265,18 @@ impl Vault {
             let _ = self.0.safe.remove(&name);
         }
         done
+    }
+
+    /// The passwords of everybody who has been at this server.
+    pub fn forget_server(&self, address: &Address) -> Result<(), VaultError> {
+        self.work(|list| {
+            for entry in list.entries.clone() {
+                if entry.is_at(address) {
+                    self.drop_one(list, &entry)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Also when there is none, and when it is locked.

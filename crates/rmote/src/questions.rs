@@ -1,14 +1,11 @@
 //! What has to be asked on the way to a server: is this the right key, and who are you?
 
-use std::{cell::Cell, rc::Rc};
-
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
         clipboard::Clipboard,
         dialog::{DialogFooter, DialogId},
         h_flex,
@@ -20,12 +17,13 @@ use gpui_kit::{
 };
 use rmote_core::{Answer, Question, Secret};
 
-use crate::{connection::Connection, theme};
+use crate::{connection::Connection, keeper::Keeper, theme, unlock};
 
 /// `back` gets the keys after the answer.
 pub fn ask(
     connection: &Entity<Connection>,
     question: &Question,
+    keeper: &Entity<Keeper>,
     back: FocusHandle,
     window: &mut Window,
     cx: &mut App,
@@ -36,6 +34,23 @@ pub fn ask(
         back,
     };
     match question {
+        Question::User { names } => who(names, &name, asked, window, cx),
+        Question::Unlock { is_again } => {
+            let form = Form {
+                title: "Unlock your passwords".into(),
+                text: format!(
+                    "The one for {name} is behind your master password. Without it RMote asks for \
+                     the password of the server."
+                )
+                .into(),
+                fields: vec![("password".into(), SharedString::default(), false)],
+                complaint: complaint(*is_again, false),
+                labels: ("Unlock", "Not now"),
+                no: Answer::Secret(String::new().into()),
+                keeper: Some(keeper.clone()),
+            };
+            form.open(asked, one_secret, window, cx)
+        }
         Question::NewKey { kind, fingerprint } => {
             let label = format!("{kind} key");
             let fingerprint = fingerprint.clone();
@@ -132,7 +147,9 @@ pub fn ask(
                 text: SharedString::default(),
                 fields: vec![("password".into(), SharedString::default(), false)],
                 complaint: complaint(*is_again, *was_kept),
-                can_remember: true,
+                labels: SIGN_IN,
+                no: Answer::Cancel,
+                keeper: None,
             };
             form.open(asked, one_secret, window, cx)
         }
@@ -150,7 +167,9 @@ pub fn ask(
                 .into(),
                 fields: vec![("password".into(), SharedString::default(), false)],
                 complaint: complaint(*is_again, *was_kept),
-                can_remember: true,
+                labels: SIGN_IN,
+                no: Answer::Cancel,
+                keeper: None,
             };
             form.open(asked, one_secret, window, cx)
         }
@@ -172,23 +191,107 @@ pub fn ask(
                 text: said.join("\n").into(),
                 fields: fields.collect(),
                 complaint: complaint(*is_again, false),
-                can_remember: false,
+                labels: SIGN_IN,
+                no: Answer::Cancel,
+                keeper: None,
             };
-            form.open(asked, |secrets, _| Answer::Secrets(secrets), window, cx)
+            form.open(asked, Answer::Secrets, window, cx)
         }
     }
 }
 
-fn one_secret(mut secrets: Vec<Secret>, remember: bool) -> Answer {
-    Answer::Secret {
-        secret: secrets.pop().unwrap_or_else(|| String::new().into()),
-        remember,
+const SIGN_IN: (&str, &str) = ("Sign in", "Cancel");
+
+fn one_secret(mut secrets: Vec<Secret>) -> Answer {
+    Answer::Secret(secrets.pop().unwrap_or_else(|| String::new().into()))
+}
+
+/// The first of the names is filled in. The arrows go through all of them.
+fn who(
+    names: &[String],
+    server: &str,
+    asked: Asked,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let field = cx.new(|cx| InputState::new(window, cx));
+    let input = field.clone();
+    let names: Vec<SharedString> = names.iter().map(|name| name.clone().into()).collect();
+    if let Some(name) = names.first() {
+        write(&field, name, window, cx);
     }
+    let title = format!("Sign in to {server}");
+    let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let (yes, no) = (asked.clone(), asked.clone());
+        let (typed, walked, all) = (field.clone(), field.clone(), names.clone());
+        let others = names.iter().map(|name| {
+            let (field, name) = (field.clone(), name.clone());
+            Button::new(SharedString::from(format!("name {name}")))
+                .outline()
+                .label(name.clone())
+                .on_click(move |_, window, cx| write(&field, &name, window, cx))
+        });
+        let others: Vec<_> = others.collect();
+        dialog
+            .confirm()
+            .width(theme::QUESTION_WIDTH)
+            .title(title.clone())
+            .ok_text("Continue")
+            .cancel_text("Cancel")
+            .child(
+                body()
+                    .child(
+                        v_flex()
+                            .id("user name")
+                            .test_support()
+                            .gap_1()
+                            .child(faint("User name", cx))
+                            .child(Input::new(&field))
+                            .capture_key_down(move |event, window, cx| {
+                                let step = match &*event.keystroke.key {
+                                    "down" => 1,
+                                    "up" => all.len().saturating_sub(1),
+                                    _ => return,
+                                };
+                                let now = walked.read(cx).value();
+                                let ix = all.iter().position(|name| *name == now);
+                                let next = ix.map_or(0, |ix| (ix + step) % all.len().max(1));
+                                if let Some(name) = all.get(next) {
+                                    write(&walked, name, window, cx);
+                                }
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .when(others.len() > 1, |body| {
+                        body.child(h_flex().flex_wrap().gap_2().children(others))
+                    }),
+            )
+            .on_ok(move |_, window, cx| {
+                let user = typed.read(cx).value().trim().to_owned();
+                // Nobody signs in without a name.
+                !user.is_empty() && yes.answer(Answer::User(user), window, cx)
+            })
+            .on_cancel(move |_, window, cx| no.answer(Answer::Cancel, window, cx))
+    });
+    input.update(cx, |input, cx| {
+        input.focus(window, cx);
+        input.select_all(window, cx);
+    });
+    id
+}
+
+/// So that whoever types something else simply types it.
+fn write(field: &Entity<InputState>, name: &SharedString, window: &mut Window, cx: &mut App) {
+    field.update(cx, |field, cx| {
+        field.set_value(name.clone(), window, cx);
+        field.focus(window, cx);
+        field.select_all(window, cx);
+    });
 }
 
 fn complaint(is_again: bool, was_kept: bool) -> Option<&'static str> {
     if was_kept {
-        Some("The remembered one was not right.")
+        Some("The saved one was not right.")
     } else {
         is_again.then_some("That was not right. Try again.")
     }
@@ -224,14 +327,19 @@ struct Form {
     /// Its id, what stands above it, and whether everybody may see what is typed.
     fields: Vec<(SharedString, SharedString, bool)>,
     complaint: Option<&'static str>,
-    can_remember: bool,
+    /// On the buttons that go on, and that do not.
+    labels: (&'static str, &'static str),
+    /// What it means not to go on.
+    no: Answer,
+    /// When it is the master password, which may be forgotten.
+    keeper: Option<Entity<Keeper>>,
 }
 
 impl Form {
     fn open(
         self,
         asked: Asked,
-        make: fn(Vec<Secret>, bool) -> Answer,
+        make: fn(Vec<Secret>) -> Answer,
         window: &mut Window,
         cx: &mut App,
     ) -> DialogId {
@@ -245,11 +353,24 @@ impl Form {
             .collect();
         let top = fields.first().map(|(_, _, _, input)| input.clone());
         let (title, text, complaint) = (self.title, self.text, self.complaint);
-        let can_remember = self.can_remember;
-        let remember = Rc::new(Cell::new(false));
+        let ((go, stay), refusal) = (self.labels, self.no);
+        let keeper = self.keeper;
         let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
             let (yes, no) = (asked.clone(), asked.clone());
-            let (ticked, wanted) = (remember.clone(), remember.clone());
+            let refusal = refusal.clone();
+            let forgotten = keeper.clone().map(|keeper| {
+                let asked = asked.clone();
+                unlock::forgotten(move |window, cx| {
+                    // The question waits until it is decided.
+                    asked.connection.update(cx, Connection::postpone);
+                    let asked = asked.clone();
+                    let then = move |_: bool, window: &mut Window, cx: &mut App| {
+                        asked.back.focus(window, cx);
+                        asked.connection.update(cx, Connection::expect);
+                    };
+                    unlock::erase(&keeper, then, window, cx);
+                })
+            });
             let inputs: Vec<_> = fields.iter().map(|field| field.3.clone()).collect();
             let rows = fields.iter().map(|(id, label, is_shown, input)| {
                 v_flex()
@@ -263,23 +384,13 @@ impl Form {
                 .confirm()
                 .width(theme::QUESTION_WIDTH)
                 .title(title.clone())
-                .ok_text("Sign in")
-                .cancel_text("Cancel")
+                .ok_text(go)
+                .cancel_text(stay)
                 .child(
                     body()
                         .when(!text.is_empty(), |body| body.child(faint(&text, cx)))
                         .children(rows)
-                        .when(can_remember, |body| {
-                            body.child(
-                                Checkbox::new("remember")
-                                    .label("Remember in Windows Credential Manager")
-                                    .checked(remember.get())
-                                    .on_click(move |is_on, window, _| {
-                                        ticked.set(*is_on);
-                                        window.refresh();
-                                    }),
-                            )
-                        })
+                        .children(forgotten)
                         .when_some(complaint, |body, complaint| {
                             body.child(
                                 div()
@@ -297,9 +408,9 @@ impl Form {
                         secret
                     });
                     let secrets = secrets.collect();
-                    yes.answer(make(secrets, wanted.get()), window, cx)
+                    yes.answer(make(secrets), window, cx)
                 })
-                .on_cancel(move |_, window, cx| no.answer(Answer::Cancel, window, cx))
+                .on_cancel(move |_, window, cx| no.answer(refusal.clone(), window, cx))
         });
         if let Some(input) = top {
             input.update(cx, |input, cx| input.focus(window, cx));

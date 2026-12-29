@@ -20,6 +20,13 @@ impl Secret {
     }
 }
 
+impl Secret {
+    /// For the user, who wants to see or export it. Nothing else has a reason to.
+    pub fn reveal(&self) -> &str {
+        self.text()
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(…)")

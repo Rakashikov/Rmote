@@ -401,11 +401,13 @@ async fn a_new_server_is_saved_and_opened(cx: &mut TestAppContext) {
     window.fill("folder", "Production", cx);
     window.fill("host", &format!("me@127.0.0.1:{}", window.server.port), cx);
     window.click("Password", cx);
-    window.fill("host password", "right", cx);
-    window.click("remember", cx);
-    window.click("host password", cx);
+    window.click("host", cx);
     window.presses("enter", cx);
+    window.until_seen("password", cx);
+    window.types("right", cx);
+    window.keys("enter", cx);
     window.prompt(cx);
+    window.click("save it", cx);
     window.let_time_pass(cx);
     window.command("echo here", cx);
     window.until_row("here", cx);
@@ -477,42 +479,6 @@ async fn another_address_does_not_get_the_old_password(cx: &mut TestAppContext) 
     assert_eq!((&*host.name, hosts.hosts().len()), ("db-01", 1));
     assert_eq!(host.address.user.as_deref(), Some("you"));
     assert_eq!(window.count(cx), 0);
-}
-
-#[gpui_kit::test]
-async fn a_password_is_remembered_from_the_question(cx: &mut TestAppContext) {
-    prepare(cx);
-    let before = Before::new();
-    let window = before.open(cx).await;
-    window.meet();
-    window.connect(cx);
-    window.until_seen("password", cx);
-    window.click("remember", cx);
-    window.click("password", cx);
-    window.types("right", cx);
-    window.keys("enter", cx);
-    window.prompt(cx);
-    window.keys("ctrl-shift-w", cx);
-    window.connect(cx);
-    window.prompt(cx);
-    // Without the tick the wrong one is forgotten.
-    window
-        .server
-        .rule(|rules| rules.password = Some("new".to_owned()));
-    window.keys("ctrl-shift-w", cx);
-    window.connect(cx);
-    window.until_seen("not right", cx);
-    window.types("new", cx);
-    window.keys("enter", cx);
-    window.prompt(cx);
-    let entry = Entry::password(
-        &format!("me@127.0.0.1:{}", window.server.port)
-            .parse()
-            .unwrap(),
-    );
-    window.until("nothing", cx, |_| {
-        before.vault.get(&entry).unwrap().is_none()
-    });
 }
 
 #[gpui_kit::test]

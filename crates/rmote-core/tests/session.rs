@@ -16,8 +16,8 @@ use std::{
 
 use async_channel::{Receiver, TryRecvError};
 use rmote_core::{
-    Address, Agent, Answer, Entry, KnownHosts, Question, Said, Secret, Session, Settings, Shell,
-    Status, Times, Vault, Way,
+    Address, Agent, Answer, Credential, Entry, Keep, KnownHosts, Offer, Passwords, Policy,
+    Question, Said, Secret, Session, Settings, Shell, Status, Times, Vault, Way, With,
 };
 use russh::keys::{
     Algorithm, PrivateKey, PublicKey,
@@ -61,7 +61,7 @@ impl Client {
                 },
                 vault: Vault::in_memory(),
                 way: Way::Any,
-                first: None,
+                credential: None,
             },
             folder,
             address: Address {
@@ -181,10 +181,7 @@ impl Talk {
     }
 
     fn says(&self, text: &str) {
-        self.session.answer(Answer::Secret {
-            secret: Secret::from(text.to_owned()),
-            remember: false,
-        });
+        self.session.answer(Answer::Secret(text.to_owned().into()));
     }
 
     fn password(&mut self) {
@@ -376,14 +373,8 @@ fn a_server_that_says_nothing_times_out() {
 
 #[test]
 fn a_secret_does_not_show_itself() {
-    let answer = Answer::Secret {
-        secret: Secret::from("hunter2".to_owned()),
-        remember: true,
-    };
-    assert_eq!(
-        format!("{answer:?}"),
-        "Secret { secret: Secret(…), remember: true }"
-    );
+    let answer = Answer::Secret(Secret::from("hunter2".to_owned()));
+    assert_eq!(format!("{answer:?}"), "Secret(Secret(…))");
 }
 
 // Keys, the agent and questions of the server.
@@ -724,12 +715,33 @@ fn count(server: &Server, what: &str) -> usize {
     offers.iter().filter(|one| one.starts_with(what)).count()
 }
 
+impl Client {
+    fn rules(&self, act: impl FnOnce(&mut Passwords)) {
+        self.settings.vault.change(act).unwrap();
+    }
+
+    fn by_policy(self, policy: Policy) -> Self {
+        self.rules(|rules| rules.policy = policy);
+        self
+    }
+}
+
 impl Talk {
-    fn remembers(&self, text: &str) {
-        self.session.answer(Answer::Secret {
-            secret: Secret::from(text.to_owned()),
-            remember: true,
-        });
+    /// What the user is asked to save.
+    fn offer(&self) -> Offer {
+        let start = Instant::now();
+        loop {
+            if let Ok(offer) = self.session.offers().try_recv() {
+                return offer;
+            }
+            assert!(start.elapsed() < PATIENCE, "no offer");
+            std::thread::sleep(ms(2));
+        }
+    }
+
+    fn offers_nothing(&self) {
+        std::thread::sleep(ms(50));
+        assert!(self.session.offers().try_recv().is_err());
     }
 }
 
@@ -748,14 +760,14 @@ fn a_remembered_password_needs_no_question() {
 #[test]
 fn only_a_password_that_was_right_is_remembered() {
     let server = Server::start(Rules::default());
-    let client = Client::friend_of(&server);
+    let client = Client::friend_of(&server).by_policy(Policy::Always);
     let entry = Entry::password(&client.address);
     let mut talk = client.connect();
     talk.question();
-    talk.remembers("wrong");
+    talk.says("wrong");
     assert_eq!(talk.question(), password(true));
     assert!(!is_kept(&client, &entry));
-    talk.remembers("right");
+    talk.says("right");
     talk.works();
     assert!(is_kept(&client, &entry));
     only_wants(&mut client.connect());
@@ -765,7 +777,9 @@ fn only_a_password_that_was_right_is_remembered() {
 fn nothing_is_remembered_without_a_wish() {
     let server = Server::start(Rules::default());
     let client = Client::friend_of(&server);
-    client.connect().password();
+    let mut talk = client.connect();
+    talk.password();
+    talk.offer();
     assert!(!is_kept(&client, &Entry::password(&client.address)));
 }
 
@@ -775,6 +789,13 @@ fn a_remembered_password_that_is_wrong_is_sent_once() {
     let client = Client::friend_of(&server);
     let entry = Entry::password(&client.address);
     for remember in [true, false] {
+        client.rules(|rules| {
+            rules.policy = if remember {
+                Policy::Always
+            } else {
+                Policy::Never
+            };
+        });
         keep(&client, &client.address, "old");
         let before = count(&server, "password");
         let mut talk = client.connect();
@@ -791,11 +812,7 @@ fn a_remembered_password_that_is_wrong_is_sent_once() {
         talk.session.reconnect();
         assert_eq!(talk.question(), was_kept);
         assert_eq!(count(&server, "password"), before + 1);
-        if remember {
-            talk.remembers("right");
-        } else {
-            talk.says("right");
-        }
+        talk.says("right");
         talk.works();
         assert_eq!(is_kept(&client, &entry), remember);
     }
@@ -851,13 +868,14 @@ fn a_server_that_hangs_up_does_not_get_it_again_and_again() {
 #[test]
 fn a_passphrase_is_remembered_for_its_key() {
     let server = Server::start(Rules::default());
-    let mut client = Client::friend_of(&server);
+    let mut client = Client::friend_of(&server).by_policy(Policy::Always);
+    client.rules(|rules| rules.saves_passphrases = true);
     let key = client.add_key(Algorithm::Ed25519, Some("open"));
     let file = client.settings.keys[0].clone();
     server.rule(|rules| rules.keys = vec![key.clone()]);
     let mut talk = client.connect();
     talk.question();
-    talk.remembers("open");
+    talk.says("open");
     talk.works();
     assert!(is_kept(&client, &Entry::Passphrase { file: file.clone() }));
     only_wants(&mut client.connect());
@@ -878,6 +896,7 @@ fn a_passphrase_is_remembered_for_its_key() {
         was_kept: true,
     };
     assert_eq!(talk.question(), was_kept);
+    client.rules(|rules| rules.saves_passphrases = false);
     talk.says("open");
     talk.works();
     assert!(!is_kept(&client, &entry));
@@ -890,12 +909,12 @@ fn a_password_asked_for_by_the_server_itself_is_remembered_too() {
         prompts: vec![("(me@web) Password: ", false, "right")],
         ..Rules::default()
     });
-    let client = Client::friend_of(&server);
+    let client = Client::friend_of(&server).by_policy(Policy::Always);
     let mut talk = client.connect();
     assert_eq!(talk.question(), password(false));
-    talk.remembers("wrong");
+    talk.says("wrong");
     assert_eq!(talk.question(), password(true));
-    talk.remembers("right");
+    talk.says("right");
     talk.works();
     only_wants(&mut client.connect());
     keep(&client, &client.address, "old");
@@ -927,19 +946,246 @@ fn other_questions_of_the_server_are_always_asked() {
     }
 }
 
+// Who signs in.
+
+fn asks_for_a_name(talk: &mut Talk) -> Vec<String> {
+    match talk.question() {
+        Question::User { names } => names,
+        question => panic!("{question:?}"),
+    }
+}
+
+/// Nobody has said who signs in.
+fn nameless(server: &Server) -> Client {
+    let mut client = Client::friend_of(server);
+    client.address.user = None;
+    client
+}
+
+fn is_me(talk: &mut Talk) {
+    talk.seen.clear();
+    talk.session.answer(Answer::User("me".to_owned()));
+}
+
 #[test]
-fn a_password_typed_before_is_used_once() {
+fn only_the_name_is_asked_for_when_its_password_is_known() {
+    let server = Server::start(Rules::default());
+    let client = nameless(&server);
+    let mut talk = client.connect();
+    assert_eq!(asks_for_a_name(&mut talk).len(), 1);
+    is_me(&mut talk);
+    talk.password();
+    let offer = talk.offer();
+    let port = server.port;
+    let entry = Entry::password(&format!("me@127.0.0.1:{port}").parse().unwrap());
+    assert_eq!((&offer.entry, offer.is_newer), (&entry, false));
+    offer.answer(Keep::Yes).unwrap();
+    // The next time.
+    let mut talk = client.connect();
+    assert_eq!(asks_for_a_name(&mut talk), ["me"]);
+    is_me(&mut talk);
+    only_wants(&mut talk);
+    talk.offers_nothing();
+    // A loss does not make somebody else of the user.
+    server.hang_up();
+    talk.lost();
+    only_wants(&mut talk);
+    // Another name has its own password.
+    let mut talk = client.connect();
+    asks_for_a_name(&mut talk);
+    talk.session.answer(Answer::User(" you ".to_owned()));
+    let question = Question::Password {
+        user: "you".to_owned(),
+        is_again: false,
+        was_kept: false,
+    };
+    assert_eq!(talk.question(), question);
+    // Whoever begins anew may be somebody else, or the same.
+    talk.session.answer(Answer::Cancel);
+    talk.until("the end", |status| *status == Status::Closed);
+    talk.session.reconnect();
+    assert_eq!(asks_for_a_name(&mut talk), ["you", "me"]);
+}
+
+#[test]
+fn never_is_never_for_this_server() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server);
+    let mut talk = client.connect();
+    talk.password();
+    talk.offer().answer(Keep::Never).unwrap();
+    let mut talk = client.connect();
+    talk.password();
+    talk.offers_nothing();
+    assert!(!is_kept(&client, &Entry::password(&client.address)));
+}
+
+#[test]
+fn not_now_asks_again_next_time_and_not_after_a_loss() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server);
+    let mut talk = client.connect();
+    talk.password();
+    talk.offer().answer(Keep::NotNow).unwrap();
+    server.hang_up();
+    talk.lost();
+    talk.password();
+    talk.offers_nothing();
+    let mut talk = client.connect();
+    talk.password();
+    talk.offer();
+}
+
+#[test]
+fn a_newer_password_takes_the_place_of_the_old_one() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server);
+    let entry = Entry::password(&client.address);
+    for keep_it in [Keep::NotNow, Keep::Yes] {
+        keep(&client, &client.address, "old");
+        let mut talk = client.connect();
+        talk.password();
+        let offer = talk.offer();
+        assert!(offer.is_newer);
+        offer.answer(keep_it).unwrap();
+        assert_eq!(is_kept(&client, &entry), keep_it == Keep::Yes);
+    }
+    only_wants(&mut client.connect());
+}
+
+#[test]
+fn passphrases_are_only_kept_on_wish() {
     let server = Server::start(Rules::default());
     let mut client = Client::friend_of(&server);
-    let entry = Entry::password(&client.address);
-    client.settings.first = Some(("wrong".to_owned().into(), true));
-    let mut talk = client.connect();
-    assert_eq!(talk.question(), password(true));
-    assert_eq!(count(&server, "password"), 1);
-    assert!(!is_kept(&client, &entry));
-    client.settings.first = Some(("right".to_owned().into(), true));
+    let key = client.add_key(Algorithm::Ed25519, Some("open"));
+    server.rule(|rules| rules.keys = vec![key]);
+    for wants in [false, true] {
+        client.rules(|rules| rules.saves_passphrases = wants);
+        let mut talk = client.connect();
+        talk.question();
+        talk.says("open");
+        talk.works();
+        if wants {
+            let entry = talk.offer().entry;
+            assert!(matches!(entry, Entry::Passphrase { .. }));
+        } else {
+            talk.offers_nothing();
+        }
+    }
+}
+
+// Credentials.
+
+/// Signs in with it, whatever the address says.
+fn with_credential(client: &mut Client, with: With, secret: Option<&str>) -> Credential {
+    let one = Credential::new("Work".to_owned(), "me".to_owned(), with);
+    client.rules(|rules| rules.put_credential(one.clone()));
+    if let Some(secret) = secret {
+        let secret = secret.to_owned().into();
+        let vault = &client.settings.vault;
+        vault.put(&Entry::Credential(one.id), &secret).unwrap();
+    }
+    client.settings.credential = Some(one.id);
+    client.address.user = None;
+    one
+}
+
+#[test]
+fn a_credential_signs_in_without_a_question() {
+    let server = Server::start(Rules::default());
+    let mut client = Client::friend_of(&server);
+    with_credential(&mut client, With::Password, Some("right"));
     only_wants(&mut client.connect());
-    assert!(is_kept(&client, &entry));
+    // It may also have a key.
+    let key = client.add_key(Algorithm::Ed25519, None);
+    let file = client.settings.keys.remove(0);
+    server.rule(|rules| (rules.keys, rules.password) = (vec![key], None));
+    with_credential(&mut client, With::Key(file), None);
+    only_wants(&mut client.connect());
+}
+
+#[test]
+fn a_changed_credential_counts_for_every_server_at_once() {
+    let servers = [(); 2].map(|()| Server::start(Rules::default()));
+    let mut client = Client::friend_of(&servers[0]);
+    client.meet(&servers[1]);
+    let one = with_credential(&mut client, With::Password, Some("right"));
+    let mut talks = [&servers[0], &servers[1]].map(|server| {
+        client.address.port = server.port;
+        let mut talk = client.connect();
+        only_wants(&mut talk);
+        talk
+    });
+    for (server, talk) in servers.iter().zip(&mut talks) {
+        server.rule(|rules| rules.password = Some("new".to_owned()));
+        server.hang_up();
+        talk.lost();
+        // The old one goes there only once.
+        let before = count(server, "password");
+        let question = talk.question();
+        assert!(matches!(
+            question,
+            Question::Password { was_kept: true, .. }
+        ));
+        assert_eq!(count(server, "password"), before + 1);
+        talk.session.answer(Answer::Cancel);
+        talk.until("the end", |status| *status == Status::Closed);
+    }
+    let vault = &client.settings.vault;
+    vault
+        .put(&Entry::Credential(one.id), &"new".to_owned().into())
+        .unwrap();
+    for talk in &mut talks {
+        talk.session.reconnect();
+        talk.seen.clear();
+        only_wants(talk);
+    }
+}
+
+#[test]
+fn a_credential_that_is_gone_leaves_the_usual_questions() {
+    let server = Server::start(Rules::default());
+    let mut client = Client::friend_of(&server);
+    client.settings.credential = Some(7);
+    client.connect().password();
+    client.address.user = None;
+    asks_for_a_name(&mut client.connect());
+}
+
+// The master password.
+
+#[test]
+fn a_locked_vault_asks_for_the_master_password() {
+    let server = Server::start(Rules::default());
+    let client = Client::friend_of(&server);
+    let vault = client.settings.vault.clone();
+    // Nothing is remembered yet, so nobody has to unlock anything.
+    vault.set_master(Some(&"master".to_owned().into())).unwrap();
+    vault.lock();
+    assert_eq!(client.connect().question(), password(false));
+    vault.unlock(&"master".to_owned().into()).unwrap();
+    keep(&client, &client.address, "right");
+    vault.lock();
+    let mut talk = client.connect();
+    assert_eq!(talk.question(), Question::Unlock { is_again: false });
+    talk.says("wrong");
+    assert_eq!(talk.question(), Question::Unlock { is_again: true });
+    talk.says("master");
+    talk.works();
+    vault.lock();
+    // Without it the server is still there.
+    let mut talk = client.connect();
+    talk.question();
+    talk.says("");
+    assert_eq!(talk.question(), password(false));
+    talk.says("right");
+    talk.works();
+    // Another tab has unlocked it.
+    let mut talk = client.connect();
+    talk.question();
+    vault.unlock(&"master".to_owned().into()).unwrap();
+    talk.says("");
+    talk.works();
 }
 
 // One way only.
@@ -1368,22 +1614,21 @@ fn a_password_refused_within_one_exchange_is_not_remembered() {
         asks_on: true,
         ..Rules::default()
     });
-    let client = Client::friend_of(&server);
-    let entry = Entry::password(&client.address);
+    let client = Client::friend_of(&server).by_policy(Policy::Always);
     let mut talk = client.connect();
     assert_eq!(talk.question(), password(false));
-    talk.remembers("wrong");
+    talk.says("wrong");
     assert_eq!(talk.question(), password(true));
     talk.says("right");
     talk.works();
-    assert!(!is_kept(&client, &entry));
+    only_wants(&mut client.connect());
     keep(&client, &client.address, "old");
     let mut talk = client.connect();
     assert!(matches!(
         talk.question(),
         Question::Password { was_kept: true, .. }
     ));
-    talk.remembers("right");
+    talk.says("right");
     talk.works();
     only_wants(&mut client.connect());
 }

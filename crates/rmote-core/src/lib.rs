@@ -25,6 +25,7 @@ pub use known_hosts::{Known, KnownHosts};
 pub use passwords::{AskMaster, Credential, Keeping, Passwords, Policy, With};
 pub use remote_path::{RemotePath, safe_name, shown};
 pub use secret::Secret;
+pub use secrets::{Keep, Offer};
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Status, Times};
 pub use shell::{Error, Program, Said, Shell, programs};
 pub use store::{Store, StoreError, Stored};

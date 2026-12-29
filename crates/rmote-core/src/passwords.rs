@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Entry, lock::Master, store::Stored};
+use crate::{Address, Entry, lock::Master, store::Stored};
 
 /// Whether a password that worked is remembered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +124,39 @@ impl Passwords {
 
     pub(crate) fn remove_credential(&mut self, id: u64) {
         self.credentials.retain(|one| one.id != id);
+    }
+
+    /// Who has a password for this server. The newest first.
+    pub fn names_at(&self, address: &Address) -> Vec<String> {
+        let entries = self.entries.iter().rev();
+        let names = entries.filter(|entry| entry.is_at(address));
+        let names = names.filter_map(|entry| match entry {
+            Entry::Password { user, .. } => Some(user.clone()),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    /// Whether what has just worked may be kept, before anybody is asked.
+    pub(crate) fn policy_for(&self, entry: &Entry) -> Policy {
+        let is_same_server = |never: &Entry| match (never, entry) {
+            (
+                Entry::Password { host, port, .. },
+                Entry::Password {
+                    host: other,
+                    port: other_port,
+                    ..
+                },
+            ) => (host, port) == (other, other_port),
+            _ => never == entry,
+        };
+        match entry {
+            Entry::Passphrase { .. } if !self.saves_passphrases => Policy::Never,
+            _ if self.policy == Policy::Ask && self.never.iter().any(is_same_server) => {
+                Policy::Never
+            }
+            _ => self.policy,
+        }
     }
 
     pub(crate) fn note(&mut self, entry: &Entry) {

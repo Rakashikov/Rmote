@@ -27,8 +27,8 @@ use tokio::{
 };
 
 use crate::{
-    Address, Error, FileError, Files, Known, KnownHosts, Said, Secret, Shell, Vault, Way, files,
-    remote,
+    Address, Credential, Error, FileError, Files, Known, KnownHosts, Offer, Said, Secret, Shell,
+    Vault, Way, With, files, remote,
     secrets::Secrets,
     transfers::{self, Transfers},
 };
@@ -49,8 +49,8 @@ pub struct Settings {
     pub times: Times,
     pub vault: Vault,
     pub way: Way,
-    /// A password that was typed before, and whether it shall be remembered. It is used once.
-    pub first: Option<(Secret, bool)>,
+    /// The number of the one in the vault to sign in with. It counts more than the way and the name.
+    pub credential: Option<u64>,
 }
 
 /// Who keeps the keys that are unlocked already.
@@ -98,7 +98,7 @@ impl Settings {
             times: Times::default(),
             vault: Vault::of_the_user(),
             way: Way::Any,
-            first: None,
+            credential: None,
         })
     }
 }
@@ -128,6 +128,16 @@ pub enum Status {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
+    /// Nobody has said who signs in.
+    User {
+        /// Those that are likely, and at least one. The first is the best guess.
+        names: Vec<String>,
+    },
+    /// The master password. An empty answer goes on without what is remembered, or says that the
+    /// vault is unlocked by now.
+    Unlock {
+        is_again: bool,
+    },
     NewKey {
         kind: String,
         fingerprint: String,
@@ -169,7 +179,8 @@ impl Question {
                 | Self::Passphrase {
                     is_again, was_kept, ..
                 } => (*is_again, *was_kept) = (false, false),
-                Self::Server { is_again, .. } => *is_again = false,
+                Self::Server { is_again, .. } | Self::Unlock { is_again } => *is_again = false,
+                Self::User { names } => names.clear(),
                 Self::NewKey { .. } | Self::ChangedKey { .. } => {}
             }
             question
@@ -187,11 +198,8 @@ pub struct Prompt {
 #[derive(Clone, Debug)]
 pub enum Answer {
     Trust,
-    Secret {
-        secret: Secret,
-        /// In the vault, if it is right.
-        remember: bool,
-    },
+    User(String),
+    Secret(Secret),
     Secrets(Vec<Secret>),
     Cancel,
 }
@@ -213,28 +221,34 @@ enum Order {
 }
 
 type Opened = (Shell, Receiver<Said>);
+/// How to sign in, and with which credential.
+type Ways = (Way, Option<u64>);
 
 /// Ends with everything in it when it is dropped.
 pub struct Session {
     orders: mpsc::UnboundedSender<Order>,
-    way: Arc<Mutex<Way>>,
+    way: Arc<Mutex<Ways>>,
+    offers: Receiver<Offer>,
     transfers: Transfers,
 }
 
 impl Session {
     /// Never waits. The status tells how it goes.
-    pub fn connect(address: Address, mut settings: Settings) -> (Self, Receiver<Status>) {
-        let way = Arc::new(Mutex::new(settings.way.clone()));
+    pub fn connect(address: Address, settings: Settings) -> (Self, Receiver<Status>) {
+        let way = Arc::new(Mutex::new((settings.way.clone(), settings.credential)));
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
-        let user = address.user_name();
+        let (offering, offers) = async_channel::unbounded();
         let transfers = Transfers::new(settings.times.connect, settings.times.files);
         match net() {
             Some(net) => {
                 let worker = Worker {
+                    user: address.user.clone().unwrap_or_default(),
                     address,
-                    user,
-                    secrets: Secrets::new(settings.vault.clone(), settings.first.take()),
+                    typed: None,
+                    last: None,
+                    credential: None,
+                    secrets: Secrets::new(settings.vault.clone(), offering),
                     all: (settings.keys.clone(), settings.agent.clone()),
                     way: way.clone(),
                     settings,
@@ -255,14 +269,20 @@ impl Session {
         let this = Self {
             orders,
             way,
+            offers,
             transfers,
         };
         (this, status)
     }
 
     /// From the next time on. What is there now stays.
-    pub fn sign_in_by(&self, way: Way) {
-        *self.way.lock().unwrap_or_else(PoisonError::into_inner) = way;
+    pub fn sign_in_by(&self, way: Way, credential: Option<u64>) {
+        *self.way.lock().unwrap_or_else(PoisonError::into_inner) = (way, credential);
+    }
+
+    /// What the user may want to remember. One listener gets each of them.
+    pub fn offers(&self) -> Receiver<Offer> {
+        self.offers.clone()
     }
 
     pub fn answer(&self, answer: Answer) {
@@ -343,7 +363,12 @@ pub(crate) struct Worker {
     pub(crate) user: String,
     pub(crate) settings: Settings,
     pub(crate) secrets: Secrets,
-    way: Arc<Mutex<Way>>,
+    /// Who signs in, if the user had to say it. Stays as long as the connection comes back.
+    pub(crate) typed: Option<String>,
+    /// The one before.
+    pub(crate) last: Option<String>,
+    pub(crate) credential: Option<Credential>,
+    way: Arc<Mutex<Ways>>,
     /// Every key and the agent, whether the way uses them or not.
     all: (Vec<PathBuf>, Agent),
     orders: mpsc::UnboundedReceiver<Order>,
@@ -388,10 +413,12 @@ impl Worker {
                     Some(next)
                 }
                 Stop::Failed(reason) | Stop::Refused(reason) => {
+                    self.begin_anew();
                     self.tell(Status::Refused { reason });
                     None
                 }
                 Stop::Closed => {
+                    self.begin_anew();
                     self.tell(Status::Closed);
                     None
                 }
@@ -400,6 +427,12 @@ impl Worker {
                 return;
             }
         }
+    }
+
+    /// The next attempt is a wish of the user.
+    fn begin_anew(&mut self) {
+        self.last = self.typed.take().or(self.last.take());
+        self.secrets.begin_anew();
     }
 
     pub(crate) fn tell(&self, status: Status) {
@@ -490,9 +523,32 @@ impl Worker {
     }
 
     /// Whoever wants only one of them gets only that.
-    fn choose_way(&mut self) {
-        let way = self.way.lock().unwrap_or_else(PoisonError::into_inner);
-        let way = way.clone();
+    async fn choose_way(&mut self) -> Result<(), Stop> {
+        let ways = {
+            let ways = self.way.lock().unwrap_or_else(PoisonError::into_inner);
+            ways.clone()
+        };
+        let (mut way, credential) = ways;
+        self.credential = match credential {
+            // Looked up every time: the user may have changed it.
+            Some(id) => {
+                let vault = self.settings.vault.clone();
+                let looking = aside(move || {
+                    let list = vault.rules().map_err(io::Error::other)?;
+                    Ok(list.credential(id).cloned())
+                });
+                self.unless_closed(looking).await?.ok().flatten()
+            }
+            None => None,
+        };
+        match &self.credential {
+            Some(Credential {
+                with: With::Key(file),
+                ..
+            }) => way = Way::Key(file.clone()),
+            Some(_) => way = Way::Password,
+            None => {}
+        }
         if way != self.settings.way {
             self.passed = 0;
             self.late = None;
@@ -507,11 +563,12 @@ impl Worker {
         self.settings.keys = keys;
         self.settings.agent = agent;
         self.settings.way = way;
+        Ok(())
     }
 
     async fn sign_on(&mut self) -> Result<(Server, oneshot::Receiver<Loss>), Stop> {
-        self.choose_way();
         self.tell(Status::Connecting);
+        self.choose_way().await?;
         let (mut server, mut lost) = self.open().await?;
         self.tell(Status::SigningIn);
         let result = self.sign_in(&mut server).await;

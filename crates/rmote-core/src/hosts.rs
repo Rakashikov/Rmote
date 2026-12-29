@@ -21,6 +21,9 @@ pub struct Host {
     pub folder: Option<String>,
     #[serde(default)]
     pub way: Way,
+    /// The number of the one that signs in, whatever the address and the way say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<u64>,
 }
 
 impl Host {
@@ -34,6 +37,7 @@ impl Host {
             address,
             folder: None,
             way: Way::default(),
+            credential: None,
         }
     }
 }

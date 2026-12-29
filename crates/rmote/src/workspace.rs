@@ -25,7 +25,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rmote_core::{
-    Address, Change, Host, Program, Question, Recent, Secret, Settings, Status, Store, Vault,
+    Address, Answer, AskMaster, Change, Entry, Host, Keep, Offer, Program, Question, Recent,
+    Settings, Status, Store, Vault, VaultError,
 };
 
 use crate::{
@@ -37,6 +38,7 @@ use crate::{
     controls::{self, Dot, dot},
     file_panel::{FilePanel, Leave},
     file_questions, host_dialog,
+    keeper::{self, Keeper},
     library::{Kept, Library, NotWritten},
     logo::logo,
     place::{Place, TabPlace, WindowPlace},
@@ -46,6 +48,7 @@ use crate::{
     terminal_view::TerminalView,
     theme,
     transfer_list::{Downloads, unfinished},
+    unlock,
     wire::wire,
 };
 
@@ -56,6 +59,7 @@ pub struct Workspace {
     /// Where to find servers and keys. `None` on a computer without a home folder.
     settings: Option<Settings>,
     library: Entity<Library>,
+    keeper: Entity<Keeper>,
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
     columns: Entity<ResizableState>,
@@ -143,7 +147,9 @@ impl Workspace {
         let (places, place) = (kept.places.clone(), kept.place.clone());
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let keys = settings.as_ref().map(|settings| settings.keys.clone());
-        let library = cx.new(|cx| Library::new(kept, vault.unwrap_or_else(Vault::in_memory), cx));
+        let vault = vault.unwrap_or_else(Vault::in_memory);
+        let keeper = cx.new(|cx| Keeper::new(vault.clone(), cx));
+        let library = cx.new(|cx| Library::new(kept, vault, cx));
         library
             .read(cx)
             .adopt_secrets(&keys.unwrap_or_default(), cx);
@@ -209,6 +215,9 @@ impl Workspace {
                 this.follow_the_list(&library, cx);
                 cx.notify();
             }),
+            cx.subscribe(&keeper, |this, _, _: &keeper::Changed, cx| {
+                this.share_the_vault(cx)
+            }),
             cx.subscribe_in(&library, window, |_, _, NotWritten(why), window, cx| {
                 window.push_notification(Notification::warning(why.clone()), cx);
             }),
@@ -218,6 +227,7 @@ impl Workspace {
             focus,
             settings,
             library,
+            keeper,
             sidebar,
             columns,
             file_columns,
@@ -243,7 +253,32 @@ impl Workspace {
         };
         this.restore(place, window, cx);
         this.focus_active(window, cx);
+        this.unlock_at_start(window, cx);
         this
+    }
+
+    fn unlock_at_start(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let looking = self.keeper.update(cx, |keeper, cx| {
+            let look = |vault: &Vault| {
+                let wants = vault.rules()?.ask_master == AskMaster::AtStart;
+                Ok(wants && vault.is_locked()?)
+            };
+            keeper.work(look, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if !matches!(looking.await, Ok(true)) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let view = cx.entity();
+                let then = move |_: bool, window: &mut Window, cx: &mut App| {
+                    view.update(cx, |this, cx| this.focus_active(window, cx));
+                };
+                let why = "Your saved passwords are behind your master password.";
+                unlock::ask(why, &this.keeper, then, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Servers wait for a click: nothing goes out by itself.
@@ -274,7 +309,7 @@ impl Workspace {
             }
             TabPlace::Address(address) => (address, None),
         };
-        let connection = self.connection_to(address, host, None, true, cx)?;
+        let connection = self.connection_to(address, host, true, cx)?;
         Some(Source::Server(connection))
     }
 
@@ -586,7 +621,7 @@ impl Workspace {
     pub fn connect(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
         let hosts = self.library.read(cx).hosts();
         let host = hosts.by_address(&address).cloned();
-        self.connect_to(address, host, None, window, cx);
+        self.connect_to(address, host, window, cx);
     }
 
     /// To its tab, or in a new one when there is none.
@@ -608,20 +643,18 @@ impl Workspace {
 
     fn connect_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.library.read(cx).hosts().host(id).cloned() {
-            self.connect_to(host.address.clone(), Some(host), None, window, cx);
+            self.connect_to(host.address.clone(), Some(host), window, cx);
         }
     }
 
-    /// `first` is a password that was typed already, and whether it shall be remembered.
     pub(crate) fn connect_to(
         &mut self,
         address: Address,
         host: Option<Host>,
-        first: Option<(Secret, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(connection) = self.connection_to(address, host, first, false, cx) else {
+        let Some(connection) = self.connection_to(address, host, false, cx) else {
             self.complaint = Some("Windows does not say where your home folder is".into());
             cx.notify();
             return;
@@ -636,14 +669,13 @@ impl Workspace {
         &self,
         address: Address,
         host: Option<Host>,
-        first: Option<(Secret, bool)>,
         is_asleep: bool,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Connection>> {
         let mut settings = self.settings.clone()?;
-        settings.first = first;
         if let Some(host) = &host {
             settings.way = host.way.clone();
+            settings.credential = host.credential;
         }
         let host = host.map(|host| (host.id, host.name));
         let connection = cx.new(|cx| {
@@ -696,6 +728,7 @@ impl Workspace {
                     |this, connection, _: &StatusChanged, window, cx| {
                         this.withdraw(connection, window, cx);
                         this.ask(window, cx);
+                        this.share_the_vault(cx);
                     },
                 ));
                 let mut others = self.tabs.iter();
@@ -754,8 +787,85 @@ impl Workspace {
             return;
         }
         let back = tab.view.focus_handle(cx);
-        let dialog = questions::ask(&connection, &question, back, window, cx);
+        let dialog = questions::ask(&connection, &question, &self.keeper, back, window, cx);
         self.asking = Some((connection, dialog));
+    }
+
+    pub fn keeper(&self) -> &Entity<Keeper> {
+        &self.keeper
+    }
+
+    /// One master password is enough for everything that waits for it.
+    fn share_the_vault(&self, cx: &mut Context<Self>) {
+        let waits = |connection: &Entity<Connection>, cx: &App| {
+            let question = connection.read(cx).question();
+            matches!(question, Some(Question::Unlock { .. }))
+        };
+        let connections = self.tabs.iter().filter_map(|tab| tab.connection(cx));
+        let waiting = connections.filter(|connection| waits(connection, cx));
+        let waiting: Vec<_> = waiting.cloned().collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let vault = self.keeper.read(cx).vault().clone();
+        let looking = cx.background_spawn(async move { vault.is_locked() });
+        cx.spawn(async move |_, cx| {
+            if !matches!(looking.await, Ok(false)) {
+                return;
+            }
+            cx.update(|cx| {
+                for connection in waiting {
+                    if waits(&connection, cx) {
+                        // Nothing to say: it is unlocked.
+                        let nothing = Answer::Secret(String::new().into());
+                        connection.update(cx, |connection, cx| connection.answer(nothing, cx));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The user has said what becomes of the password that worked.
+    fn keep(&mut self, keep: Keep, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_active(window, cx);
+        let connection = self.connection(cx).cloned();
+        let offer = connection.and_then(|connection| connection.update(cx, Connection::take_offer));
+        if let Some(offer) = offer {
+            self.settle(offer, keep, window, cx);
+        }
+    }
+
+    fn settle(&self, offer: Offer, keep: Keep, window: &mut Window, cx: &mut Context<Self>) {
+        let one = offer.clone();
+        let answering = self
+            .keeper
+            .update(cx, |keeper, cx| keeper.work(move |_| one.answer(keep), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let Err(error) = answering.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match error {
+                VaultError::Locked => {
+                    let (view, keeper) = (cx.entity(), this.keeper.clone());
+                    let then = move |is_open: bool, window: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| {
+                            if is_open {
+                                this.settle(offer.clone(), keep, window, cx);
+                            }
+                            this.focus_active(window, cx);
+                        });
+                    };
+                    let why = "RMote needs your master password to save this one.";
+                    unlock::ask(why, &keeper, then, window, cx);
+                }
+                error => {
+                    let why = format!("The password was not saved: {error}");
+                    window.push_notification(Notification::warning(why), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Its question was answered, or is another one now.
@@ -1141,6 +1251,53 @@ impl Workspace {
         Some(strip.into_any_element())
     }
 
+    /// Whether the password that has just worked shall be saved.
+    fn render_offer(&self, connection: &Connection, cx: &Context<Self>) -> Option<AnyElement> {
+        let offer = connection.offer()?;
+        let rules = self.keeper.read(cx).rules();
+        let (what, never) = match &offer.entry {
+            Entry::Password { user, .. } => (
+                format!("password for {user} on {}", connection.name()),
+                "Never for this server",
+            ),
+            Entry::Passphrase { file } => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                (format!("passphrase of {name}"), "Never for this key")
+            }
+            Entry::Credential(id) => {
+                let name = rules.credential(*id).map_or("", |one| &one.name);
+                (format!("password of {name}"), "Never")
+            }
+        };
+        let said = if offer.is_newer {
+            format!("Replace the saved {what}?")
+        } else {
+            format!("Save the {what}?")
+        };
+        let button = |id: &'static str, label: &'static str, keep: Keep| {
+            Button::new(id)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.keep(keep, window, cx)))
+        };
+        let colors = cx.theme();
+        let bar = h_flex()
+            .id("save offer")
+            .test_support()
+            .flex_none()
+            .h(theme::LOST_HEIGHT)
+            .pl(theme::TERMINAL_EDGE)
+            .pr(theme::TERMINAL_EDGE)
+            .gap_3()
+            .bg(colors.muted)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(div().flex_1().min_w_0().truncate().child(said))
+            .child(button("never save", never, Keep::Never).ghost())
+            .child(button("not now", "Not now", Keep::NotNow).ghost())
+            .child(button("save it", "Save", Keep::Yes).primary());
+        Some(bar.into_any_element())
+    }
+
     /// The connection is on its way back, but not without the user.
     fn render_waiting(
         &self,
@@ -1160,9 +1317,15 @@ impl Workspace {
                 "The server shows another key than before.",
                 "Look at the key",
             ),
-            Question::Password { .. } | Question::Passphrase { .. } | Question::Server { .. } => {
-                ("sign in", "The server asks who you are.", "Sign in")
-            }
+            Question::Unlock { .. } => (
+                "unlock",
+                "The password is behind your master password.",
+                "Unlock",
+            ),
+            Question::User { .. }
+            | Question::Password { .. }
+            | Question::Passphrase { .. }
+            | Question::Server { .. } => ("sign in", "The server asks who you are.", "Sign in"),
         };
         let (strip, title) = if was_there {
             ("connection lost", "Connection lost")
@@ -1232,6 +1395,7 @@ impl Workspace {
                 cx,
             ))
             .children(self.render_lost(tab, cx))
+            .children(self.render_offer(connection.read(cx), cx))
             .child(div().flex_1().min_h_0().child(tab.view.clone()))
             .into_any_element()
     }
@@ -1334,6 +1498,12 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .key_context(CONTEXT)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.keeper.update(cx, |keeper, cx| keeper.touch(cx));
+            }))
+            .capture_key_down(cx.listener(|this, _, _, cx| {
+                this.keeper.update(cx, |keeper, cx| keeper.touch(cx));
+            }))
             // Beside a tab it would take the keys with every click on the bars around it.
             .when(self.is_on_start(), |this| this.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {

@@ -10,7 +10,6 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Selectable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonGroup},
-        checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -19,7 +18,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Address, AddressError, Change, Host, Secret, Way};
+use rmote_core::{Address, AddressError, Change, Host, Way};
 
 use crate::{controls, theme, workspace::Workspace};
 
@@ -59,9 +58,7 @@ pub struct HostForm {
     port: Entity<InputState>,
     user: Entity<InputState>,
     key: Entity<InputState>,
-    password: Entity<InputState>,
     choice: Choice,
-    remember: bool,
     wrong: Option<(Field, SharedString)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -145,9 +142,8 @@ impl HostForm {
         let folder = field("None", folder.unwrap_or_default());
         let host = field("10.0.4.11", host);
         let port = field("22", port);
-        let user = field("As in Windows", user.unwrap_or_default());
+        let user = field("Asked for each time", user.unwrap_or_default());
         let key = field(r"C:\Users\me\.ssh\id_ed25519", key);
-        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let mut subscriptions =
             vec![
                 cx.subscribe_in(&host, window, |this, _, event, window, cx| {
@@ -172,9 +168,7 @@ impl HostForm {
             port,
             user,
             key,
-            password,
             choice,
-            remember: false,
             wrong: None,
             _subscriptions: subscriptions,
         }
@@ -284,11 +278,7 @@ impl HostForm {
         }
         host.folder = (!folder.is_empty()).then_some(folder);
         host.way = way;
-        let password = self.password.read(cx).value().to_string();
-        let first = (self.choice == Choice::Password && !password.is_empty())
-            .then(|| (Secret::from(password), self.remember));
-        self.password
-            .update(cx, |field, cx| field.set_value("", window, cx));
+        host.credential = self.before.as_ref().and_then(|before| before.credential);
         let before = self.before.take();
         let _ = self.workspace.update(cx, |workspace, cx| {
             workspace.library().clone().update(cx, |library, cx| {
@@ -300,7 +290,7 @@ impl HostForm {
                 }
             });
             if before.is_none() {
-                workspace.connect_to(host.address.clone(), Some(host), first, window, cx);
+                workspace.connect_to(host.address.clone(), Some(host), window, cx);
             } else {
                 workspace.focus_active(window, cx);
             }
@@ -412,30 +402,9 @@ impl HostForm {
                         ),
                 )
                 .child(faint(
-                    "RMote asks for the passphrase once and can keep it in Windows Credential \
-                     Manager.",
+                    "RMote asks for the passphrase when the server wants the key.",
                 )),
-            Choice::Password if self.before.is_some() => {
-                body.child(faint("RMote asks for the password when it connects."))
-            }
-            Choice::Password => body
-                .child(self.render_field(
-                    "host password",
-                    "Password",
-                    None,
-                    Input::new(&self.password).mask_toggle(),
-                    cx,
-                ))
-                .child(
-                    Checkbox::new("remember")
-                        .label("Remember in Windows Credential Manager")
-                        .checked(self.remember)
-                        .on_click(cx.listener(|this, is_on, _, cx| {
-                            this.remember = *is_on;
-                            cx.notify();
-                        })),
-                )
-                .child(faint("Leave it empty and RMote asks when it connects.")),
+            Choice::Password => body.child(faint("RMote asks for the password when it connects.")),
         }
     }
 }
