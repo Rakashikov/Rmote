@@ -13,12 +13,13 @@ use gpui_kit::{
         h_flex,
         input::Input,
         menu::{ContextMenuExt as _, PopupMenuItem},
+        tooltip::Tooltip,
         v_flex,
     },
     div, fill, point, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
-use rmote_core::Recent;
+use rmote_core::{Recent, Seen};
 
 use crate::{
     actions::{CloseStart, START},
@@ -27,6 +28,9 @@ use crate::{
     session_dialog, theme,
     workspace::{Workspace, now},
 };
+
+/// So many servers that need somebody are shown.
+const NEEDY: usize = 3;
 
 impl Workspace {
     pub(crate) fn render_start(
@@ -41,6 +45,7 @@ impl Workspace {
             .map(|(ix, recent)| self.render_recent(ix, recent, cx))
             .collect();
         let has_recent = !recent.is_empty();
+        let needy = self.render_needy(cx);
         let is_wide = window.viewport_size().width >= theme::CARDS_FROM;
         let heading = |text: &'static str| {
             div()
@@ -96,19 +101,26 @@ impl Workspace {
                         .children(recent),
                 )
             }))
+            .children(needy.map(|needy| {
+                v_flex()
+                    .id("needy")
+                    .test_support()
+                    .child(heading("Needs attention"))
+                    .child(needy)
+            }))
             .child(
                 v_flex()
                     .child(heading("On this computer"))
                     .child(self.render_quick(cx)),
             )
             .child(
-                div()
-                    .id("start facts")
-                    .test_support()
-                    .self_center()
+                v_flex()
+                    .items_center()
+                    .gap_3()
                     .text_size(theme::SMALL_TEXT)
                     .text_color(colors.muted_foreground)
-                    .child(self.facts(cx)),
+                    .child(div().id("start facts").test_support().child(self.facts(cx)))
+                    .child(render_keys(cx)),
             );
         div()
             .relative()
@@ -140,16 +152,94 @@ impl Workspace {
             .iter()
             .filter_map(|host| host.folder.as_ref())
             .collect();
-        let servers = match hosts.hosts().len() {
-            0 => return "Servers that you save stand in the list on the left".to_owned(),
-            1 => "1 server".to_owned(),
-            count => format!("{count} servers"),
+        let many = |count: usize, one: &str| match count {
+            1 => format!("1 {one}"),
+            count => format!("{count} {one}s"),
         };
-        match folders.len() {
-            0 => format!("{servers}. Ctrl+K finds them"),
-            1 => format!("{servers}, 1 folder. Ctrl+K finds them"),
-            count => format!("{servers}, {count} folders. Ctrl+K finds them"),
+        if hosts.hosts().is_empty() {
+            return "Servers that you save stand in the list on the left".to_owned();
         }
+        let mut facts = many(hosts.hosts().len(), "server");
+        if !folders.is_empty() {
+            facts = format!("{facts}, {}", many(folders.len(), "folder"));
+        }
+        let ids = hosts.hosts().iter().map(|host| host.id);
+        let works = ids.filter_map(|id| self.connection_of(id, cx));
+        match works.filter(|one| one.read(cx).works()).count() {
+            0 => facts,
+            count => format!("{facts}, {count} connected"),
+        }
+    }
+
+    /// The servers of the last visits that somebody should look after.
+    fn render_needy(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let colors = cx.theme();
+        let hosts = self.library().read(cx).hosts();
+        let needy = hosts
+            .recent()
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, recent)| {
+                let seen = recent.seen.as_ref()?;
+                let (first, rest) = seen.needs.split_first()?;
+                let id = recent.host.filter(|id| hosts.host(*id).is_some());
+                let name = id.and_then(|id| hosts.host(id));
+                let name =
+                    name.map_or_else(|| recent.address.host.clone(), |host| host.name.clone());
+                let text = match rest.len() {
+                    0 => first.clone(),
+                    more => format!("{first}, and {more} more"),
+                };
+                let color = if seen.is_urgent {
+                    colors.danger
+                } else {
+                    colors.warning
+                };
+                let target = recent.address.clone();
+                let all = SharedString::from(seen.needs.join("\n"));
+                Some(
+                    h_flex()
+                        .id(("needy", ix))
+                        .test_support()
+                        .h(theme::CONTROL_HEIGHT)
+                        .min_w_0()
+                        .px_3()
+                        .gap_3()
+                        .rounded(colors.radius)
+                        .cursor_pointer()
+                        .hover(|row| row.bg(colors.list_hover))
+                        .tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| match id {
+                            Some(id) => this.open_host(id, window, cx),
+                            None => this.connect(target.clone(), window, cx),
+                        }))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(theme::SMALL_ICON)
+                                .flex_none()
+                                .text_color(color),
+                        )
+                        .child(div().flex_none().font_medium().child(name))
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::SMALL_TEXT)
+                                .text_color(colors.muted_foreground)
+                                .child(ago(recent.at, now(), &TimeZone::system())),
+                        ),
+                )
+            });
+        let needy: Vec<_> = needy.take(NEEDY).collect();
+        (!needy.is_empty()).then(|| {
+            v_flex()
+                .py_1()
+                .rounded(colors.radius)
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.muted)
+                .children(needy)
+        })
     }
 
     fn render_quick(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -200,6 +290,17 @@ impl Workspace {
         let works = connection.is_some_and(|one| one.read(cx).works());
         let shape = connection.map_or(Dot::Hollow, |one| one.read(cx).dot());
         let icon = host.and_then(|host| kind_icon(&host.what));
+        let known = recent.seen.as_ref().map(state_of);
+        let folder = host.and_then(|host| host.folder.clone());
+        let known = known.filter(|known| !known.is_empty()).or(folder);
+        let known = known.unwrap_or_else(|| {
+            let known = if host.is_some() {
+                "No folder"
+            } else {
+                "Not in your list"
+            };
+            known.to_owned()
+        });
         h_flex()
             .id(("recent", ix))
             .test_support()
@@ -251,6 +352,15 @@ impl Workspace {
                             .text_size(theme::SMALL_TEXT)
                             .text_color(colors.muted_foreground)
                             .child(address),
+                    )
+                    .child(
+                        div()
+                            .id(("seen", ix))
+                            .test_support()
+                            .truncate()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .child(known),
                     ),
             )
             .child(
@@ -288,6 +398,46 @@ impl Workspace {
                 )
             })
     }
+}
+
+/// How a server was at the last visit, in one line.
+fn state_of(seen: &Seen) -> String {
+    let memory = seen.memory.map(|memory| format!("memory {memory}%"));
+    let disk = seen.disk.map(|disk| format!("disk {disk}%"));
+    let parts = [seen.system.clone(), memory, disk];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+/// The keys that help most here.
+fn render_keys(cx: &App) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let keys = [
+        ("Ctrl+K", "Find"),
+        ("Ctrl+N", "New server"),
+        ("Ctrl+Shift+T", "New tab"),
+        ("Ctrl+Shift+P", "Passwords"),
+        ("Ctrl+,", "Settings"),
+    ];
+    let keys = keys.map(|(keys, what)| {
+        h_flex()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_1p5()
+                    .rounded(colors.radius)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.muted)
+                    .child(keys),
+            )
+            .child(what)
+    });
+    h_flex()
+        .flex_wrap()
+        .justify_center()
+        .gap_x_4()
+        .gap_y_2()
+        .children(keys)
 }
 
 /// How much is seen of a dot that is so far from the middle, 1 being the end of the patch.

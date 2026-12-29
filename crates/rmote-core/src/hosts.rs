@@ -8,7 +8,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Address, Entry, Hop, Options, Route, Through, What, options::is_usual, store::Stored};
+use crate::{
+    Address, Entry, Hop, Options, Route, Seen, Through, What, options::is_usual, store::Stored,
+};
 
 /// So many servers are remembered as used last.
 const RECENT: usize = 8;
@@ -103,6 +105,9 @@ pub struct Recent {
     pub host: Option<u64>,
     /// Seconds since 1970.
     pub at: u64,
+    /// How it was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +177,8 @@ pub enum Change {
     /// The servers in it stay, without a folder.
     RemoveFolder(String),
     Used(Recent),
+    /// How the server of this address is. It was used before.
+    Saw(Address, Seen),
 }
 
 impl Hosts {
@@ -311,7 +318,17 @@ impl Hosts {
                     host.folder.take_if(|folder| *folder == name);
                 }
             }
-            Change::Used(recent) => {
+            Change::Saw(address, seen) => {
+                let mut recent = self.recent.iter_mut();
+                if let Some(recent) = recent.find(|recent| recent.address == address) {
+                    recent.seen = Some(seen);
+                }
+            }
+            Change::Used(mut recent) => {
+                // Until the server says it again.
+                let before = self.recent.iter().find(|one| one.address == recent.address);
+                let before = before.and_then(|before| before.seen.clone());
+                recent.seen = recent.seen.or(before);
                 self.recent.retain(|one| one.address != recent.address);
                 self.recent.insert(0, recent);
                 self.recent.truncate(RECENT);
@@ -325,7 +342,9 @@ impl Hosts {
     fn put(&mut self, mut host: Host) {
         host.folder = host.folder.and_then(|name| self.folder(&name));
         for recent in &mut self.recent {
-            if recent.host == Some(host.id) {
+            if recent.host == Some(host.id) && recent.address != host.address {
+                // That may be another machine.
+                recent.seen = None;
                 recent.address = host.address.clone();
             }
         }
@@ -509,10 +528,36 @@ mod tests {
                 address,
                 host: None,
                 at,
+                seen: None,
             }));
         }
         let ats: Vec<_> = hosts.recent().iter().map(|one| one.at).collect();
         assert_eq!(ats, [11, 10, 9, 8, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn how_a_server_was_is_remembered_until_it_is_another_one() {
+        let mut one = host("web", "me@web", None);
+        let mut hosts = with([one.clone()]);
+        let used = |at| {
+            Change::Used(Recent {
+                address: "me@web".parse().unwrap(),
+                host: Some(one.id),
+                at,
+                seen: None,
+            })
+        };
+        let seen = Seen {
+            disk: Some(92),
+            ..Seen::default()
+        };
+        hosts.apply(used(1));
+        hosts.apply(Change::Saw(one.address.clone(), seen.clone()));
+        hosts.apply(used(2));
+        assert_eq!(hosts.recent()[0].seen, Some(seen));
+        one.address = "me@elsewhere".parse().unwrap();
+        hosts.apply(Change::Put(one));
+        assert_eq!(hosts.recent()[0].seen, None);
     }
 
     #[test]
@@ -523,6 +568,7 @@ mod tests {
             address: one.address.clone(),
             host: Some(one.id),
             at: 1,
+            seen: None,
         }));
         one.address = "me@elsewhere".parse().unwrap();
         hosts.apply(Change::Put(one.clone()));
@@ -540,6 +586,7 @@ mod tests {
             address: "me@mail".parse().unwrap(),
             host: None,
             at: 1,
+            seen: None,
         }));
         let passphrase = |file: &str| Entry::Passphrase { file: file.into() };
         assert_eq!(

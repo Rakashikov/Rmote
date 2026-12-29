@@ -138,8 +138,8 @@ pub const START_WIDTH: Pixels = px(680.);
 pub const CARDS_FROM: Pixels = px(900.);
 /// Shells on the start page. The rest is in the list.
 pub const QUICK_MOST: usize = 4;
-pub const START_LOGO: Pixels = px(84.);
-pub const RECENT_HEIGHT: Pixels = px(56.);
+pub const START_LOGO: Pixels = px(64.);
+pub const RECENT_HEIGHT: Pixels = px(74.);
 pub const PORT_WIDTH: Pixels = px(116.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);

@@ -37,6 +37,11 @@ const BAR: usize = 12;
 /// A piece of a line and its colour. 0 is the usual one.
 type Piece = (u8, String);
 type Line = Vec<Piece>;
+/// The lower the number, the sooner it goes when the terminal has too few lines.
+type Ranked = (u8, Line);
+
+/// It is there however small the terminal is.
+const MUST: u8 = 9;
 
 fn piece(color: u8, text: impl Into<String>) -> Piece {
     // A name must not be able to say something to the terminal.
@@ -173,28 +178,29 @@ fn place(facts: &Facts) -> Vec<Line> {
     lines
 }
 
-fn state(health: &Health) -> Vec<Line> {
+fn state(health: &Health) -> Vec<Ranked> {
     let mut lines = Vec::new();
     let text = |text: &str| vec![piece(0, text)];
     if let Some(system) = &health.system {
-        lines.push(row("System", text(system)));
+        lines.push((8, row("System", text(system))));
     }
     if let Some(kernel) = &health.kernel {
-        lines.push(row("Kernel", text(kernel)));
+        lines.push((1, row("Kernel", text(kernel))));
     }
     if let Some(processor) = &health.processor {
-        let inside = health.machine.as_ref();
-        let inside = inside.map_or_else(String::new, |kind| format!(", inside {kind}"));
-        lines.push(row("Processor", text(&format!("{processor}{inside}"))));
+        lines.push((2, row("Processor", text(processor))));
+    }
+    if let Some(machine) = &health.machine {
+        lines.push((1, row("Inside", text(machine))));
     }
     if !health.addresses.is_empty() {
-        lines.push(row("Addresses", text(&some(&health.addresses, 3))));
+        lines.push((4, row("Addresses", text(&some(&health.addresses, 3)))));
     }
     if !health.ports.is_empty() {
-        lines.push(row("Open ports", text(&some(&health.ports, 8))));
+        lines.push((5, row("Open ports", text(&some(&health.ports, 8)))));
     }
     if let Some(clock) = &health.clock {
-        lines.push(row("Clock", text(clock)));
+        lines.push((2, row("Clock", text(clock))));
     }
     if let Some(up) = health.up {
         let users = match health.users {
@@ -202,12 +208,10 @@ fn state(health: &Health) -> Vec<Line> {
             Some(count @ 2..) => format!(", {count} users signed in"),
             _ => String::new(),
         };
-        lines.push(row("Up", text(&format!("{}{users}", time(up)))));
+        lines.push((7, row("Up", text(&format!("{}{users}", time(up))))));
     }
     if let Some([load, ..]) = health.load {
-        let processes = health.processes;
-        let processes = processes.map_or_else(String::new, |count| format!(", {count} processes"));
-        lines.push(match health.cores.filter(|cores| *cores > 0) {
+        let line = match health.cores.filter(|cores| *cores > 0) {
             Some(cores) => {
                 let share = f64::from(load) / f64::from(cores) * 100.;
                 #[allow(
@@ -217,61 +221,88 @@ fn state(health: &Health) -> Vec<Line> {
                 )]
                 let percent = share as u64;
                 let on = if cores == 1 { "core" } else { "cores" };
-                bar(
-                    "Load",
-                    percent,
-                    format!("{load:.2} on {cores} {on}{processes}"),
-                )
+                bar("Load", percent, format!("{load:.2} on {cores} {on}"))
             }
-            None => row("Load", text(&format!("{load:.2}{processes}"))),
-        });
+            None => row("Load", text(&format!("{load:.2}"))),
+        };
+        lines.push((8, line));
     }
-    lines.extend(health.memory.map(|memory| room("Memory", memory)));
-    lines.extend(health.swap.map(|swap| room("Swap", swap)));
+    // What is nearly full stays, the rest may go.
+    let rank = |room: &Room, calm: u8| if room.percent() >= 75 { MUST } else { calm };
+    if let Some(memory) = health.memory {
+        lines.push((MUST, room("Memory", memory)));
+    }
+    if let Some(swap) = health.swap {
+        lines.push((rank(&swap, 1), room("Swap", swap)));
+    }
     for (ix, disk) in health.disks.iter().take(3).enumerate() {
-        let label = if ix == 0 { "Disk" } else { "" };
-        let mut line = room(label, disk.room);
-        line.push(piece(QUIET, format!(" on {}", disk.place)));
-        lines.push(line);
+        let calm = if ix == 0 { MUST } else { 4 };
+        let label = format!("Disk {}", disk.place);
+        let label: String = label.chars().take(LABEL - 1).collect();
+        lines.push((rank(&disk.room, calm), room(&label, disk.room)));
     }
     lines
 }
 
 /// What works there, and who was there.
-fn life(health: &Health) -> Vec<Line> {
+fn life(health: &Health) -> Vec<Ranked> {
     let mut lines = Vec::new();
-    let mut tell = |label: &str, text: String| lines.push(row(label, vec![piece(0, text)]));
+    let mut tell =
+        |rank: u8, label: &str, text: String| lines.push((rank, row(label, vec![piece(0, text)])));
+    if let Some(count) = health.processes {
+        tell(1, "Processes", count.to_string());
+    }
     if !health.busy.is_empty() {
         let busy = health.busy.iter();
         let busy: Vec<_> = busy
             .map(|(name, share)| format!("{name} {share:.0}%"))
             .collect();
-        tell("Busiest", busy.join(", "));
+        tell(5, "Busiest", busy.join(", "));
     }
     if !health.heavy.is_empty() {
         let heavy = health.heavy.iter();
         let heavy: Vec<_> = heavy
             .map(|(name, took)| format!("{name} {}", size(*took)))
             .collect();
-        tell("Largest", heavy.join(", "));
+        tell(3, "Largest", heavy.join(", "));
     }
     match health.containers {
         None | Some(0) => {}
-        Some(1) => tell("Docker", "1 container runs".to_owned()),
-        Some(count) => tell("Docker", format!("{count} containers run")),
+        Some(1) => tell(4, "Docker", "1 container runs".to_owned()),
+        Some(count) => tell(4, "Docker", format!("{count} containers run")),
     }
     if let Some(last) = &health.last {
-        tell("Last time", last.clone());
+        tell(6, "Last time", last.clone());
     }
-    match health.wrong {
-        None | Some(0) => {}
-        Some(1) => tell("Refused", "1 wrong password since yesterday".to_owned()),
-        Some(count) => tell(
-            "Refused",
-            format!("{count} wrong passwords since yesterday"),
-        ),
-    }
+    let refused = match health.wrong {
+        None | Some(0) => return lines,
+        Some(1) => "1 wrong password since yesterday".to_owned(),
+        Some(count) => format!("{count} wrong passwords since yesterday"),
+    };
+    tell(6, "Refused", refused);
     lines
+}
+
+/// Lets go of what matters least until the rest can be seen at once, with the edges between the
+/// parts and the line of the shell.
+fn shorten(parts: &mut Vec<Vec<Ranked>>, lines: usize) {
+    loop {
+        parts.retain(|part| !part.is_empty());
+        let needed = parts.iter().map(|part| part.len() + 1).sum::<usize>() + 3;
+        let ranks = parts.iter().flatten().map(|(rank, _)| *rank);
+        let least = ranks.min().filter(|rank| *rank < MUST);
+        let Some(least) = least.filter(|_| needed > lines) else {
+            return;
+        };
+        let part = parts.iter_mut().rev().find_map(|part| {
+            let ix = part.iter().rposition(|(rank, _)| *rank == least)?;
+            Some((part, ix))
+        });
+        let Some((part, ix)) = part else {
+            return;
+        };
+        part.remove(ix);
+    }
 }
 
 /// The first ones, and how many more there are.
@@ -321,11 +352,12 @@ pub(crate) fn greeting(facts: &Facts, screen: Size) -> Vec<u8> {
     };
     let title = piece(STRONG, facts.name.clone());
     let version = concat!("RMote ", env!("CARGO_PKG_VERSION"));
-    let mut parts = vec![place(facts)];
+    let must = |lines: Vec<Line>| lines.into_iter().map(|line| (MUST, line)).collect();
+    let mut parts: Vec<Vec<Ranked>> = vec![must(place(facts))];
     if let Some(health) = &facts.health {
         parts.push(state(health));
         parts.push(life(health));
-        parts.push(needs(health, width_of_text));
+        parts.push(must(needs(health, width_of_text)));
     }
     let is_well = facts.health.as_ref().is_some_and(|health| {
         // Whoever told nothing may still need a lot.
@@ -333,15 +365,15 @@ pub(crate) fn greeting(facts: &Facts, screen: Size) -> Vec<u8> {
     });
     if is_well {
         let well = vec![piece(GREEN, "\u{2713} Nothing needs you")];
-        parts.extend([vec![well]]);
+        parts.push(must(vec![well]));
     }
-    parts.retain(|part| !part.is_empty());
+    shorten(&mut parts, usize::from(screen.lines));
     let needs_somebody = facts.health.as_ref().is_some_and(|it| !it.needs.is_empty());
     let last = parts.len().saturating_sub(1);
     let mut said = String::new();
     if !is_framed {
         said += &format!("{}\r\n", paint(&[title]));
-        for line in parts.into_iter().flatten() {
+        for (_, line) in parts.into_iter().flatten() {
             said += &format!("{}\r\n", paint(&fit(line, width_of_text)));
         }
         return (said + "\r\n").into_bytes();
@@ -375,7 +407,7 @@ pub(crate) fn greeting(facts: &Facts, screen: Size) -> Vec<u8> {
             let name = (ix == last && needs_somebody).then(|| piece(AMBER, "Needs attention"));
             said += &edge('\u{251c}', name, "", '\u{2524}');
         }
-        for line in part {
+        for (_, line) in part {
             let line = fit(line, width_of_text);
             let after = " ".repeat(inside.saturating_sub(2 + width(&line)));
             said += &format!("  {side}  {}{after}{side}\r\n", paint(&line));
@@ -399,7 +431,11 @@ mod tests {
 
     /// As it is read, without its colours.
     fn read(facts: &Facts, columns: u16) -> Vec<String> {
-        let screen = Size { columns, lines: 24 };
+        plain(facts, columns, 60)
+    }
+
+    fn plain(facts: &Facts, columns: u16, lines: u16) -> Vec<String> {
+        let screen = Size { columns, lines };
         let text = String::from_utf8(greeting(facts, screen)).unwrap();
         let mut plain = String::new();
         let mut is_color = false;
@@ -480,7 +516,7 @@ mod tests {
                 "12 days 4 h, 1 user signed in",
                 "0.64 on 4 cores",
                 "25%, 2.0 GB of 8.0 GB",
-                "53%, 30 GB of 57 GB on /",
+                "53%, 30 GB of 57 GB",
                 "Nothing needs you",
                 "Intel Xeon Silver 4310",
                 "Tue 29 Dec 15:17 +05",
@@ -516,6 +552,27 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Nothing needs you"), "{text}");
+    }
+
+    #[test]
+    fn it_fits_into_a_low_terminal_and_keeps_what_matters() {
+        let mut facts = facts("me@web");
+        facts.health = Some(Health {
+            needs: vec![Need {
+                is_urgent: true,
+                text: "The service nginx has failed".to_owned(),
+            }],
+            ..health()
+        });
+        let rows = plain(&facts, 80, 18);
+        // The shell needs the last one.
+        assert!(rows.len() < 18, "{rows:#?}");
+        let text = rows.join("\n");
+        for part in ["web-01", "Memory", "Disk /", "Ubuntu", "nginx has failed"] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        assert!(!text.contains("Kernel"), "{text}");
+        assert!(read(&facts, 80).join("\n").contains("Kernel"));
     }
 
     #[test]

@@ -187,7 +187,7 @@ impl Library {
     pub fn change(&mut self, change: Change, cx: &mut Context<Self>) {
         if let Some(problem) = &self.problem {
             // Nobody has to hear that a visit was not written down.
-            if !matches!(change, Change::Used(_)) {
+            if !matches!(change, Change::Used(_) | Change::Saw(..)) {
                 cx.emit(NotWritten(problem.clone()));
             }
             return;

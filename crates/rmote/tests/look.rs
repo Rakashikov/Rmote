@@ -5,7 +5,7 @@
 mod server;
 mod window;
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 use rmote_core::{Change, Through};
@@ -223,4 +223,27 @@ async fn a_folder_counts_what_was_found(cx: &mut TestAppContext) {
     assert_eq!(tally(cx), "2 of 2");
     window.fill("find host", "web", cx);
     assert_eq!(tally(cx), "1 of 1");
+}
+
+#[gpui_kit::test]
+async fn the_start_page_tells_how_a_server_was(cx: &mut TestAppContext) {
+    prepare(cx);
+    let mut before = Before::new();
+    before.server = Rc::new(server::Server::start(server::Rules {
+        health: Some(
+            "@system\nDebian 13\n@memory\nMemTotal: 100 kB\nMemAvailable: 60 kB\n@disks\n/dev/sda1 100 97 3 97% /\n",
+        ),
+        ..server::Rules::default()
+    }));
+    let host = before.host("web", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    visit(&window, host.id, cx);
+    window.keys("ctrl-shift-n", cx);
+    window.until_seen("needy", cx);
+    let recent = before.hosts().read().unwrap().recent()[0].clone();
+    let seen = recent.seen.unwrap();
+    assert_eq!((seen.memory, seen.disk), (Some(40), Some(97)));
+    let facts = window.view.read_with(cx, |view, cx| view.facts(cx));
+    assert_eq!(facts, "1 server, 1 connected");
 }

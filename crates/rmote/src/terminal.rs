@@ -10,7 +10,7 @@ use futures_lite::future::or;
 use gpui_kit::{
     App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Health, Program, RemotePath, Said, Scheme, Shell, TerminalOptions};
+use rmote_core::{Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, TerminalOptions};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
@@ -47,8 +47,8 @@ pub enum TerminalEvent {
     Title,
     /// It has ended, did not start, or was started again.
     State,
-    /// The server has given it a shell.
-    Arrived,
+    /// The server has given it a shell, and may have said how it is.
+    Arrived(Option<Seen>),
     Size,
     /// The program wants this in the clipboard.
     Copy(String),
@@ -410,9 +410,11 @@ impl Terminal {
                     return;
                 }
             };
+            let mut seen = None;
             if let Some((mut facts, looking)) = welcome {
                 // What the shell says meanwhile waits in its line.
                 facts.health = looking.await;
+                seen = facts.health.as_ref().map(Health::seen);
                 let greeted = this.update(cx, |this, _| {
                     let words = greeting(&facts, this.size());
                     this.screen.lock().feed(&words);
@@ -422,7 +424,7 @@ impl Terminal {
                 }
             }
             if is_server {
-                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Arrived));
+                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Arrived(seen)));
             }
             let shell = Arc::new(shell);
             let news = Arc::new(Mutex::new(News::default()));

@@ -1107,6 +1107,7 @@ impl Workspace {
                     address: connection.address().clone(),
                     host,
                     at: now(),
+                    seen: None,
                 };
                 library.update(cx, |library, cx| library.change(Change::Used(recent), cx));
             }
@@ -1245,7 +1246,16 @@ impl Workspace {
                 TerminalEvent::Trouble(why) => {
                     window.push_notification(Notification::warning(why.clone()), cx);
                 }
-                TerminalEvent::Copy(_) | TerminalEvent::Arrived => {}
+                TerminalEvent::Arrived(Some(seen)) => {
+                    let Source::Server(connection) = terminal.read(cx).source() else {
+                        return;
+                    };
+                    let address = connection.read(cx).address().clone();
+                    let saw = Change::Saw(address, seen.clone());
+                    this.library
+                        .update(cx, |library, cx| library.change(saw, cx));
+                }
+                TerminalEvent::Copy(_) | TerminalEvent::Arrived(None) => {}
             },
         ));
         self.tabs.push(Tab {

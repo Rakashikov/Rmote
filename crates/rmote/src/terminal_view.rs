@@ -69,7 +69,7 @@ impl TerminalView {
                 TerminalEvent::Copy(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 }
-                TerminalEvent::Arrived => {
+                TerminalEvent::Arrived(_) => {
                     this.arrival.begin(cx);
                     cx.notify();
                 }

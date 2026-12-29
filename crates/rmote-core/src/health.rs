@@ -9,6 +9,7 @@ use std::{
 };
 
 use russh::ChannelMsg;
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::session::Server;
@@ -86,6 +87,32 @@ pub struct Health {
     pub ports: Vec<u16>,
     /// The worst first.
     pub needs: Vec<Need>,
+}
+
+/// What is remembered of it until the next visit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Seen {
+    pub system: Option<String>,
+    /// In percent, as the disk that is the fullest.
+    pub memory: Option<u64>,
+    pub disk: Option<u64>,
+    /// The worst first.
+    pub needs: Vec<String>,
+    pub is_urgent: bool,
+}
+
+impl Health {
+    pub fn seen(&self) -> Seen {
+        let disks = self.disks.iter().map(|disk| disk.room.percent());
+        Seen {
+            system: self.system.clone(),
+            memory: self.memory.map(Room::percent),
+            disk: disks.max(),
+            needs: self.needs.iter().map(|need| need.text.clone()).collect(),
+            is_urgent: self.needs.iter().any(|need| need.is_urgent),
+        }
+    }
 }
 
 /// `None` when it runs no scripts, as a router, or says nothing.
