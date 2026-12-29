@@ -52,7 +52,7 @@ impl SessionForm {
             .child(self.field("note", "Note", None, Input::new(&fields.note), cx))
             .child(Self::tick(
                 "locks title",
-                "Programs cannot rename the tab",
+                "Do not show the titles that programs give the tab",
                 bookmark.locks_title,
                 locks,
                 cx,

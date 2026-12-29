@@ -1,15 +1,20 @@
 //! The window: its title bar, one tab for every shell, and the status bar.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashSet,
+    io,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle,
+    Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window, WindowBounds, WindowOptions,
     assets::IconName,
     component::{
-        ActiveTheme as _, StyledExt as _, TitleBar, WindowExt as _,
+        ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogId,
         h_flex,
@@ -32,7 +37,7 @@ use rmote_core::{
 use crate::{
     actions::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        Quit, ShowPalette, ToggleFiles,
+        Quit, ShowPalette, ShowPasswords, ToggleFiles,
     },
     connection::{Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
@@ -40,7 +45,9 @@ use crate::{
     file_questions,
     keeper::{self, Keeper},
     library::{Kept, Library, NotWritten},
+    local_files::LocalFiles,
     logo::logo,
+    passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
     questions, session_dialog,
     sidebar::{Folded, Sidebar, Wish},
@@ -62,7 +69,11 @@ pub struct Workspace {
     library: Entity<Library>,
     /// Servers that are open without being in the list.
     loose: Vec<Host>,
+    /// Those that the user knows to be lost.
+    lost: HashSet<EntityId>,
+    desktop: Option<PathBuf>,
     keeper: Entity<Keeper>,
+    passwords: Option<AnyWindowHandle>,
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
     columns: Entity<ResizableState>,
@@ -117,6 +128,9 @@ struct Tab {
     view: Entity<TerminalView>,
     /// The files of its server.
     files: Option<Entity<FilePanel>>,
+    /// Those of this computer. Only a tab without a terminal has them: it is never drawn, so no
+    /// shell begins.
+    local: Option<Entity<LocalFiles>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,6 +140,14 @@ impl Tab {
         let connection = self.connection(cx);
         self.system
             .or_else(|| connection.and_then(|one| one.read(cx).host()))
+    }
+
+    /// What has its keys.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.local {
+            Some(local) => local.focus_handle(cx),
+            None => self.view.focus_handle(cx),
+        }
     }
 
     fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
@@ -157,6 +179,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let (places, place) = (kept.places.clone(), kept.place.clone());
+        let kept_desktop = kept.desktop.clone();
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let keys = settings.as_ref().map(|settings| settings.keys.clone());
         let vault = vault.unwrap_or_else(Vault::in_memory);
@@ -218,7 +241,12 @@ impl Workspace {
             }),
             cx.observe_self(Self::remember_soon),
             // The window can go alone, or with the whole program.
-            cx.on_release(|this, cx| this.remember_now(cx)),
+            cx.on_release(|this, cx| {
+                this.remember_now(cx);
+                if let Some(there) = this.passwords {
+                    let _ = there.update(cx, |_, window, _| window.remove_window());
+                }
+            }),
             cx.on_app_quit(|this, cx| {
                 this.remember_now(cx);
                 async {}
@@ -240,7 +268,10 @@ impl Workspace {
             settings,
             library,
             loose: Vec::new(),
+            lost: HashSet::new(),
+            desktop: kept_desktop,
             keeper,
+            passwords: None,
             sidebar,
             columns,
             file_columns,
@@ -416,7 +447,35 @@ impl Workspace {
     }
 
     /// The window with everything that is remembered for signing in.
-    pub(crate) fn show_passwords(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    pub(crate) fn show_passwords(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(there) = self.passwords {
+            let raised = there.update(cx, |_, window, _| window.activate_window());
+            if raised.is_ok() {
+                return;
+            }
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, theme::passwords_size(), cx)),
+            window_min_size: Some(theme::window_least()),
+            ..TitleBar::window_options()
+        };
+        let (keeper, library) = (self.keeper.clone(), self.library.clone());
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            window.set_window_title("Passwords");
+            cx.new(|cx| PasswordsWindow::new(keeper, library, window, cx))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((there, _)) = opening.await {
+                let _ = this.update(cx, |this, _| this.passwords = Some(there));
+            }
+        })
+        .detach();
+    }
+
+    /// The window of the passwords, while there is one.
+    pub fn passwords(&self) -> Option<AnyWindowHandle> {
+        self.passwords
+    }
 
     pub fn library(&self) -> &Entity<Library> {
         &self.library
@@ -456,11 +515,15 @@ impl Workspace {
     fn files_in_sight(&self, cx: &App) -> Option<&Entity<FilePanel>> {
         let connection = self.connection(cx);
         let wants = connection.is_none_or(|one| one.read(cx).options().shows_files);
-        self.file_panel(cx).filter(|_| self.shows_files() && wants)
+        let is_beside = self.tabs.get(self.active)?.local.is_none();
+        self.file_panel(cx)
+            .filter(|_| is_beside && self.shows_files() && wants)
     }
 
     pub(crate) fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_panel(cx).is_none() {
+        let tab = self.tabs.get(self.active);
+        // Files are all that such a tab has.
+        if self.file_panel(cx).is_none() || tab.is_some_and(|tab| tab.local.is_some()) {
             return;
         }
         self.files_hidden = !self.files_hidden;
@@ -476,7 +539,7 @@ impl Workspace {
             let connection = tab.connection(cx);
             let wants = connection.is_some_and(|one| one.read(cx).options().shows_files);
             if let Some(panel) = tab.files.clone() {
-                let is_shown = self.shows_files() && wants;
+                let is_shown = tab.local.is_some() || (self.shows_files() && wants);
                 panel.update(cx, |panel, cx| panel.show(is_shown, window, cx));
             }
         }
@@ -498,6 +561,11 @@ impl Workspace {
                 }
                 _ => self.connect_host(*id, window, cx),
             },
+            Wish::Shortcut(id) => {
+                if let Some(host) = host(id, cx) {
+                    self.make_shortcut(&host, window, cx);
+                }
+            }
             Wish::Start(program) => self.open(program.clone(), window, cx),
             Wish::Add => self.add_host(window, cx),
             Wish::Edit(id) => {
@@ -514,6 +582,63 @@ impl Workspace {
                 sidebar_questions::rename_folder(name.clone(), &cx.entity(), window, cx);
             }
             Wish::Leave => self.focus_active(window, cx),
+        }
+    }
+
+    fn make_shortcut(&self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
+        let (folder, name, id) = (self.desktop.clone(), host.name.clone(), host.id);
+        let making = cx.background_executor().spawn(async move {
+            let unknown = || io::Error::other("Windows does not say where the desktop is");
+            let folder = folder.ok_or_else(unknown)?;
+            rmote_core::shortcut(&folder, &name, &std::env::current_exe()?, id)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let made = making.await;
+            let _ = cx.update(|window, cx| {
+                window.push_notification(
+                    match made {
+                        Ok(_) => Notification::success("The shortcut is on your desktop."),
+                        Err(error) => {
+                            Notification::warning(format!("There is no shortcut: {error}"))
+                        }
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// A shortcut has asked for it.
+    pub fn visit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library.read(cx).hosts().host(id).is_some() {
+            self.connect_host(id, window, cx);
+        } else {
+            let text = "The server of this shortcut is not in the list any more.";
+            window.push_notification(Notification::warning(text), cx);
+        }
+    }
+
+    /// Once for every loss, and only when the user looks elsewhere.
+    fn tell_of_loss(
+        &mut self,
+        connection: &Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, one) = (connection.entity_id(), connection.read(cx));
+        if one.works() {
+            self.lost.remove(&id);
+        }
+        if !one.is_lost() || !self.lost.insert(id) {
+            return;
+        }
+        let host = one.host().and_then(|id| self.host(id, cx));
+        let wants = host.is_some_and(|host| host.options.bookmark.tells_of_loss);
+        let in_sight = !self.is_start && self.connection(cx) == Some(connection);
+        if wants && !(in_sight && window.is_window_active()) {
+            let text = format!("{}: connection lost", one.name());
+            window.push_notification(Notification::warning(text).autohide(false), cx);
         }
     }
 
@@ -581,7 +706,7 @@ impl Workspace {
     /// The colour of the folder that the server is in.
     fn color_of(&self, connection: &Connection, cx: &App) -> Hsla {
         let hosts = self.library.read(cx).hosts();
-        let host = connection.host().and_then(|id| hosts.host(id));
+        let host = connection.host().and_then(|id| self.host(id, cx));
         theme::folder(host.and_then(|host| hosts.color(host)))
     }
 
@@ -834,6 +959,8 @@ impl Workspace {
             Source::Server(connection) => connection.read(cx).host(),
         };
         let host = id.and_then(|id| self.host(id, cx));
+        let is_sftp = host.is_some_and(|host| host.what == What::Sftp);
+        let mut local = None;
         let options = host.map(|host| host.options.terminal.clone());
         let system_name = host
             .filter(|_| system.is_some())
@@ -849,15 +976,20 @@ impl Workspace {
                     window,
                     |this, connection, _: &StatusChanged, window, cx| {
                         this.withdraw(connection, window, cx);
+                        this.tell_of_loss(connection, window, cx);
                         this.ask(window, cx);
                         this.share_the_vault(cx);
                     },
                 ));
                 let mut others = self.tabs.iter();
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
+                // Another tab on this server stays what it is, also when the list says something new.
+                let is_sftp = other.map_or(is_sftp, |tab| tab.local.is_some());
+                local = other.and_then(|tab| tab.local.clone());
                 let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
                     let wants = connection.read(cx).options().shows_files;
-                    let (connection, is_shown) = (connection.clone(), self.shows_files() && wants);
+                    let is_shown = is_sftp || (self.shows_files() && wants);
+                    let connection = connection.clone();
                     let downloads = self.downloads.clone();
                     cx.new(|cx| FilePanel::new(connection, downloads, is_shown, window, cx))
                 });
@@ -868,6 +1000,16 @@ impl Workspace {
                         this.focus_active(window, cx);
                     },
                 ));
+                if is_sftp && local.is_none() {
+                    let (server, folder) = (panel.clone(), self.downloads.read(cx).0.clone());
+                    let here = cx.new(|cx| LocalFiles::new(folder, server, window, cx));
+                    panel.update(cx, |panel, _| panel.beside = Some(here.downgrade()));
+                    local = Some(here);
+                }
+                if let Some(local) = &local {
+                    subscriptions.push(cx.observe(local, |_, _, cx| cx.notify()));
+                    subscriptions.push(cx.observe(&panel, |_, _, cx| cx.notify()));
+                }
                 files = Some(panel);
                 SharedString::default()
             }
@@ -892,6 +1034,7 @@ impl Workspace {
             terminal,
             view,
             files,
+            local,
             _subscriptions: subscriptions,
         });
     }
@@ -918,7 +1061,7 @@ impl Workspace {
             connection.update(cx, Connection::postpone);
             return;
         }
-        let back = tab.view.focus_handle(cx);
+        let back = tab.focus_handle(cx);
         let dialog = questions::ask(&connection, &question, &self.keeper, back, window, cx);
         self.asking = Some((connection, dialog));
     }
@@ -1168,7 +1311,7 @@ impl Workspace {
             return;
         }
         let focus = match self.tabs.get(self.active) {
-            Some(tab) if !self.is_start => tab.view.focus_handle(cx),
+            Some(tab) if !self.is_start => tab.focus_handle(cx),
             _ => self.address.focus_handle(cx),
         };
         if !focus.contains_focused(window, cx) {
@@ -1188,7 +1331,10 @@ impl Workspace {
         let is_active = ix == self.active && !self.is_on_start();
         let terminal = tab.terminal.read(cx);
         let connection = tab.connection(cx).map(|connection| connection.read(cx));
-        let is_full = *terminal.state() == State::Runs && connection.is_none_or(Connection::works);
+        let is_running = tab.local.is_some() || *terminal.state() == State::Runs;
+        let is_full = is_running && connection.is_none_or(Connection::works);
+        let host = tab.host(cx).and_then(|id| self.host(id, cx));
+        let own = host.and_then(|host| host.options.bookmark.color);
         let shape = match connection {
             _ if is_full => Dot::Full,
             Some(connection) if !connection.works() => connection.dot(),
@@ -1199,13 +1345,10 @@ impl Workspace {
             Some(connection) if connection.question().is_some() => colors.foreground,
             Some(connection) if connection.is_lost() => colors.danger,
             Some(connection) => self.color_of(connection, cx),
-            None => theme::this_computer(),
+            None => own.map_or_else(theme::this_computer, |own| theme::folder(Some(own))),
         };
         let name = connection.map_or_else(|| tab.name.clone(), Connection::name);
-        let title = terminal
-            .title()
-            .or_else(|| connection.map(|connection| connection.address().to_string().into()))
-            .unwrap_or_else(|| name.clone());
+        let title = self.hint(ix, cx);
         let view = cx.entity();
         h_flex()
             .id(("tab", ix))
@@ -1238,6 +1381,18 @@ impl Workspace {
                         .hover(|row| row.bg(colors.list_hover))
                 }
             })
+            // A colour of its own is seen on every tab.
+            .children(own.map(|own| {
+                div()
+                    .id(("tab colour", ix))
+                    .test_support()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(theme::MARK_WIDTH)
+                    .bg(theme::folder(Some(own)))
+            }))
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
             .on_mouse_down(
@@ -1269,6 +1424,26 @@ impl Workspace {
                     }),
                 )
             })
+    }
+
+    /// What a tab says of itself when the mouse stands on it.
+    pub fn hint(&self, ix: usize, cx: &App) -> SharedString {
+        let Some(tab) = self.tabs.get(ix) else {
+            return SharedString::default();
+        };
+        let host = tab.host(cx).and_then(|id| self.host(id, cx));
+        let bookmark = host.map(|host| &host.options.bookmark);
+        let is_locked = bookmark.is_some_and(|bookmark| bookmark.locks_title);
+        let title = tab.terminal.read(cx).title().filter(|_| !is_locked);
+        let address = || {
+            let connection = tab.connection(cx)?.read(cx);
+            Some(connection.address().to_string().into())
+        };
+        let title = title.or_else(address).unwrap_or_else(|| tab.name.clone());
+        match bookmark.map(|bookmark| bookmark.note.as_str()) {
+            Some(note) if !note.is_empty() => format!("{title}\n{note}").into(),
+            _ => title,
+        }
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1335,7 +1510,11 @@ impl Workspace {
     /// What happened to the connection, and what can be done about it.
     fn render_lost(&self, tab: &Tab, cx: &Context<Self>) -> Option<AnyElement> {
         let connection = tab.connection(cx)?;
-        let was_there = *tab.terminal.read(cx).state() == State::Lost;
+        let had_files = |files: &Entity<FilePanel>| files.read(cx).path().is_some();
+        let was_there = match (&tab.local, &tab.files) {
+            (Some(_), Some(files)) => had_files(files),
+            _ => *tab.terminal.read(cx).state() == State::Lost,
+        };
         let is_expected = connection.read(cx).is_expected();
         let (id, title, said, again) = match connection.read(cx).status() {
             Status::Asks { question, .. } if !is_expected => {
@@ -1528,8 +1707,65 @@ impl Workspace {
             ))
             .children(self.render_lost(tab, cx))
             .children(self.render_offer(connection.read(cx), cx))
-            .child(div().flex_1().min_h_0().child(tab.view.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .map(|middle| match (&tab.local, &tab.files) {
+                        (Some(local), Some(files)) => {
+                            middle.child(self.render_both(local, files, cx))
+                        }
+                        _ => middle.child(tab.view.clone()),
+                    }),
+            )
             .into_any_element()
+    }
+
+    /// This computer, the server, and what goes between them.
+    fn render_both(
+        &self,
+        local: &Entity<LocalFiles>,
+        files: &Entity<FilePanel>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let can_send = local.read(cx).can_send(cx);
+        let server = files.read(cx);
+        let has_picked = !server.picked().is_empty() && server.connection.read(cx).works();
+        let can_fetch = has_picked && local.read(cx).path().is_some();
+        let (from, to) = (local.clone(), files.clone());
+        h_flex()
+            .size_full()
+            .items_stretch()
+            .child(div().flex_1().min_w_0().child(local.clone()))
+            .child(
+                v_flex()
+                    .flex_none()
+                    .justify_center()
+                    .gap_2()
+                    .px_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        controls::icon("send")
+                            .icon(IconName::ArrowRight)
+                            .tooltip("Upload what is picked on this computer")
+                            .disabled(!can_send)
+                            .on_click(move |_, window, cx| {
+                                from.update(cx, |local, cx| local.send(window, cx));
+                            }),
+                    )
+                    .child(
+                        controls::icon("fetch")
+                            .icon(IconName::ArrowLeft)
+                            .tooltip("Download what is picked on the server")
+                            .disabled(!can_fetch)
+                            .on_click(move |_, window, cx| {
+                                to.update(cx, |files, cx| files.download(false, window, cx));
+                            }),
+                    ),
+            )
+            .child(div().flex_1().min_w_0().child(files.clone()))
     }
 
     /// What goes on everywhere.
@@ -1555,6 +1791,7 @@ impl Workspace {
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let said = match self.tabs.get(self.active) {
+            Some(tab) if !self.is_start && tab.local.is_some() => vec!["SFTP".into()],
             Some(tab) if !self.is_start => {
                 let size = tab.terminal.read(cx).size();
                 vec![
@@ -1643,6 +1880,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
                 this.show_start(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowPasswords, window, cx| {
+                this.show_passwords(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.add_host(window, cx);

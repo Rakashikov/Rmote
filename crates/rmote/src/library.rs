@@ -19,6 +19,8 @@ pub struct Kept {
     hosts: Result<Hosts, StoreError>,
     pub(crate) places: Option<Store<Place>>,
     pub place: Place,
+    /// Where shortcuts go. `None` when nobody knows.
+    pub desktop: Option<PathBuf>,
 }
 
 impl Kept {
@@ -32,7 +34,16 @@ impl Kept {
             places: Some(places),
             hosts: store.read(),
             store: Some(store),
+            desktop: None,
         }
+    }
+
+    /// For a window that a shortcut opens beside the usual one, which remembers its tabs itself.
+    #[must_use]
+    pub fn for_a_visit(mut self) -> Self {
+        self.place.tabs.clear();
+        self.places = None;
+        self
     }
 
     /// Nothing is there, and nothing will stay.
@@ -42,6 +53,7 @@ impl Kept {
             hosts: Ok(Hosts::default()),
             places: None,
             place: Place::default(),
+            desktop: None,
         }
     }
 

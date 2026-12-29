@@ -46,6 +46,8 @@ thiserror = "2.0.21"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
+# The question of Windows whether it is really the user, and where the desktop is. In the tree already.
+windows = { version = "0.62.2", features = ["Security_Credentials_UI", "Storage"] }
 # Passwords in the Credential Manager of Windows, without unsafe code of ours.
 keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }

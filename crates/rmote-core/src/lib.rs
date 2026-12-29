@@ -1,6 +1,7 @@
 //! Starts shells and talks to servers. No window, and nothing about what is on the screen.
 
 mod address;
+mod confirm;
 mod files;
 mod hosts;
 mod known_hosts;
@@ -14,6 +15,7 @@ mod secret;
 mod secrets;
 mod session;
 mod shell;
+mod shortcut;
 mod sign_in;
 mod store;
 mod transfer;
@@ -21,6 +23,7 @@ mod transfers;
 mod vault;
 
 pub use address::{Address, AddressError};
+pub use confirm::Confirmed;
 pub use files::{FileError, Files, Inside, Item, Kind};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};
@@ -34,6 +37,7 @@ pub use secret::Secret;
 pub use secrets::{Keep, Offer};
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Start, Status, Times};
 pub use shell::{Error, Program, Said, Shell, programs};
+pub use shortcut::{OPEN, desktop, shortcut};
 pub use store::{Store, StoreError, Stored};
 pub use transfer::{Clash, Clashing, Outcome, Progress, Side, download, upload};
 pub use transfers::{Direction, State, Transfer, Transfers};

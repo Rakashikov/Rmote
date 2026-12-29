@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    Address, Keeping, Passwords, Secret,
+    Address, Confirmed, Keeping, Passwords, Secret, confirm,
     lock::{Key, Master, is_sealed, new_key, seal, unseal},
     store::{Store, StoreError},
 };
@@ -31,6 +31,8 @@ struct Inner {
     list: List,
     /// While it is unlocked, with the number of the key.
     key: Mutex<Option<(u64, Key)>>,
+    /// What a user says who is not there. For tests.
+    answer: Mutex<Confirmed>,
 }
 
 /// What Windows does for us.
@@ -152,7 +154,21 @@ impl Vault {
             safe,
             list,
             key: Mutex::default(),
+            answer: Mutex::default(),
         }))
+    }
+
+    /// Whether it is the user who sits here. Waits for them.
+    pub fn confirm(&self, message: &str) -> Confirmed {
+        match self.0.safe {
+            Safe::Windows(_) => confirm::by_windows(message),
+            Safe::Memory(_) => *lock(&self.0.answer),
+        }
+    }
+
+    /// For tests, where Windows is not asked.
+    pub fn answer(&self, answer: Confirmed) {
+        *lock(&self.0.answer) = answer;
     }
 
     /// The rules and the list, as they are now.

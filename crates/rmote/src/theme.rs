@@ -268,6 +268,11 @@ pub fn window_least() -> Size<Pixels> {
     size(px(640.), px(400.))
 }
 
+/// The table of passwords needs room for four columns.
+pub fn passwords_size() -> Size<Pixels> {
+    size(px(860.), px(620.))
+}
+
 /// Where the window opens, and on which screen: where it was, if that screen is still there.
 pub fn window_bounds(place: Option<WindowPlace>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
     let known = place.and_then(|place| {

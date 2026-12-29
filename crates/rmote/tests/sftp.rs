@@ -1,0 +1,298 @@
+//! A tab with the files of both sides, how tabs look, and shortcuts.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a failed setup must fail the test"
+)]
+
+#[path = "../../rmote-core/tests/server/mod.rs"]
+mod server;
+mod window;
+
+use std::{fs, path::Path};
+
+use gpui_kit::{
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    TestAppContext, component::WindowExt as _, test::TestWindowExt as _,
+};
+use rmote_core::{Change, Color, Entry, Host, What};
+use server::sftp::Tree;
+use window::{Before, Fixture, prepare};
+
+/// A server that asks nothing.
+fn known(before: &Before, name: &str, change: impl FnOnce(&mut Host)) -> Host {
+    let mut host = before.host(name, None);
+    change(&mut host);
+    let secret = "right".to_owned().into();
+    before
+        .vault
+        .put(&Entry::password(&host.address), &secret)
+        .unwrap();
+    let put = Change::Put(host.clone());
+    before.hosts().change(|hosts| hosts.apply(put)).unwrap();
+    host
+}
+
+struct Both {
+    window: Fixture,
+    tree: Tree,
+    /// Of this computer.
+    here: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Both {
+    type Target = Fixture;
+
+    fn deref(&self) -> &Fixture {
+        &self.window
+    }
+}
+
+impl Both {
+    async fn open(cx: &mut TestAppContext) -> Self {
+        prepare(cx);
+        let here = tempfile::tempdir().unwrap();
+        fs::write(here.path().join("mine.txt"), "mine").unwrap();
+        fs::create_dir(here.path().join("folder")).unwrap();
+        fs::write(here.path().join("folder/deep.txt"), "deep").unwrap();
+        let tree = Tree::default();
+        tree.file("/home/me/theirs.txt", "theirs");
+        tree.file("/home/me/site/index.html", "1");
+        let before = Before::new();
+        before.server.rule(|rules| rules.files = Some(tree.clone()));
+        let host = known(&before, "files", |host| host.what = What::Sftp);
+        let window = before.open(cx).await;
+        window.meet();
+        window.click(("host", host.id), cx);
+        let this = Self { window, tree, here };
+        this.until_seen("file theirs.txt", cx);
+        this.go_here(this.here.path(), cx);
+        this.until_seen("here mine.txt", cx);
+        this
+    }
+
+    fn go_here(&self, path: &Path, cx: &mut TestAppContext) {
+        self.fill("path here", &path.display().to_string(), cx);
+        self.keys("enter", cx);
+    }
+
+    fn drag(&self, from: &'static str, to: &'static str, cx: &mut TestAppContext) {
+        let place = |id: &'static str, cx: &mut TestAppContext| {
+            self.in_window(cx, |window, _| window.find(id).bounds().center())
+        };
+        let (from, to) = (place(from, cx), place(to, cx));
+        let middle = from + (to - from) / 2.;
+        self.in_window(cx, |window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        for position in [middle, to, to] {
+            self.in_window(cx, |window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            });
+        }
+        self.in_window(cx, |window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn both_sides_are_in_sight_and_no_shell_begins(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    assert!(!window.sees("terminal", cx));
+    assert!(window.server.sizes().is_empty(), "a shell was opened");
+    // The usual button has nothing to hide here.
+    window.keys("ctrl-shift-e", cx);
+    assert!(window.sees("file theirs.txt", cx));
+}
+
+#[gpui_kit::test]
+async fn folders_and_disks_of_this_computer_open(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    window.in_window(cx, |window, cx| window.double_click("here folder", cx));
+    window.until_seen("here deep.txt", cx);
+    window.click("up here", cx);
+    window.until_seen("here mine.txt", cx);
+    window.click("disks", cx);
+    let disk = std::env::var("SystemDrive").unwrap();
+    let disk: &'static str = Box::leak(format!("here {disk}\\").into_boxed_str());
+    window.until_seen(disk, cx);
+    window.go_here(Path::new("C:\\no such folder"), cx);
+    window.until_seen("complaint here", cx);
+    // A half path would mean something else than the user thinks.
+    window.go_here(Path::new("C:"), cx);
+    window.until_seen("complaint here", cx);
+}
+
+#[gpui_kit::test]
+async fn the_arrows_send_and_fetch(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    window.click("here mine.txt", cx);
+    window.click("send", cx);
+    window.until_seen("file mine.txt", cx);
+    assert_eq!(window.tree.read("/home/me/mine.txt").unwrap(), b"mine");
+    window.click("file theirs.txt", cx);
+    window.click("fetch", cx);
+    // The list on this side sees it by itself.
+    window.until_seen("here theirs.txt", cx);
+    let text = fs::read_to_string(window.here.path().join("theirs.txt")).unwrap();
+    assert_eq!(text, "theirs");
+}
+
+#[gpui_kit::test]
+async fn files_are_dragged_to_both_sides(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    window.drag("here mine.txt", "file theirs.txt", cx);
+    window.until_seen("file mine.txt", cx);
+    // Into a folder.
+    window.drag("here folder", "file site", cx);
+    window.until("the folder", cx, |_| {
+        window.tree.read("/home/me/site/folder/deep.txt").is_some()
+    });
+    window.drag("file theirs.txt", "here mine.txt", cx);
+    window.until_seen("here theirs.txt", cx);
+    window.drag("file site", "here folder", cx);
+    window.until("the site", cx, |_| {
+        window.here.path().join("folder/site/index.html").exists()
+    });
+}
+
+#[gpui_kit::test]
+async fn it_comes_back_after_a_restart(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = known(&before, "files", |host| host.what = What::Sftp);
+    let window = before.open(cx).await;
+    window.meet();
+    window.click(("host", host.id), cx);
+    window.until("a sign-in", cx, |_| window.server.sign_ins() == 1);
+    window.let_time_pass(cx);
+    window.let_time_pass(cx);
+    let again = before.open(cx).await;
+    again.until_seen("files here", cx);
+    assert!(again.sees("not connected", cx));
+}
+
+/// Their text has no label that a test could find.
+fn notices(window: &Fixture, cx: &mut TestAppContext) -> usize {
+    window.in_window(cx, |window, cx| window.notifications(cx).len())
+}
+
+// How tabs look.
+
+#[gpui_kit::test]
+async fn a_tab_shows_its_colour_and_note_and_keeps_its_title(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let mut host = known(&before, "web-01", |host| {
+        host.options.bookmark.color = Some(Color::Rose);
+        host.options.bookmark.note = "careful".to_owned();
+    });
+    let window = before.open(cx).await;
+    window.meet();
+    window.click(("host", host.id), cx);
+    window.prompt(cx);
+    assert!(window.sees(("tab colour", 0_usize), cx));
+    let hint = |cx: &mut TestAppContext| {
+        window
+            .view
+            .read_with(cx, |view, cx| view.hint(0, cx).to_string())
+    };
+    let terminal = window.terminal(cx);
+    // The server sends back what is typed.
+    let title = b"\x1b]0;evil\x07".to_vec();
+    terminal.update(cx, |terminal, cx| terminal.send(title, cx));
+    window.until("the title", cx, |cx| hint(cx) == "evil\ncareful");
+    host.options.bookmark.locks_title = true;
+    window.change(Change::Put(host.clone()), cx);
+    assert_eq!(hint(cx), format!("{}\ncareful", host.address));
+}
+
+#[gpui_kit::test]
+async fn a_loss_is_told_once_and_only_on_wish(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = known(&before, "web-01", |host| {
+        host.options.bookmark.tells_of_loss = true;
+    });
+    let window = before.open(cx).await;
+    window.meet();
+    window.in_window(cx, |window, _| window.activate_window());
+    window.click(("host", host.id), cx);
+    window.prompt(cx);
+    // In sight the tab says it itself.
+    window.server.hang_up();
+    window.until_seen("connection lost", cx);
+    assert_eq!(notices(&window, cx), 0);
+    window.click("again", cx);
+    window.prompt(cx);
+    window.keys("ctrl-shift-n", cx);
+    window.server.hang_up();
+    window.until("the news", cx, |cx| notices(&window, cx) == 1);
+    window.let_time_pass(cx);
+    assert_eq!(notices(&window, cx), 1);
+}
+
+// Shortcuts.
+
+#[gpui_kit::test]
+async fn a_shortcut_is_made(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = before.host("web: 01", None);
+    let window = before.open(cx).await;
+    let desktop = before.files().join("../desktop");
+    window.right_click(("host", host.id), cx);
+    window.click_label("Create Desktop Shortcut", cx);
+    // There is no such folder yet, and it says so.
+    window.let_time_pass(cx);
+    assert!(!desktop.exists());
+    fs::create_dir_all(window.folder.path().join("desktop")).unwrap();
+    window.right_click(("host", host.id), cx);
+    window.click_label("Create Desktop Shortcut", cx);
+    let link = window.folder.path().join("desktop/web_ 01.lnk");
+    window.until("the shortcut", cx, |_| link.exists());
+}
+
+#[gpui_kit::test]
+async fn a_shortcut_opens_its_server(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = known(&before, "web-01", |_| {});
+    let window = before.open(cx).await;
+    window.meet();
+    let visit = |id: u64, cx: &mut TestAppContext| {
+        window.in_window(cx, |inner, cx| {
+            window.view.update(cx, |view, cx| view.visit(id, inner, cx));
+        });
+    };
+    visit(host.id + 1, cx);
+    assert_eq!(window.count(cx), 0);
+    assert_eq!(notices(&window, cx), 1);
+    visit(host.id, cx);
+    window.prompt(cx);
+}

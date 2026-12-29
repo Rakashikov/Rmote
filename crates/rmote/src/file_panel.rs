@@ -10,7 +10,7 @@ use gpui_kit::{
     ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement, Modifiers,
     MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window,
+    UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, h_flex,
@@ -34,7 +34,9 @@ use crate::{
         FileUp, FilesLeave,
     },
     connection::{Connection, StatusChanged},
-    controls, file_questions, theme,
+    controls, file_questions,
+    local_files::{Carried, Fetched, LocalFiles, load},
+    theme,
     transfer_list::{Asking, Downloads, Moved, wakes_for_drops},
     workspace::now,
 };
@@ -47,6 +49,8 @@ pub struct FilePanel {
     pub(crate) asking: Option<Asking>,
     /// The user closed these questions without an answer.
     pub(crate) postponed: HashSet<(u64, String)>,
+    /// The files of this computer beside it, where downloads go then.
+    pub(crate) beside: Option<WeakEntity<LocalFiles>>,
     field: Entity<InputState>,
     focus: FocusHandle,
     /// `None` until the first folder was read, or after the server has let go of it.
@@ -124,6 +128,7 @@ impl FilePanel {
             arrived: HashSet::new(),
             asking: None,
             postponed: HashSet::new(),
+            beside: None,
             field,
             focus: cx.focus_handle(),
             files: None,
@@ -616,6 +621,20 @@ impl FilePanel {
             }
             None => row,
         };
+        let row = match &self.path {
+            Some(path) if self.beside.is_some() => {
+                let from = if self.picked.contains(&ix) {
+                    self.picked_paths()
+                } else {
+                    vec![path.join(&item.name)]
+                };
+                row.on_drag(Fetched(from), |from, _, _, cx| {
+                    let count = from.0.len();
+                    cx.new(|_| load(count))
+                })
+            }
+            _ => row,
+        };
         // Two names may look the same, so the place tells them apart.
         div().id(("place", ix)).child(row).into_any_element()
     }
@@ -628,10 +647,16 @@ impl FilePanel {
         if !self.works(cx) || self.path.is_none() {
             return element;
         }
+        let into = folder.clone();
         element
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_active))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.upload(paths.paths().to_vec(), folder.clone(), window, cx);
+            }))
+            .drag_over::<Carried>(|style, _, _, cx| style.bg(cx.theme().list_active))
+            .on_drop(cx.listener(move |this, carried: &Carried, window, cx| {
+                cx.stop_propagation();
+                this.upload(carried.0.clone(), into.clone(), window, cx);
             }))
     }
 
@@ -709,6 +734,11 @@ pub fn bytes(count: u64) -> String {
 fn local(at: u64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
     let time = Timestamp::from_second(i64::try_from(at).ok()?).ok()?;
     Some(time.to_zoned_datetime(zone.clone()))
+}
+
+/// The day, in as few letters as possible.
+pub fn day_of(at: u64) -> String {
+    day(at, now(), &TimeZone::system())
 }
 
 fn day(at: u64, now: u64, zone: &TimeZone) -> String {

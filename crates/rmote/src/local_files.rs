@@ -1,0 +1,573 @@
+//! The files of this computer, beside those of a server.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs, io,
+    ops::Range,
+    os::windows::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon,
+        button::Button,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        scroll::Scrollbar,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    uniform_list,
+};
+use rmote_core::{Direction, RemotePath, State};
+
+use crate::{
+    actions::{
+        FILE_PATH, FILES, FileAll, FileDown, FileEnter, FileFirst, FileLast, FilePageDown,
+        FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileUp,
+    },
+    controls,
+    file_panel::{FilePanel, bytes, day_of},
+    theme,
+    transfer_list::Moved,
+};
+
+/// Files of this computer on their way to a server, under the mouse.
+#[derive(Clone)]
+pub struct Carried(pub Vec<PathBuf>);
+
+/// Files of a server on their way here.
+#[derive(Clone)]
+pub struct Fetched(pub Vec<RemotePath>);
+
+/// What hangs on the mouse.
+pub struct Load(pub SharedString);
+
+impl Render for Load {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme();
+        div()
+            .px_3()
+            .py_1()
+            .rounded(colors.radius)
+            .bg(colors.popover)
+            .border_1()
+            .border_color(colors.border)
+            .text_sm()
+            .child(self.0.clone())
+    }
+}
+
+/// How many there are, in words.
+pub fn load(count: usize) -> Load {
+    Load(match count {
+        1 => "1 item".into(),
+        count => format!("{count} items").into(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Item {
+    name: String,
+    path: PathBuf,
+    is_folder: bool,
+    size: u64,
+    modified: Option<u64>,
+}
+
+pub struct LocalFiles {
+    server: Entity<FilePanel>,
+    field: Entity<InputState>,
+    focus: FocusHandle,
+    /// `None` for the list of the disks.
+    path: Option<PathBuf>,
+    items: Vec<Item>,
+    picked: BTreeSet<usize>,
+    cursor: usize,
+    anchor: usize,
+    complaint: Option<SharedString>,
+    reading: Option<Task<()>>,
+    is_stale: bool,
+    /// Downloads that the list shows already.
+    arrived: HashSet<u64>,
+    scroll: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl LocalFiles {
+    /// Begins in `folder`, if it is there.
+    pub fn new(
+        folder: Option<PathBuf>,
+        server: Entity<FilePanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("This computer"));
+        let connection = server.read(cx).connection.clone();
+        let subscriptions = vec![
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let typed = this
+                        .field
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .trim_matches('"')
+                        .to_owned();
+                    let folder = (!typed.is_empty()).then(|| PathBuf::from(typed));
+                    this.go(folder, None, window, cx);
+                    this.focus.focus(window, cx);
+                }
+            }),
+            cx.subscribe_in(
+                &connection,
+                window,
+                |this, connection, _: &Moved, window, cx| {
+                    let transfers = connection.read(cx).transfers().iter();
+                    let arrived = transfers.filter(|one| {
+                        matches!(one.state, State::Done { .. }) && one.direction == Direction::Down
+                    });
+                    let arrived: HashSet<u64> = arrived.map(|one| one.id).collect();
+                    let is_news = arrived.iter().any(|id| !this.arrived.contains(id));
+                    this.arrived = arrived;
+                    if is_news {
+                        this.look_again(window, cx);
+                    }
+                },
+            ),
+        ];
+        let mut this = Self {
+            server,
+            field,
+            focus: cx.focus_handle(),
+            path: None,
+            items: Vec::new(),
+            picked: BTreeSet::new(),
+            cursor: 0,
+            anchor: 0,
+            complaint: None,
+            reading: None,
+            is_stale: false,
+            arrived: HashSet::new(),
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        this.go(folder.or_else(std::env::home_dir), None, window, cx);
+        this
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn picked(&self) -> Vec<PathBuf> {
+        let picked = self.picked.iter().filter_map(|ix| self.items.get(*ix));
+        picked.map(|item| item.path.clone()).collect()
+    }
+
+    /// The disk may be slow, or asleep: a newer wish does not wait for an older one.
+    fn go(
+        &mut self,
+        folder: Option<PathBuf>,
+        pick: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.complaint = None;
+        self.is_stale = false;
+        let wanted = folder.clone();
+        let looking = cx
+            .background_executor()
+            .spawn(async move { look(wanted.as_deref()) });
+        self.reading = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.reading = None;
+                match found {
+                    Ok(items) => this.arrive(folder, items, pick, window, cx),
+                    Err(error) => {
+                        let place = folder.unwrap_or_default();
+                        let text = format!("{} cannot be read: {error}", place.display());
+                        this.complaint = Some(text.into());
+                    }
+                }
+                if this.is_stale {
+                    this.look_again(window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading.is_some() {
+            self.is_stale = true;
+        } else {
+            self.go(self.path.clone(), None, window, cx);
+        }
+    }
+
+    fn arrive(
+        &mut self,
+        folder: Option<PathBuf>,
+        items: Vec<Item>,
+        pick: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_same = self.path == folder;
+        let names: HashSet<PathBuf> = match pick {
+            Some(path) => [path].into(),
+            None if is_same => self.picked().into_iter().collect(),
+            None => HashSet::new(),
+        };
+        let places = items.iter().enumerate();
+        self.picked = places
+            .filter(|(_, item)| names.contains(&item.path))
+            .map(|(ix, _)| ix)
+            .collect();
+        self.cursor = self.picked.first().copied().unwrap_or_default();
+        self.anchor = self.cursor;
+        self.items = items;
+        self.path = folder;
+        if !is_same {
+            self.scroll
+                .scroll_to_item(self.cursor, ScrollStrategy::Center);
+            let text = self.path.as_ref().map(|path| path.display().to_string());
+            self.field.update(cx, |field, cx| {
+                field.set_value(text.unwrap_or_default(), window, cx);
+            });
+        }
+    }
+
+    fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.path.clone() {
+            // Above a disk there are the others.
+            let parent = path.parent().map(Path::to_owned);
+            self.go(parent, Some(path), window, cx);
+        }
+        self.focus.focus(window, cx);
+    }
+
+    fn enter(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.items.get(ix).filter(|item| item.is_folder) {
+            self.go(Some(item.path.clone()), None, window, cx);
+        }
+    }
+
+    fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.cursor = ix;
+        if modifiers.shift {
+            self.picked = (self.anchor.min(ix)..=self.anchor.max(ix)).collect();
+        } else {
+            if !modifiers.secondary(cx) {
+                self.picked.clear();
+            }
+            if !self.picked.remove(&ix) {
+                self.picked.insert(ix);
+            }
+            self.anchor = ix;
+        }
+        cx.notify();
+    }
+
+    fn walk(&mut self, by: isize, is_range: bool, cx: &mut Context<Self>) {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        let to = if self.picked.is_empty() && matches!(by, 1 | -1) {
+            self.cursor
+        } else {
+            self.cursor.saturating_add_signed(by)
+        };
+        let to = to.min(last);
+        let held = Modifiers {
+            shift: is_range,
+            ..Modifiers::default()
+        };
+        self.picked.clear();
+        self.pick(to, held, cx);
+        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+    }
+
+    /// Whether something here can go to the server.
+    pub fn can_send(&self, cx: &App) -> bool {
+        let server = self.server.read(cx);
+        self.path.is_some()
+            && !self.picked.is_empty()
+            && server.path().is_some()
+            && server.connection.read(cx).works()
+    }
+
+    pub fn send(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_send(cx) {
+            let picked = self.picked();
+            self.server
+                .update(cx, |server, cx| server.upload(picked, None, window, cx));
+        }
+    }
+
+    fn fetch(&self, from: &Fetched, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        let connection = self.server.read(cx).connection.read(cx);
+        let folder = folder.or_else(|| self.path.clone());
+        if let (Some(folder), Some(queue)) = (folder, connection.queue()) {
+            queue.download(from.0.clone(), &folder);
+        }
+    }
+
+    fn render_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(item) = self.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme();
+        let is_picked = self.picked.contains(&ix);
+        let carried = if is_picked {
+            self.picked()
+        } else {
+            vec![item.path.clone()]
+        };
+        let note = || {
+            div()
+                .flex_none()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.muted_foreground)
+        };
+        let size = if item.is_folder {
+            String::new()
+        } else {
+            bytes(item.size)
+        };
+        let date = item.modified.map(day_of).unwrap_or_default();
+        let folder = item.is_folder.then(|| item.path.clone());
+        h_flex()
+            .id(SharedString::from(format!("here {}", item.name)))
+            .test_support()
+            .h(theme::ROW_HEIGHT)
+            .w_full()
+            .px_3()
+            .gap_2()
+            .when(is_picked, |row| row.bg(colors.list_active))
+            .hover(|row| row.bg(colors.list_hover))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 && !event.modifiers().modified() {
+                    this.enter(ix, window, cx);
+                } else {
+                    this.pick(ix, event.modifiers(), cx);
+                }
+            }))
+            // A disk as a whole goes nowhere.
+            .when(self.path.is_some(), |row| {
+                row.on_drag(Carried(carried), |carried, _, _, cx| {
+                    let count = carried.0.len();
+                    cx.new(|_| load(count))
+                })
+            })
+            .when_some(folder, |row, folder| {
+                row.drag_over::<Fetched>(|style, _, _, cx| style.bg(cx.theme().list_active))
+                    .on_drop(cx.listener(move |this, from: &Fetched, _, cx| {
+                        cx.stop_propagation();
+                        this.fetch(from, Some(folder.clone()), cx);
+                    }))
+            })
+            .child(
+                Icon::new(match (item.is_folder, &self.path) {
+                    (true, None) => IconName::HardDrive,
+                    (true, _) => IconName::Folder,
+                    _ => IconName::File,
+                })
+                .flex_none()
+                .text_color(if item.is_folder {
+                    colors.link
+                } else {
+                    colors.muted_foreground
+                }),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
+            .child(note().child(size))
+            .child(note().w(theme::DATE_WIDTH).text_right().child(date))
+            .into_any_element()
+    }
+
+    fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .key_context(FILE_PATH)
+            .flex_none()
+            .h(theme::SIDEBAR_HEADER)
+            .pl_1p5()
+            .pr_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                controls::icon("up here")
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Up one folder (Backspace)")
+                    .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
+            )
+            .child(
+                div()
+                    .id("path here")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(theme::SMALL_TEXT)
+                    .child(
+                        Input::new(&self.field)
+                            .aria_label("Folder on this computer")
+                            .bordered(false)
+                            .h(theme::SIDEBAR_FIELD),
+                    ),
+            )
+            .child(
+                Button::new("disks")
+                    .h(theme::SIDEBAR_FIELD)
+                    .label("Disks")
+                    .on_click(cx.listener(|this, _, window, cx| this.go(None, None, window, cx))),
+            )
+    }
+}
+
+impl Focusable for LocalFiles {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for LocalFiles {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme();
+        let rows = uniform_list(
+            "files here list",
+            self.items.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        let note = match (&self.reading, self.items.is_empty()) {
+            (_, false) => None,
+            (Some(_), true) => Some("Reading the folder…"),
+            (None, true) if self.complaint.is_none() => Some("This folder is empty."),
+            _ => None,
+        };
+        let page = theme::FILES_PAGE;
+        v_flex()
+            .id("files here")
+            .test_support()
+            .size_full()
+            .on_action(cx.listener(|this, _: &FileRefresh, window, cx| {
+                this.go(this.path.clone(), None, window, cx);
+            }))
+            .drag_over::<Fetched>(|style, _, _, cx| style.bg(cx.theme().list_hover))
+            .on_drop(cx.listener(|this, from: &Fetched, _, cx| this.fetch(from, None, cx)))
+            .child(self.render_path(cx))
+            .children(self.complaint.clone().map(|complaint| {
+                div()
+                    .id("complaint here")
+                    .test_support()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .text_color(colors.danger)
+                    .child(complaint)
+            }))
+            .children(note.map(|note| div().p_3().text_color(colors.muted_foreground).child(note)))
+            .child(
+                div()
+                    .key_context(FILES)
+                    .track_focus(&self.focus)
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .on_action(cx.listener(|this, _: &FileUp, _, cx| this.walk(-1, false, cx)))
+                    .on_action(cx.listener(|this, _: &FileDown, _, cx| this.walk(1, false, cx)))
+                    .on_action(cx.listener(|this, _: &FilePickUp, _, cx| this.walk(-1, true, cx)))
+                    .on_action(cx.listener(|this, _: &FilePickDown, _, cx| this.walk(1, true, cx)))
+                    .on_action(cx.listener(move |this, _: &FilePageUp, _, cx| {
+                        this.walk(-page, false, cx);
+                    }))
+                    .on_action(cx.listener(move |this, _: &FilePageDown, _, cx| {
+                        this.walk(page, false, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FileFirst, _, cx| {
+                        this.walk(isize::MIN, false, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FileLast, _, cx| {
+                        this.walk(isize::MAX, false, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FileAll, _, cx| {
+                        this.picked = (0..this.items.len()).collect();
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
+                        if let [ix] = this.picked.iter().copied().collect::<Vec<_>>()[..] {
+                            this.enter(ix, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &FileParent, window, cx| {
+                        this.go_up(window, cx);
+                    }))
+                    .child(rows)
+                    .child(Scrollbar::vertical(&self.scroll)),
+            )
+    }
+}
+
+/// Folders first. Without a folder it finds the disks.
+fn look(folder: Option<&Path>) -> io::Result<Vec<Item>> {
+    /// Windows keeps these from everybody: hidden, and its own.
+    const OWN: u32 = 0x2 | 0x4;
+    let Some(folder) = folder else {
+        let disks = ('A'..='Z').map(|letter| format!("{letter}:\\"));
+        let item = |name: String| Item {
+            path: PathBuf::from(&name),
+            name,
+            is_folder: true,
+            size: 0,
+            modified: None,
+        };
+        return Ok(disks
+            .filter(|disk| Path::new(disk).exists())
+            .map(item)
+            .collect());
+    };
+    // `C:` alone would be wherever the program is on that disk.
+    if !folder.is_absolute() {
+        return Err(io::Error::other("it is not a whole path"));
+    }
+    let mut items = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let Ok(about) = entry.metadata() else {
+            continue;
+        };
+        if about.file_attributes() & OWN == OWN {
+            continue;
+        }
+        let path = entry.path();
+        let modified = about.modified().ok();
+        let modified = modified.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        items.push(Item {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            // A link may lead to one.
+            is_folder: about.is_dir() || (about.is_symlink() && path.is_dir()),
+            path,
+            size: about.len(),
+            modified: modified.map(|since| since.as_secs()),
+        });
+    }
+    items.sort_by_cached_key(|item| (!item.is_folder, item.name.to_lowercase()));
+    Ok(items)
+}

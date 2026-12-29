@@ -165,7 +165,10 @@ impl FilePanel {
         if from.is_empty() {
             return;
         }
-        let known = self.downloads.read(cx).0.clone().filter(|_| !asks);
+        let beside = self.beside(cx);
+        let is_here = beside.is_some() && !asks;
+        let known = beside.or_else(|| self.downloads.read(cx).0.clone());
+        let known = known.filter(|_| !asks);
         cx.spawn_in(window, async move |this, cx| {
             // It may be on a disk that is gone, or slow.
             let looking = cx.background_executor().spawn(async move {
@@ -194,7 +197,7 @@ impl FilePanel {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if is_new && !asks {
+                if is_new && !asks && !is_here {
                     this.downloads.update(cx, |downloads, cx| {
                         downloads.0 = Some(folder.clone());
                         cx.notify();
@@ -209,9 +212,16 @@ impl FilePanel {
         .detach();
     }
 
+    /// The folder of this computer that is in sight beside this one.
+    fn beside(&self, cx: &App) -> Option<PathBuf> {
+        let beside = self.beside.as_ref()?.upgrade()?;
+        beside.read(cx).path().map(ToOwned::to_owned)
+    }
+
     pub(crate) fn render_buttons(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let is_ready = self.connection.read(cx).works() && self.path().is_some();
-        let folder = self.downloads.read(cx).0.as_ref();
+        let folder = self.beside(cx);
+        let folder = folder.as_ref().or(self.downloads.read(cx).0.as_ref());
         let whereto = match folder {
             Some(folder) => format!("Download to {}", folder.display()),
             None => "Download what is picked. RMote asks once where to".to_owned(),

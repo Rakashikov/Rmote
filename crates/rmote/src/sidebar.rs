@@ -37,6 +37,8 @@ const HERE: &str = "\0";
 /// What the user wants. The window does it.
 #[derive(Clone)]
 pub enum Wish {
+    /// On the desktop.
+    Shortcut(u64),
     Open(u64),
     OpenAnother(u64),
     Start(Program),
@@ -448,6 +450,7 @@ fn host_menu(menu: PopupMenu, view: &Entity<Sidebar>, host: &Host) -> PopupMenu 
         .item(wish(view, "Open in New Tab", Wish::OpenAnother(id)))
         .separator()
         .item(wish(view, "Edit…", Wish::Edit(id)))
+        .item(wish(view, "Create Desktop Shortcut", Wish::Shortcut(id)))
         .item(
             PopupMenuItem::new("Copy Address").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.clone()));

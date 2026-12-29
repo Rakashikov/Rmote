@@ -22,6 +22,7 @@ enum Act {
     Shell(Program),
     QuickConnect,
     NewConnection,
+    Passwords,
     Duplicate,
     Reconnect,
     Files,
@@ -121,6 +122,7 @@ impl Workspace {
         let commands = [
             ("Quick connect", Act::QuickConnect, true),
             ("New connection", Act::NewConnection, true),
+            ("Passwords", Act::Passwords, true),
             ("Duplicate tab", Act::Duplicate, has_tab),
             ("Reconnect", Act::Reconnect, is_remote),
             ("Show or hide files", Act::Files, is_remote),
@@ -161,6 +163,7 @@ fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpu
             Act::Host(id) => this.open_host(id, window, cx),
             Act::Shell(program) => this.open(program, window, cx),
             Act::QuickConnect => this.show_start(window, cx),
+            Act::Passwords => this.show_passwords(window, cx),
             Act::Duplicate => this.duplicate_active(window, cx),
             Act::Reconnect => this.reconnect_active(window, cx),
             Act::Files => this.toggle_files(window, cx),

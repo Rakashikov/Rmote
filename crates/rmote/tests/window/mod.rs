@@ -99,7 +99,9 @@ impl Before {
             route: Route::default(),
             compression: false,
         };
-        let kept = Kept::read(&self.files());
+        let mut kept = Kept::read(&self.files());
+        // Never the one of whoever runs the tests.
+        kept.desktop = Some(self.folder.path().join("desktop"));
         let (window, view) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -158,6 +160,17 @@ impl Fixture {
         KnownHosts::new(self.folder.path().join("known_hosts"))
             .remember("127.0.0.1", self.server.port, &self.server.key())
             .unwrap();
+    }
+
+    /// The same with another window of the program.
+    pub fn beside(&self, window: AnyWindowHandle) -> Self {
+        Self {
+            window,
+            view: self.view.clone(),
+            folder: self.folder.clone(),
+            server: self.server.clone(),
+            vault: self.vault.clone(),
+        }
     }
 
     pub fn in_window<T>(

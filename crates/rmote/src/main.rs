@@ -2,7 +2,7 @@
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
 use rmote::{actions, library::Kept, theme, workspace::Workspace};
-use rmote_core::Settings;
+use rmote_core::{OPEN, Settings};
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -15,20 +15,28 @@ fn main() {
         }))
         .init();
 
+    let visit = visit();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);
             actions::init(cx);
 
-            let reading = cx.background_executor().spawn(async {
+            let reading = cx.background_executor().spawn(async move {
                 let folder = Kept::folder_of_the_user();
-                folder.map_or_else(Kept::nowhere, |folder| Kept::read(&folder))
+                let kept = folder.map_or_else(Kept::nowhere, |folder| Kept::read(&folder));
+                let mut kept = if visit.is_some() {
+                    kept.for_a_visit()
+                } else {
+                    kept
+                };
+                kept.desktop = rmote_core::desktop();
+                kept
             });
             cx.spawn(async move |cx| {
                 let kept = reading.await;
-                let opening = cx.update(|cx| {
+                let opening = cx.update(move |cx| {
                     let (bounds, display_id) = theme::window_bounds(kept.place.window, cx);
                     let options = WindowOptions {
                         window_bounds: Some(bounds),
@@ -36,13 +44,16 @@ fn main() {
                         window_min_size: Some(theme::window_least()),
                         ..TitleBar::window_options()
                     };
-                    gpui_kit::open_window(options, cx, |window, cx| {
+                    gpui_kit::open_window(options, cx, move |window, cx| {
                         window.set_window_title("RMote");
                         cx.new(|cx| {
                             let settings = Settings::of_the_user();
                             let mut workspace =
                                 Workspace::with_settings(settings, kept, window, cx);
                             workspace.read_programs(cx);
+                            if let Some(id) = visit {
+                                workspace.visit(id, window, cx);
+                            }
                             workspace
                         })
                     })
@@ -51,6 +62,13 @@ fn main() {
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// The number of the server that a shortcut wants. One that is no number is nobody's.
+fn visit() -> Option<u64> {
+    let mut words = std::env::args().skip_while(|word| word != OPEN);
+    words.next()?;
+    Some(words.next()?.parse().unwrap_or_default())
 }
 
 /// The library for consoles looks for a `conpty.dll` in the current folder, too. RMote may be started

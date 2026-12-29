@@ -37,6 +37,7 @@ actions!(
         NewConnection,
         CloseStart,
         ShowPalette,
+        ShowPasswords,
         HostUp,
         HostDown,
         HostFold,
@@ -88,6 +89,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", ShowPalette, window),
         KeyBinding::new("ctrl-shift-k", ShowPalette, window),
+        KeyBinding::new("ctrl-shift-p", ShowPasswords, window),
         KeyBinding::new("ctrl-shift-t", NewTab, window),
         KeyBinding::new("ctrl-shift-n", QuickConnect, window),
         KeyBinding::new("escape", CloseStart, Some(START)),
@@ -138,6 +140,7 @@ fn menus() -> [Menu; 1] {
         MenuItem::action("Quick Connect", QuickConnect),
         MenuItem::action("New Connection…", NewConnection),
         MenuItem::action("Find Host or Command", ShowPalette),
+        MenuItem::action("Passwords…", ShowPasswords),
         MenuItem::separator(),
         MenuItem::action("Duplicate Tab", Duplicate),
         MenuItem::action("Close Tab", CloseTab),
