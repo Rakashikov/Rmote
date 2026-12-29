@@ -1,0 +1,444 @@
+//! The files of a server, in a channel of a connection that terminals use, too.
+
+use std::{cmp::Ordering, future::Future, sync::Arc, time::Duration};
+
+use russh_sftp::{
+    client::{Config, SftpSession, error::Error as SftpError},
+    protocol::{FileAttributes, FileType, StatusCode},
+};
+use thiserror::Error;
+use tokio::{task::JoinSet, time::timeout};
+
+use crate::{
+    RemotePath, remote,
+    session::{Aborted, Server, aside, net},
+};
+
+/// So long may one answer take. Some folders are on slow disks.
+const ANSWER: u64 = 30;
+/// Questions that wait for an answer at the same time.
+const AT_ONCE: usize = 32;
+/// Nobody waits until more than this is counted.
+const COUNTED: u64 = 100_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum FileError {
+    #[error("This server does not offer files")]
+    Unsupported,
+    #[error("The connection is lost")]
+    Lost,
+    #[error("It is not there any more")]
+    NotFound,
+    #[error("The server does not permit it")]
+    Denied,
+    #[error("There is something with this name already")]
+    Exists,
+    /// In the words of the server.
+    #[error("The server refuses: {0}")]
+    Refused(String),
+    /// On this computer, or on the way.
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<SftpError> for FileError {
+    fn from(error: SftpError) -> Self {
+        match error {
+            SftpError::Status(status) => match status.status_code {
+                StatusCode::NoSuchFile => Self::NotFound,
+                StatusCode::PermissionDenied => Self::Denied,
+                StatusCode::NoConnection | StatusCode::ConnectionLost => Self::Lost,
+                _ => Self::Refused(crate::shown(status.error_message.as_bytes())),
+            },
+            SftpError::Timeout => Self::Io("The server did not answer in time".to_owned()),
+            SftpError::Limited(reason) => Self::Refused(reason),
+            // The library says so when the channel is gone, or when nobody can use it any more.
+            SftpError::IO(_) | SftpError::UnexpectedPacket | SftpError::UnexpectedBehavior(_) => {
+                Self::Lost
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folder,
+    File,
+    Link,
+    Other,
+}
+
+/// Something in a folder of a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub name: Vec<u8>,
+    pub kind: Kind,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub modified: Option<u32>,
+    /// Only a link can say yes.
+    pub leads_to_folder: bool,
+}
+
+impl Item {
+    pub fn opens(&self) -> bool {
+        self.kind == Kind::Folder || self.leads_to_folder
+    }
+}
+
+/// What there is in several files and folders, themselves included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inside {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    /// `false` when it was too much to count.
+    pub is_all: bool,
+}
+
+/// Clones share the channel. It is closed with the last one. Every future can wait anywhere, and
+/// stops the work when it is dropped.
+#[derive(Clone)]
+pub struct Files {
+    sftp: Arc<SftpSession>,
+}
+
+impl Files {
+    pub fn home(&self) -> impl Future<Output = Result<RemotePath, FileError>> + Send + use<> {
+        self.find(&RemotePath::new("."))
+    }
+
+    /// Without links and dots. Relative to the home folder.
+    pub fn find(
+        &self,
+        path: &RemotePath,
+    ) -> impl Future<Output = Result<RemotePath, FileError>> + Send + use<> {
+        let (sftp, path) = (self.sftp.clone(), path.clone());
+        on_net(async move {
+            let found = sftp.canonicalize(path.as_bytes()).await?;
+            Ok(RemotePath::new(found.into_bytes()))
+        })
+    }
+
+    /// Folders first, and numbers in their order.
+    pub fn list(
+        &self,
+        folder: &RemotePath,
+    ) -> impl Future<Output = Result<Vec<Item>, FileError>> + Send + use<> {
+        let (sftp, folder) = (self.sftp.clone(), folder.clone());
+        on_net(async move {
+            let mut items = items(&sftp, &folder).await?;
+            let links = items.iter().enumerate();
+            let links = links.filter(|(_, item)| item.kind == Kind::Link);
+            let links: Vec<_> = links
+                .map(|(place, item)| (place, folder.join(&item.name)))
+                .collect();
+            let looks = links.into_iter().map(|(place, path)| {
+                let sftp = sftp.clone();
+                async move {
+                    // It may lead nowhere.
+                    let target = sftp.metadata(path.as_bytes()).await;
+                    let is_folder = target.is_ok_and(|target| kind(&target) == Kind::Folder);
+                    Ok((place, is_folder))
+                }
+            });
+            for (place, is_folder) in at_once(looks).await? {
+                items[place].leads_to_folder = is_folder;
+            }
+            let sorted = aside(move || {
+                items.sort_by_cached_key(|item| Key {
+                    is_behind: !item.opens(),
+                    text: String::from_utf8_lossy(&item.name).to_lowercase(),
+                    name: item.name.clone(),
+                });
+                Ok(items)
+            });
+            sorted
+                .await
+                .map_err(|error| FileError::Io(error.to_string()))
+        })
+    }
+
+    pub fn make_folder(
+        &self,
+        path: &RemotePath,
+    ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
+        let (sftp, path) = (self.sftp.clone(), path.clone());
+        on_net(async move { make_folder(&sftp, &path).await })
+    }
+
+    /// Never replaces anything.
+    pub fn rename(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+    ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
+        let (sftp, from, to) = (self.sftp.clone(), from.clone(), to.clone());
+        on_net(async move {
+            // Not every server refuses it by itself.
+            if is_there(&sftp, &to).await? {
+                return Err(FileError::Exists);
+            }
+            Ok(sftp.rename(from.as_bytes(), to.as_bytes()).await?)
+        })
+    }
+
+    /// Does not go where links lead.
+    pub fn count(
+        &self,
+        paths: Vec<RemotePath>,
+    ) -> impl Future<Output = Result<Inside, FileError>> + Send + use<> {
+        let sftp = self.sftp.clone();
+        on_net(async move {
+            let mut inside = Inside {
+                is_all: true,
+                ..Inside::default()
+            };
+            let mut folders = Vec::new();
+            for path in paths {
+                let item = sftp.symlink_metadata(path.as_bytes()).await?;
+                if !inside.add(kind(&item), item.len()) {
+                    return Ok(inside);
+                }
+                if kind(&item) == Kind::Folder {
+                    folders.push(path);
+                }
+            }
+            while let Some(folder) = folders.pop() {
+                for item in items(&sftp, &folder).await? {
+                    if !inside.add(item.kind, item.size) {
+                        return Ok(inside);
+                    }
+                    if item.kind == Kind::Folder {
+                        folders.push(folder.join(&item.name));
+                    }
+                }
+            }
+            Ok(inside)
+        })
+    }
+
+    /// With everything inside. Of a link only the link itself.
+    pub fn delete(
+        &self,
+        paths: Vec<RemotePath>,
+    ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
+        let sftp = self.sftp.clone();
+        on_net(async move {
+            for path in paths {
+                let item = sftp.symlink_metadata(path.as_bytes()).await?;
+                if kind(&item) == Kind::Folder {
+                    delete_folder(&sftp, path).await?;
+                } else {
+                    sftp.remove_file(path.as_bytes()).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Inside {
+    /// `false` when it is enough.
+    fn add(&mut self, kind: Kind, size: u64) -> bool {
+        if self.files + self.folders == COUNTED {
+            self.is_all = false;
+            return false;
+        }
+        match kind {
+            Kind::Folder => self.folders += 1,
+            Kind::File => {
+                self.files += 1;
+                self.bytes = self.bytes.saturating_add(size);
+            }
+            Kind::Link | Kind::Other => self.files += 1,
+        }
+        true
+    }
+}
+
+/// On the thread of the network, wherever somebody waits for it.
+async fn on_net<T: Send + 'static>(
+    work: impl Future<Output = Result<T, FileError>> + Send + 'static,
+) -> Result<T, FileError> {
+    let mut running = Aborted(net().ok_or(FileError::Lost)?.spawn(work));
+    let done = (&mut running.0).await;
+    done.unwrap_or_else(|error| Err(FileError::Io(error.to_string())))
+}
+
+/// Several at the same time, but not too many. Ends with the first failure.
+async fn at_once<T: Send + 'static>(
+    mut works: impl Iterator<Item = impl Future<Output = Result<T, FileError>> + Send + 'static>,
+) -> Result<Vec<T>, FileError> {
+    let (mut running, mut done) = (JoinSet::new(), Vec::new());
+    loop {
+        while running.len() < AT_ONCE
+            && let Some(work) = works.next()
+        {
+            running.spawn(work);
+        }
+        match running.join_next().await {
+            Some(Ok(result)) => done.push(result?),
+            Some(Err(error)) => return Err(FileError::Io(error.to_string())),
+            None => return Ok(done),
+        }
+    }
+}
+
+fn kind(item: &FileAttributes) -> Kind {
+    match item.file_type() {
+        FileType::Dir => Kind::Folder,
+        FileType::File => Kind::File,
+        FileType::Symlink => Kind::Link,
+        FileType::Other => Kind::Other,
+    }
+}
+
+async fn is_there(sftp: &SftpSession, path: &RemotePath) -> Result<bool, FileError> {
+    match sftp
+        .symlink_metadata(path.as_bytes())
+        .await
+        .map_err(FileError::from)
+    {
+        Ok(_) => Ok(true),
+        Err(FileError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileError> {
+    match sftp
+        .create_dir(path.as_bytes())
+        .await
+        .map_err(FileError::from)
+    {
+        // Servers do not say why.
+        Err(FileError::Refused(_)) if is_there(sftp, path).await? => Err(FileError::Exists),
+        made => made,
+    }
+}
+
+/// In the order of the server. A name with `/` would lead somewhere else.
+async fn items(sftp: &SftpSession, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
+    let entries = sftp.read_dir(folder.as_bytes()).await?;
+    let items = entries.map(|entry| {
+        let about = entry.metadata();
+        Item {
+            name: entry.file_name().into_bytes(),
+            kind: kind(&about),
+            size: about.len(),
+            modified: about.mtime,
+            leads_to_folder: false,
+        }
+    });
+    let is_name = |name: &[u8]| !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/');
+    Ok(items.filter(|item| is_name(&item.name)).collect())
+}
+
+async fn delete_folder(sftp: &Arc<SftpSession>, folder: RemotePath) -> Result<(), FileError> {
+    // A folder comes back when it is empty.
+    let mut folders = vec![(folder, false)];
+    while let Some((folder, is_empty)) = folders.pop() {
+        if is_empty {
+            sftp.remove_dir(folder.as_bytes()).await?;
+            continue;
+        }
+        let items = items(sftp, &folder).await?;
+        folders.push((folder.clone(), true));
+        let mut files = Vec::new();
+        for item in items {
+            let path = folder.join(&item.name);
+            match item.kind {
+                Kind::Folder => folders.push((path, false)),
+                Kind::File | Kind::Link | Kind::Other => files.push(path),
+            }
+        }
+        let removals = files.into_iter().map(|path| {
+            let sftp = sftp.clone();
+            async move { Ok(sftp.remove_file(path.as_bytes()).await?) }
+        });
+        at_once(removals).await?;
+    }
+    Ok(())
+}
+
+/// How people sort names.
+#[derive(PartialEq, Eq)]
+struct Key {
+    is_behind: bool,
+    text: String,
+    name: Vec<u8>,
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.is_behind.cmp(&other.is_behind))
+            .then_with(|| in_order(&self.text, &other.text))
+            .then_with(|| self.name.cmp(&other.name))
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// `file2` before `file10`.
+fn in_order(mut one: &str, mut other: &str) -> Ordering {
+    fn number(text: &str) -> (&str, &str) {
+        let end = text.find(|letter: char| !letter.is_ascii_digit());
+        let (digits, rest) = text.split_at(end.unwrap_or(text.len()));
+        (digits.trim_start_matches('0'), rest)
+    }
+    loop {
+        let (Some(a), Some(b)) = (one.chars().next(), other.chars().next()) else {
+            return one.len().cmp(&other.len());
+        };
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let ((a, one_rest), (b, other_rest)) = (number(one), number(other));
+            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+            if order.is_ne() {
+                return order;
+            }
+            (one, other) = (one_rest, other_rest);
+        } else if a == b {
+            (one, other) = (&one[a.len_utf8()..], &other[b.len_utf8()..]);
+        } else {
+            return a.cmp(&b);
+        }
+    }
+}
+
+pub async fn open(server: Arc<Server>, wait: Duration) -> Result<Files, FileError> {
+    let opening = async {
+        let mut channel = match server.channel_open_session().await {
+            Ok(channel) => channel,
+            Err(error @ russh::Error::ChannelOpenFailure(_)) => {
+                return Err(FileError::Refused(error.to_string()));
+            }
+            Err(_) => return Err(FileError::Lost),
+        };
+        let asked = channel.request_subsystem(true, "sftp").await;
+        asked.map_err(|_| FileError::Lost)?;
+        let confirmed = remote::confirmed(&mut channel).await;
+        if confirmed.map_err(|_| FileError::Lost)?.is_none() {
+            return Err(FileError::Unsupported);
+        }
+        let config = Config {
+            request_timeout_secs: ANSWER,
+            ..Config::default()
+        };
+        let sftp = SftpSession::new_with_config(channel.into_stream(), config).await;
+        // Some start a program that is not there, or that greets people first.
+        let sftp = sftp.map_err(|_| match server.is_closed() {
+            true => FileError::Lost,
+            false => FileError::Unsupported,
+        })?;
+        Ok(Files {
+            sftp: Arc::new(sftp),
+        })
+    };
+    let late = || FileError::Io("The server did not answer in time".to_owned());
+    timeout(wait, opening).await.unwrap_or_else(|_| Err(late()))
+}

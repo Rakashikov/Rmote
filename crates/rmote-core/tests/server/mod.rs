@@ -5,6 +5,8 @@
     reason = "every test uses a part of it, and a failed setup must fail the test"
 )]
 
+pub mod sftp;
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -44,6 +46,10 @@ pub struct Rules {
     pub hangs_up_on_passwords: bool,
     /// After a wrong answer the same question comes again at once.
     pub asks_on: bool,
+    /// Without them there is no SFTP.
+    pub files: Option<sftp::Tree>,
+    /// Never says whether there are files.
+    pub holds_files: bool,
 }
 
 impl Default for Rules {
@@ -58,6 +64,8 @@ impl Default for Rules {
             holds_shells: false,
             hangs_up_on_passwords: false,
             asks_on: false,
+            files: None,
+            holds_files: false,
         }
     }
 }
@@ -425,6 +433,25 @@ impl server::Handler for Guest {
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
             tokio::spawn(shell(channel, self.shared.clone()));
+        }
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.rules.holds_files {
+            return Ok(());
+        }
+        let Some(files) = self.rules.files.clone().filter(|_| name == "sftp") else {
+            return session.channel_failure(channel);
+        };
+        session.channel_success(channel)?;
+        if let Some(channel) = self.channels.remove(&channel) {
+            russh_sftp::server::run(channel.into_stream(), sftp::Desk::new(files)).await;
         }
         Ok(())
     }

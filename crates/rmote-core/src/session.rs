@@ -27,7 +27,8 @@ use tokio::{
 };
 
 use crate::{
-    Address, Error, Known, KnownHosts, Said, Secret, Shell, Vault, Way, remote, secrets::Secrets,
+    Address, Error, FileError, Files, Known, KnownHosts, Said, Secret, Shell, Vault, Way, files,
+    remote, secrets::Secrets,
 };
 
 /// Signs of life that may stay without an answer.
@@ -200,6 +201,10 @@ enum Order {
         lines: u16,
         opened: oneshot::Sender<Result<Opened, Error>>,
     },
+    /// The same.
+    Files {
+        opened: oneshot::Sender<Result<Files, FileError>>,
+    },
 }
 
 type Opened = (Shell, Receiver<Said>);
@@ -275,13 +280,20 @@ impl Session {
         async move { answer.await.unwrap_or(Err(Error::Lost)) }
     }
 
+    /// A look at the files of the server, without signing in once more. Only when it works.
+    pub fn files(&self) -> impl Future<Output = Result<Files, FileError>> + Send + use<> {
+        let (opened, answer) = oneshot::channel();
+        let _ = self.orders.send(Order::Files { opened });
+        async move { answer.await.unwrap_or(Err(FileError::Lost)) }
+    }
+
     pub fn close(&self) {
         let _ = self.orders.send(Order::Close);
     }
 }
 
 /// One thread for all servers. It never works long on anything.
-fn net() -> Option<&'static runtime::Handle> {
+pub(crate) fn net() -> Option<&'static runtime::Handle> {
     static NET: OnceLock<Option<runtime::Handle>> = OnceLock::new();
     NET.get_or_init(|| {
         let runtime = runtime::Builder::new_current_thread()
@@ -393,7 +405,7 @@ impl Worker {
                             self.tell(Status::Closed);
                         }
                     }
-                    Some(Order::Answer(_) | Order::Shell { .. }) => {}
+                    Some(Order::Answer(_) | Order::Shell { .. } | Order::Files { .. }) => {}
                 }
             }
         }
@@ -425,7 +437,7 @@ impl Worker {
                     return Err(Stop::Closed);
                 }
                 Some(Order::Answer(answer)) => return Ok(answer),
-                Some(Order::Reconnect | Order::Shell { .. }) => {}
+                Some(Order::Reconnect | Order::Shell { .. } | Order::Files { .. }) => {}
             }
         }
     }
@@ -620,6 +632,12 @@ impl Worker {
                             let _ = opened.send(open);
                         });
                     }
+                    Some(Order::Files { opened }) => {
+                        let (server, wait) = (server.clone(), self.settings.times.connect);
+                        tokio::spawn(async move {
+                            let _ = opened.send(files::open(server, wait).await);
+                        });
+                    }
                     Some(Order::Answer(_) | Order::Reconnect) => {}
                 }
             }
@@ -640,9 +658,9 @@ pub(crate) async fn aside<T: Send + 'static>(
         .unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 
-struct Aborted(JoinHandle<()>);
+pub(crate) struct Aborted<T>(pub(crate) JoinHandle<T>);
 
-impl Drop for Aborted {
+impl<T> Drop for Aborted<T> {
     fn drop(&mut self) {
         self.0.abort();
     }

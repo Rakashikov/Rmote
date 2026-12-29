@@ -30,6 +30,8 @@ hmac = "0.13"
 sha1 = "0.11"
 # SSH. Only what servers of today and of some years ago need, with the cryptography of ring.
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption", "hash-sha1", "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "kex-ecdh", "kex-mlkem", "kex-dh"] }
+# Files on servers. Names there are bytes, not text.
+russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 # Consoles of Windows for local shells, as plain bytes and without unsafe code of ours.
 portable-pty = "0.9.0"
 # Keys for tests. The version that russh uses.

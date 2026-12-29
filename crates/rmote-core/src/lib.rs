@@ -1,6 +1,7 @@
 //! Starts shells and talks to servers. No window, and nothing about what is on the screen.
 
 mod address;
+mod files;
 mod hosts;
 mod known_hosts;
 mod remote;
@@ -14,6 +15,7 @@ mod store;
 mod vault;
 
 pub use address::{Address, AddressError};
+pub use files::{FileError, Files, Inside, Item, Kind};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};
 pub use remote_path::{RemotePath, safe_name, shown};

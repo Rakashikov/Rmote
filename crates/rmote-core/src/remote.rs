@@ -83,7 +83,7 @@ pub async fn open(
 }
 
 /// What came before the shell, or `None` when there will be none.
-async fn confirmed(channel: &mut Channel<Msg>) -> Result<Option<Vec<Vec<u8>>>, Error> {
+pub async fn confirmed(channel: &mut Channel<Msg>) -> Result<Option<Vec<Vec<u8>>>, Error> {
     let mut early = Vec::new();
     loop {
         match channel.wait().await.ok_or(Error::Lost)? {
