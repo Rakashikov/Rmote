@@ -8,8 +8,9 @@ use std::{
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, WindowExt as _,
+        ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         dialog::{DialogFooter, DialogId},
@@ -17,15 +18,20 @@ use gpui_kit::{
         input::{Input, InputState},
         v_flex,
     },
-    div,
+    div, relative,
 };
 use rmote_core::{
-    Clash, Clashing, Direction, FileError, Files, Inside, Item, Kind, RemotePath, shown,
+    Clash, Clashing, Direction, FileError, Files, Inside, Item, Kind, RemotePath, Side, State,
+    Transfer, shown,
 };
 
 use crate::{
+    connection::Connection,
+    controls,
+    file_kind::FileKind,
     file_panel::{FilePanel, bytes, minute},
-    theme,
+    popup, theme,
+    transfer_list::{percent, said},
 };
 
 /// Why this is no name on a server.
@@ -170,6 +176,18 @@ pub fn delete(
         many => format!("Delete {} items?", many.len()),
     };
     let is_link = items.iter().all(|item| item.kind == Kind::Link);
+    let rows = items.iter().take(SHOWN).map(|item| {
+        let name = SharedString::from(shown(&item.name));
+        let (kind, size) = match item.kind {
+            Kind::Folder => (FileKind::Folder, String::new()),
+            Kind::Link => (FileKind::Other, "Link".to_owned()),
+            Kind::File | Kind::Other => (FileKind::of(&name), bytes(item.size)),
+        };
+        (kind, name, SharedString::from(size))
+    });
+    let rows: Vec<_> = rows.collect();
+    let more = items.len().saturating_sub(SHOWN);
+    let more = (more > 0).then(|| SharedString::from(format!("and {more} more")));
     let counting = files.count(paths.clone());
     let counted = Rc::new(RefCell::new(Counted(None)));
     let counting = has_folder.then(|| {
@@ -216,7 +234,22 @@ pub fn delete(
                 v_flex()
                     .id("delete these")
                     .test_support()
-                    .gap_2()
+                    .gap_3()
+                    .child(
+                        popup::card(cx)
+                            .children(rows.iter().map(|(kind, name, size)| {
+                                h_flex()
+                                    .gap_2()
+                                    .child(Icon::new(kind.icon()).text_color(kind.color(cx)))
+                                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(size.clone()),
+                                    )
+                            }))
+                            .children(more.clone()),
+                    )
                     .children(has_folder.then(|| line(counted.borrow().text())))
                     .child(div().text_color(cx.theme().muted_foreground).child(said)),
             )
@@ -266,14 +299,20 @@ pub fn clash(
     cx: &mut App,
 ) -> DialogId {
     let title = format!("{name} is there already");
-    let (old, new) = match direction {
-        Direction::Up => ("On the server", "From this computer"),
-        Direction::Down => ("On this computer", "From the server"),
+    let ((old, old_icon), (new, new_icon)) = {
+        let server = |label| (label, IconName::Server);
+        let here = |label| (label, IconName::Monitor);
+        match direction {
+            Direction::Up => (server("On the server now"), here("From this computer")),
+            Direction::Down => (here("Here now"), server("From the server")),
+        }
     };
-    let sides = [(old, clashing.old), (new, clashing.new)].map(|(label, side)| {
-        let date = side.modified.map(|at| minute(u64::from(at)));
-        (label, bytes(side.size), date.unwrap_or_default())
-    });
+    let kind = FileKind::of(name);
+    let notes = compared(clashing);
+    let sides = [
+        (old, old_icon, clashing.old, notes[0].clone()),
+        (new, new_icon, clashing.new, notes[1].clone()),
+    ];
     let for_all = Rc::new(Cell::new(false));
     let main = cx.focus_handle();
     let focus = main.clone();
@@ -288,19 +327,51 @@ pub fn clash(
     let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
         let (enter, escape) = (answer.clone(), answer.clone());
         let (ticked, all) = (for_all.clone(), for_all.clone());
-        let button = |id: &'static str, label: &'static str, clash: Clash| {
+        let button = |id: &'static str, icon, label, text: &'static str, clash: Clash| {
             let (answer, all) = (answer.clone(), for_all.clone());
-            Button::new(id)
-                .label(label)
-                .on_click(move |click, window, cx| {
-                    // The second half of a double click was for the question before.
-                    if click.click_count() > 1 {
-                        return;
-                    }
-                    window.close_dialog(cx);
-                    answer(Some(clash), all.get(), window, cx);
-                })
+            popup::choice(id, icon, label, text, cx).on_click(move |click, window, cx| {
+                // The second half of a double click was for the question before.
+                if click.click_count() > 1 {
+                    return;
+                }
+                window.close_dialog(cx);
+                answer(Some(clash), all.get(), window, cx);
+            })
         };
+        let colors = cx.theme();
+        let sides = sides.iter().map(|(label, icon, side, note)| {
+            let date = side.modified.map(|at| minute(u64::from(at)));
+            popup::card(cx)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(Icon::new(icon.clone()).size(theme::SMALL_ICON))
+                        .child(*label),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Icon::new(kind.icon()).text_color(kind.color(cx)))
+                        .child(div().font_semibold().child(bytes(side.size))),
+                )
+                .child(
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(date.unwrap_or_else(|| "Its date is not known".to_owned())),
+                )
+                .child(
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.link)
+                        .child(note.clone()),
+                )
+        });
+        let later = answer.clone();
         dialog
             .confirm()
             .width(theme::QUESTION_WIDTH)
@@ -309,38 +380,53 @@ pub fn clash(
                 v_flex()
                     .id("clash")
                     .test_support()
-                    .gap_2()
-                    .children(sides.iter().map(|(label, size, date)| {
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(*label),
-                            )
-                            .child(size.clone())
-                            .child(date.clone())
-                    }))
+                    .gap_3()
+                    .child(h_flex().items_stretch().gap_3().children(sides))
                     .child(
                         Checkbox::new("for all")
-                            .label("Do the same for the rest")
+                            .label("The same for the rest")
                             .checked(for_all.get())
                             .on_click(move |is_on, window, _| {
                                 ticked.set(*is_on);
                                 window.refresh();
                             }),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "clash both",
+                                    IconName::CopyPlus,
+                                    "Keep both",
+                                    "The new one gets a number in its name",
+                                    Clash::KeepBoth,
+                                )
+                                .track_focus(&main),
+                            )
+                            .child(button(
+                                "clash replace",
+                                IconName::Replace,
+                                "Replace",
+                                "The one that is there now is gone",
+                                Clash::Replace,
+                            ))
+                            .child(button(
+                                "clash skip",
+                                IconName::X,
+                                "Skip",
+                                "Nothing changes",
+                                Clash::Skip,
+                            )),
                     ),
             )
             .footer(
-                DialogFooter::new()
-                    .child(button("clash skip", "Skip", Clash::Skip))
-                    .child(button("clash replace", "Replace", Clash::Replace))
-                    .child(
-                        button("clash both", "Keep both", Clash::KeepBoth)
-                            .primary()
-                            .track_focus(&main),
-                    ),
+                DialogFooter::new().child(controls::action("clash later").label("Later").on_click(
+                    move |_, window, cx| {
+                        window.close_dialog(cx);
+                        later(None, false, window, cx);
+                    },
+                )),
             )
             .on_ok(move |_, window, cx| {
                 enter(Some(Clash::KeepBoth), all.get(), window, cx);
@@ -355,70 +441,167 @@ pub fn clash(
     id
 }
 
+/// Which of the two is newer or larger, in words. The first is the one that is there.
+fn compared(clashing: Clashing) -> [SharedString; 2] {
+    let Clashing { old, new } = clashing;
+    let words = |one: Side, other: Side| {
+        let newer = one.modified.zip(other.modified).is_some_and(|(a, b)| a > b);
+        match (newer, one.size > other.size) {
+            (true, true) => "Newer and larger",
+            (true, false) => "Newer",
+            (false, true) => "Larger",
+            (false, false) => "",
+        }
+    };
+    if old.size == new.size && old.modified == new.modified {
+        return ["Looks the same", "Looks the same"].map(SharedString::from);
+    }
+    [words(old, new), words(new, old)].map(SharedString::from)
+}
+
+/// What becomes of what would end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Now,
+    WhenDone,
+    Not,
+}
+
+/// So many files on their way are shown. The rest is a number.
+const SHOWN: usize = 3;
+
 /// Something goes to or from a server, and it would end now.
 pub fn stop(
-    count: usize,
-    then: impl Fn(bool, &mut Window, &mut App) + 'static,
+    connections: Vec<Entity<Connection>>,
+    then: impl Fn(Stop, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = match count {
-        0 => "Close this tab?".to_owned(),
-        1 => "1 transfer is still running.".to_owned(),
-        count => format!("{count} transfers are still running."),
-    };
     let then = Rc::new(then);
     let main = cx.focus_handle();
     let focus = main.clone();
     window.open_alert_dialog(cx, move |dialog, _, cx| {
-        let [enter, escape, yes, no] = [(); 4].map(|()| then.clone());
+        // They go on behind the question.
+        let transfers = connections
+            .iter()
+            .flat_map(|connection| connection.read(cx).transfers());
+        let running: Vec<_> = transfers.filter(|one| !one.state.is_over()).collect();
+        let count = running.len();
+        let title = match count {
+            0 => "Close this tab?".to_owned(),
+            1 => "A file is still on its way".to_owned(),
+            count => format!("{count} files are still on their way"),
+        };
+        let button = |button: Button, stop: Stop| {
+            let then = then.clone();
+            button.on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                then(stop, window, cx);
+            })
+        };
+        let colors = cx.theme();
+        let cards = running.iter().take(SHOWN).map(|one| on_its_way(one, cx));
+        let cards: Vec<_> = cards.collect();
+        let more = count.saturating_sub(SHOWN);
+        let more = (more > 0).then(|| format!("and {more} more"));
+        let (enter, escape) = (then.clone(), then.clone());
         dialog
             .confirm()
             .width(theme::QUESTION_WIDTH)
-            .title(title.clone())
+            .title(title)
             .child(
-                div()
+                v_flex()
                     .id("still running")
                     .test_support()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(match count {
-                        0 => "The connection works. Programs that run in this tab end with it.",
-                        _ => "Half a file is not kept. Files that would be replaced stay as they are.",
-                    }),
+                    .gap_2()
+                    .children(cards)
+                    .children(more)
+                    .child(div().text_color(colors.muted_foreground).child(if count == 0 {
+                        "The connection works. Programs that run in this tab end with it."
+                    } else {
+                        "If you stop now, half a file is not kept. Files that would be replaced \
+                         stay as they are."
+                    })),
             )
             .footer(
                 DialogFooter::new()
-                    .child(
-                        Button::new("stop and close")
-                            .danger()
-                            .outline()
-                            .label(if count == 0 { "Close" } else { "Stop and close" })
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                yes(true, window, cx);
-                            }),
-                    )
-                    .child(
+                    .child(button(
+                        Button::new("stop and close").danger().outline().label(if count == 0 {
+                            "Close"
+                        } else {
+                            "Stop and close"
+                        }),
+                        Stop::Now,
+                    ))
+                    .children((count > 0).then(|| {
+                        let when = Button::new("close when done").label("Close when done");
+                        button(when, Stop::WhenDone)
+                    }))
+                    .child(button(
                         Button::new("keep running")
                             .primary()
                             .track_focus(&main)
-                            .label("Keep running")
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                no(false, window, cx);
-                            }),
-                    ),
+                            .label(if count == 0 { "Keep it open" } else { "Keep going" }),
+                        Stop::Not,
+                    )),
             )
             .on_ok(move |_, window, cx| {
-                enter(false, window, cx);
+                enter(Stop::Not, window, cx);
                 true
             })
             .on_cancel(move |_, window, cx| {
-                escape(false, window, cx);
+                escape(Stop::Not, window, cx);
                 true
             })
     });
     window.defer(cx, move |window, cx| focus.focus(window, cx));
+}
+
+fn on_its_way(one: &Transfer, cx: &App) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let kind = FileKind::of(&one.name);
+    let (done, total) = match one.state {
+        State::Runs { done, total, .. } => (done, total),
+        _ => (0, 0),
+    };
+    let part = percent(done, total);
+    #[allow(clippy::cast_precision_loss, reason = "it is at most 100")]
+    let width = relative(part as f32 / 100.);
+    let amount = (total > 0).then(|| format!("{} of {}, ", bytes(done), bytes(total)));
+    popup::card(cx)
+        .id(SharedString::from(format!("on its way {}", one.name)))
+        .test_support()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(Icon::new(kind.icon()).text_color(kind.color(cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_semibold()
+                        .child(one.name.clone()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(theme::PROGRESS_HEIGHT)
+                .rounded_full()
+                .bg(colors.secondary_active)
+                .child(div().h_full().rounded_full().w(width).bg(colors.primary)),
+        )
+        .child(
+            div()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.muted_foreground)
+                .child(format!(
+                    "{}{}",
+                    amount.unwrap_or_default(),
+                    said(&one.state)
+                )),
+        )
 }
 
 fn line(text: SharedString) -> impl IntoElement {
@@ -428,6 +611,18 @@ fn line(text: SharedString) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_files_are_compared() {
+        let side = |size, modified| Side {
+            size,
+            modified: Some(modified),
+        };
+        let said = |old, new| compared(Clashing { old, new }).map(|it| it.to_string());
+        assert_eq!(said(side(6, 9), side(4, 2)), ["Newer and larger", ""]);
+        assert_eq!(said(side(6, 9), side(40, 2)), ["Newer", "Larger"]);
+        assert_eq!(said(side(6, 9), side(6, 9)), ["Looks the same"; 2]);
+    }
 
     #[test]
     fn says_how_much_is_inside() {

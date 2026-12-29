@@ -8,7 +8,7 @@ use gpui_kit::{
     TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         tooltip::Tooltip,
@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use rmote_core::What;
 
-use crate::{motion::Slider, theme};
+use crate::{motion::Slider, popup, theme};
 
 /// A square button with an icon. Give it a tooltip: that is its name.
 pub fn icon(id: impl Into<ElementId>) -> Button {
@@ -84,15 +84,7 @@ pub fn subject(
         .border_1()
         .border_color(colors.border)
         .bg(colors.muted)
-        .child(
-            h_flex()
-                .flex_none()
-                .size(theme::SUBJECT_ICON)
-                .justify_center()
-                .rounded(theme::CHIP_RADIUS)
-                .bg(color.opacity(0.14))
-                .child(Icon::new(icon).text_color(color)),
-        )
+        .child(popup::tile(icon, color))
         .child(
             v_flex()
                 .flex_1()

@@ -44,7 +44,7 @@ use crate::{
     controls::{self, Dot, dot},
     effects::{self, Cue, Effects, Spot},
     file_panel::{FilePanel, Leave, OpenShell, bytes},
-    file_questions,
+    file_questions::{self, Stop},
     intro::Intro,
     keeper::{self, Keeper},
     library::{Kept, Library, NotWritten},
@@ -106,6 +106,8 @@ pub struct Workspace {
     downloads: Entity<Downloads>,
     /// The question whether the transfers may stop is in sight.
     is_asking_to_stop: bool,
+    /// Something ends when its files have arrived.
+    ending: Option<Task<()>>,
     /// `None` when nothing is remembered.
     places: Option<Store<Place>>,
     window_place: Option<WindowPlace>,
@@ -137,6 +139,9 @@ pub struct Workspace {
     programs: Vec<Program>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// How often it looks whether the files have arrived.
+const WAIT_FOR_FILES: Duration = Duration::from_millis(300);
 
 /// What the user wants to be rid of.
 #[derive(Clone)]
@@ -345,6 +350,7 @@ impl Workspace {
             sides: None,
             downloads,
             is_asking_to_stop: false,
+            ending: None,
             window_place: place.window,
             place: place.clone(),
             remembering: None,
@@ -654,7 +660,8 @@ impl Workspace {
             }
             Wish::Delete(id) => {
                 if let Some(host) = host(id, cx) {
-                    sidebar_questions::delete(&host, &cx.entity(), window, cx);
+                    let library = self.library.clone();
+                    sidebar_questions::delete(&host, &library, &cx.entity(), window, cx);
                 }
             }
             Wish::RenameFolder(name) => {
@@ -1456,17 +1463,62 @@ impl Workspace {
             return false;
         }
         let view = cx.entity();
-        let then = move |stops: bool, window: &mut Window, cx: &mut App| {
+        let then = move |stop: Stop, window: &mut Window, cx: &mut App| {
             view.update(cx, |this, cx| {
                 this.is_asking_to_stop = false;
                 this.focus_active(window, cx);
-                if stops {
-                    this.end(end.clone(), window, cx);
+                this.ending = None;
+                match stop {
+                    Stop::Now => this.end(end.clone(), window, cx),
+                    Stop::WhenDone => this.end_when_done(end.clone(), window, cx),
+                    Stop::Not => {}
                 }
             });
         };
-        file_questions::stop(count, then, window, cx);
+        file_questions::stop(connections, then, window, cx);
         false
+    }
+
+    /// Waits for the files on their way. Something that fails keeps it open, so that it is seen.
+    fn end_when_done(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.ended_by(&end, cx);
+        let before = connections
+            .iter()
+            .flat_map(|connection| connection.read(cx).transfers());
+        let before = before.filter(|one| matches!(one.state, rmote_core::State::Failed(_)));
+        let before: Vec<_> = before.map(|one| one.id).collect();
+        window.push_notification(
+            Notification::info("It closes as soon as the files have arrived."),
+            cx,
+        );
+        self.ending = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WAIT_FOR_FILES).await;
+                let is_over = this.update_in(cx, |this, window, cx| {
+                    let connections = this.ended_by(&end, cx);
+                    if unfinished(&connections, cx) > 0 {
+                        return false;
+                    }
+                    let transfers = connections
+                        .iter()
+                        .flat_map(|connection| connection.read(cx).transfers());
+                    let mut failed = transfers.filter(|one| {
+                        matches!(one.state, rmote_core::State::Failed(_))
+                            && !before.contains(&one.id)
+                    });
+                    if let Some(one) = failed.next() {
+                        let why = format!("{} did not arrive, so nothing was closed.", one.name);
+                        window.push_notification(Notification::warning(why), cx);
+                    } else {
+                        this.end(end.clone(), window, cx);
+                    }
+                    true
+                });
+                if is_over.unwrap_or(true) {
+                    return;
+                }
+            }
+        }));
     }
 
     fn end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) {

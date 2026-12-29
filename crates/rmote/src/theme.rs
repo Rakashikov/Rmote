@@ -82,6 +82,9 @@ pub const COLUMN_GAP: Pixels = px(8.);
 pub const PROPERTIES_WIDTH: Pixels = px(480.);
 pub const RIGHT_COLUMN: Pixels = px(88.);
 pub const FACT_LABEL: Pixels = px(76.);
+/// An answer in two lines.
+pub const CHOICE_HEIGHT: Pixels = px(54.);
+pub const PROGRESS_HEIGHT: Pixels = px(5.);
 pub const SUBJECT_ICON: Pixels = px(36.);
 pub const SMALL_ICON: Pixels = px(12.);
 /// Between the title bar and a terminal on a server.

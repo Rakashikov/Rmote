@@ -7,11 +7,7 @@ mod window;
 
 use std::fs;
 
-use gpui_kit::{
-    TestAppContext,
-    component::WindowExt as _,
-    test::{TestQueryExt as _, TestWindowExt as _},
-};
+use gpui_kit::{TestAppContext, component::WindowExt as _, test::TestWindowExt as _};
 use rmote::{
     actions::NewConnection,
     place::{Place, TabPlace, WindowPlace},
@@ -272,10 +268,14 @@ async fn a_deleted_server_takes_its_password_along(cx: &mut TestAppContext) {
     window.prompt(cx);
     window.right_click(row(&web), cx);
     window.click_label("Delete…", cx);
-    window.until("the question", cx, |cx| {
-        window.in_window(cx, |window, _| window.try_find_by_label("Delete").is_some())
-    });
+    window.until("the question", cx, |cx| window.sees("delete server", cx));
+    // Enter loses nothing.
     window.presses("enter", cx);
+    window.let_time_pass(cx);
+    assert!(before.vault.get(&entry).unwrap().is_some());
+    window.right_click(row(&web), cx);
+    window.click_label("Delete…", cx);
+    window.click("yes delete server", cx);
     window.until("nothing", cx, |_| {
         before.vault.get(&entry).unwrap().is_none()
     });

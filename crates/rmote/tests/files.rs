@@ -1138,3 +1138,60 @@ async fn rights_can_be_ticked_or_typed(cx: &mut TestAppContext) {
         tree.mode("/home/me/notes.txt") == 0o4711
     });
 }
+
+// Questions that say what happens.
+
+/// A slow upload has begun, and somebody wants the tab closed.
+async fn half_done(tree: &Tree, cx: &mut TestAppContext) -> (Before, Fixture) {
+    slow(tree);
+    let (before, window) = open(tree, cx).await;
+    let big = window.here("big", &vec![7; BIG]);
+    window.drop_on("file list", &[&big], cx);
+    window.until_transfer("a start", cx, |state| matches!(state, State::Runs { .. }));
+    window.keys("ctrl-shift-w", cx);
+    window.until_seen("still running", cx);
+    assert!(window.sees("on its way big".to_owned(), cx));
+    (before, window)
+}
+
+#[gpui_kit::test]
+async fn close_when_done_closes(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = half_done(&tree, cx).await;
+    window.click("close when done", cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.count(cx), 1);
+    tree.quirk(|quirks| quirks.pause = Duration::ZERO);
+    window.until("no tab", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        window.count(cx) == 0
+    });
+    assert_eq!(tree.read("/home/me/big").unwrap().len(), BIG);
+}
+
+#[gpui_kit::test]
+async fn close_when_done_can_be_taken_back(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = half_done(&tree, cx).await;
+    window.click("close when done", cx);
+    window.let_time_pass(cx);
+    window.keys("ctrl-shift-w", cx);
+    window.click("keep running", cx);
+    window.let_time_pass(cx);
+    tree.quirk(|quirks| quirks.pause = Duration::ZERO);
+    window.until_done(cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.count(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn close_when_done_stays_after_a_failure(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = half_done(&tree, cx).await;
+    window.click("close when done", cx);
+    window.let_time_pass(cx);
+    tree.quirk(|quirks| quirks.room = Some(0));
+    window.until_transfer("the reason", cx, |state| matches!(state, State::Failed(_)));
+    window.let_time_pass(cx);
+    assert_eq!(window.count(cx), 1);
+}

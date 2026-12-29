@@ -24,6 +24,7 @@ mod palette;
 pub mod passwords_window;
 mod past;
 pub mod place;
+mod popup;
 mod properties;
 mod questions;
 mod recording;

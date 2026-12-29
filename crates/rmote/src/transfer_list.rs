@@ -377,14 +377,14 @@ fn question(transfer: &Transfer) -> Option<&str> {
     }
 }
 
-fn percent(done: u64, total: u64) -> u64 {
+pub(crate) fn percent(done: u64, total: u64) -> u64 {
     let part = u128::from(done) * 100;
     let percent = part.checked_div(u128::from(total)).unwrap_or(0);
     // A file may grow on the way.
     u64::try_from(percent).unwrap_or(100).min(100)
 }
 
-fn said(state: &State) -> String {
+pub(crate) fn said(state: &State) -> String {
     match state {
         State::Waits => "Waiting".to_owned(),
         State::Runs { total: 0, .. } => "Starting".to_owned(),
