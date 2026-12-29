@@ -17,6 +17,8 @@ pub(crate) struct Ghost {
     ahead: String,
     /// So many keys were pressed of which nobody knows yet what they do to the line.
     unsure: usize,
+    /// The shell suggests something itself.
+    is_quiet: bool,
     /// The whole command that is suggested.
     full: Option<String>,
 }
@@ -25,6 +27,10 @@ impl Ghost {
     /// Whether the line is another one now, so that the pause begins again.
     pub fn see(&mut self, line: Option<&Line>) -> bool {
         let line = line.filter(|line| line.is_at_end());
+        self.is_quiet = line.is_some_and(|line| line.has_suggestion);
+        if self.is_quiet {
+            self.full = None;
+        }
         let now = line.map(|line| line.text.clone());
         if now == self.seen {
             return false;
@@ -79,6 +85,9 @@ impl Ghost {
     pub fn offer(&mut self, history: &History, folder: Option<&str>) -> bool {
         self.settle();
         let before = self.full.take();
+        if self.is_quiet {
+            return before.is_some();
+        }
         let seen = self.seen.as_deref().unwrap_or_default();
         self.full = history.suggest(seen, folder).map(str::to_owned);
         self.full != before
@@ -128,6 +137,7 @@ mod tests {
             row: 0,
             column: 2,
             columns: 80,
+            has_suggestion: false,
         }
     }
 

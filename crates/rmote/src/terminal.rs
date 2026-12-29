@@ -538,6 +538,11 @@ impl Terminal {
 
     /// The user has gone into another shell, whose commands are to be marked, too.
     pub fn hook_here(&self) {
+        // The keys would go to the program in sight, and no other local shell knows the line.
+        let is_known = !matches!(&self.source, Source::Program(program) if !program.is_wsl());
+        if !is_known || self.modes().alt_screen {
+            return;
+        }
         if let (Source::Program(_), Some(shell), Some(word)) =
             (&self.source, &self.shell, &self.word)
         {

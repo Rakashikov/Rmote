@@ -1,14 +1,40 @@
 //! Which words a command line can go on with, in which order, and what a choice does to the line.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use rmote_core::{Asked, History, Offered};
-use rmote_terminal::{Line, is_only_data, words};
+use rmote_terminal::{Line, Word, is_only_data, words};
 
 use crate::explained;
 
 /// These go to a folder, or do something with one.
 const OF_FOLDERS: &[&str] = &["cd", "pushd", "rmdir"];
+const OF_PROJECTS: &[&str] = &[
+    "make",
+    "gmake",
+    "gnumake",
+    "pmake",
+    "colormake",
+    "just",
+    "rake",
+    "ant",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "mvnw",
+    "task",
+    "npm",
+    "yarn",
+    "pnpm",
+    "composer",
+    "invoke",
+    "scons",
+    "bazel",
+    "vagrant",
+];
 /// Signs that a shell would not take as they are.
 const SPECIAL: &str = " \t!\"#$&'()*;<>?[\\]^`{|}";
 
@@ -19,6 +45,8 @@ pub(crate) struct Choice {
     pub why: Option<&'static str>,
     /// It was used in this place before.
     pub from_history: bool,
+    /// A pattern or a variable: its signs are for the shell.
+    pub is_raw: bool,
 }
 
 /// What has to be done to the line: so many letters to the right, so many away, and then these.
@@ -206,6 +234,11 @@ impl Aim {
         self.range.start
     }
 
+    /// To know its words the program reads the project, and may run something of it.
+    pub fn runs_project(&self) -> bool {
+        self.at > 0 && OF_PROJECTS.contains(&self.name())
+    }
+
     pub fn is_same_word(&self, other: &Self) -> bool {
         self.range.start == other.range.start
             && self.words[..self.at] == other.words[..other.at]
@@ -270,20 +303,25 @@ impl Aim {
         if pieces.is_empty() && way.is_empty() {
             pieces.extend(own.iter().flat_map(|it| it.words.iter().map(|word| word.0)));
         }
+        let names: HashSet<&str> = pieces.iter().copied().collect();
+        let is_offered = |piece: &str| names.contains(piece);
         let takes_words = way.is_empty() && !self.wants_folders();
         let mut before: Vec<_> = used.iter().filter(|_| takes_words).collect();
-        before.sort_by_key(|(_, times)| std::cmp::Reverse(**times));
-        let mut seen = std::collections::HashSet::new();
+        before.sort_by_key(|(_, times)| std::cmp::Reverse(times.0));
+        let mut seen = HashSet::new();
         let old = before.into_iter().map(|(word, _)| word.as_str());
         let all = pieces.into_iter().chain(old);
         let mut all: Vec<_> = all
             .filter(|piece| self.may_be(piece) && seen.insert((*piece).to_owned()))
             .map(|piece| {
-                let times = used.get(&format!("{way}{piece}")).copied().unwrap_or(0);
+                let old = used.get(&format!("{way}{piece}")).copied();
+                let (times, is_raw) = old.unwrap_or_default();
                 let choice = Choice {
                     text: piece.to_owned(),
                     why: explain(piece),
                     from_history: times > 0,
+                    // A file with such a name is only a file.
+                    is_raw: is_raw && !is_offered(piece),
                 };
                 (times, choice)
             })
@@ -304,9 +342,9 @@ impl Aim {
         all.into_iter().map(|(_, choice)| choice).collect()
     }
 
-    /// How often each word stood in this place before.
-    fn used(&self, history: &History) -> HashMap<String, u32> {
-        let mut used = HashMap::new();
+    /// How often each word stood in this place before, and whether its signs are for the shell.
+    fn used(&self, history: &History) -> HashMap<String, (u32, bool)> {
+        let mut used: HashMap<String, (u32, bool)> = HashMap::new();
         let name = if self.at == 0 {
             ""
         } else {
@@ -326,7 +364,11 @@ impl Aim {
                 let next = all.get(start + self.at).filter(|_| is_same);
                 let next = next.filter(|next| self.at == 0 || !next.begins_command);
                 if let Some(next) = next.filter(|next| !next.text.is_empty()) {
-                    *used.entry(next.text.clone()).or_insert(0) += done.times;
+                    let Some(is_raw) = is_raw(&done.command, next) else {
+                        continue;
+                    };
+                    let one = used.entry(next.text.clone()).or_default();
+                    *one = (one.0 + done.times, is_raw);
                 }
             }
         }
@@ -351,7 +393,9 @@ impl Aim {
         if self.is_end {
             let rest = &piece[self.begun().len()..];
             let text = match self.quote {
+                Quote::None if choice.is_raw => rest.to_owned(),
                 Quote::None => escaped(rest),
+                Quote::Open(_) if choice.is_raw => return None,
                 Quote::Open('\'') if rest.contains('\'') => return None,
                 Quote::Open('"') if rest.contains(['"', '$', '`', '\\', '!']) => return None,
                 Quote::Open(_) if is_open => rest.to_owned(),
@@ -367,9 +411,30 @@ impl Aim {
         Some(Edit {
             right: self.range.end - self.cursor,
             delete: self.range.len(),
-            text: escaped(way) + &escaped(piece),
+            text: if choice.is_raw {
+                piece.clone()
+            } else {
+                escaped(way) + &escaped(piece)
+            },
         })
     }
+}
+
+/// Whether a word of an old command has signs that the shell shall read. `None` when it belongs to
+/// the shell alone, or cannot be written again.
+fn is_raw(command: &str, word: &Word) -> Option<bool> {
+    if !word.text.contains(|letter| SPECIAL.contains(letter)) {
+        return Some(false);
+    }
+    let letters = command.chars().skip(word.range.start);
+    let raw: String = letters.take(word.range.len()).collect();
+    if raw == word.text {
+        let is_shells = raw.contains(['<', '>', '(', ')', '`', '#']);
+        return (!is_shells).then_some(true);
+    }
+    // In these quotes a variable is still one.
+    let is_mixed = raw.contains('"') && raw.contains(['$', '`']);
+    (!is_mixed).then_some(false)
 }
 
 fn escaped(text: &str) -> String {
@@ -400,6 +465,7 @@ mod tests {
             row: 0,
             column: 0,
             columns: 80,
+            has_suggestion: false,
         }
     }
 
@@ -437,6 +503,7 @@ mod tests {
             text: piece.to_owned(),
             why: None,
             from_history: false,
+            is_raw: false,
         };
         let edit = aim(&line).unwrap().edit(&choice).unwrap();
         let mut letters: Vec<char> = line.text.chars().collect();
@@ -675,8 +742,32 @@ mod tests {
             text: "checkout".to_owned(),
             why: None,
             from_history: false,
+            is_raw: false,
         };
         assert_eq!(aim(&line("git com")).unwrap().edit(&choice), None);
         assert_eq!(aim(&line("git checkout")).unwrap().edit(&choice), None);
+    }
+
+    #[test]
+    fn a_word_of_the_history_is_typed_as_it_was() {
+        let old = [
+            "rm *.log",
+            "rm $HOME/a",
+            "rm 'my file'",
+            "rm x 2>/dev/null",
+            "rm x >out",
+        ];
+        let choose = |begun: &str, text: &str| {
+            let line = line(begun);
+            let aim = aim(&line).unwrap();
+            let all = aim.choices(&[], &history(&old));
+            let choice = all.iter().find(|choice| choice.text == text)?;
+            Some(begun.to_owned() + &aim.edit(choice)?.text)
+        };
+        assert_eq!(choose("rm ", "*.log").as_deref(), Some("rm *.log "));
+        assert_eq!(choose("rm $", "$HOME/a").as_deref(), Some("rm $HOME/a "));
+        assert_eq!(choose("rm ", "my file").as_deref(), Some("rm my\\ file "));
+        let all = pieces("rm x ", &[], &old);
+        assert!(!all.iter().any(|one| one.contains('>')), "{all:?}");
     }
 }

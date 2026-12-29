@@ -1,6 +1,7 @@
 //! Draws a terminal and passes on what is typed.
 
 use std::{
+    collections::VecDeque,
     ops::Range,
     time::{Duration, SystemTime},
 };
@@ -8,11 +9,11 @@ use std::{
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
-    Styled as _, Subscription, Task, TestSupportExt as _, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled as _, Subscription, Task, TestSupportExt as _, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window,
     assets::IconName,
     canvas,
     component::{
@@ -39,7 +40,7 @@ use crate::{
     arrival::Arrival,
     block_view::{self, BUTTONS, columns, free_row, room},
     boxes,
-    completion_list::{CompletionList, Place, Sight, Typed},
+    completion_list::{CompletionList, ListEvent, Place, Sight},
     connection::Connection,
     find_bar::{Closed, FindBar},
     ghost::{Ghost, PAUSE},
@@ -48,6 +49,13 @@ use crate::{
     terminal::{Source, State, Terminal, TerminalEvent},
     theme,
 };
+
+const BUSY: &str = "A program runs here. Try again when it has ended";
+
+enum Kept {
+    Key(Keystroke),
+    Letters(String),
+}
 
 pub struct TerminalView {
     terminal: Entity<Terminal>,
@@ -75,6 +83,8 @@ pub struct TerminalView {
     ghost: Ghost,
     list: Entity<CompletionList>,
     /// Until the user stops typing.
+    /// Typed after a key that still waits.
+    held: VecDeque<Kept>,
     pausing: Option<Task<()>>,
     _subscriptions: [Subscription; 5],
 }
@@ -120,16 +130,17 @@ impl TerminalView {
                 TerminalEvent::Arrived(_) => {
                     this.arrival.begin(cx);
                     this.list.update(cx, CompletionList::begin_anew);
+                    this.held.clear();
                     cx.notify();
                 }
                 _ => {}
             }),
-            cx.subscribe(&list, |this, _, Typed(edit), _| {
-                if edit.delete == 0 {
+            cx.subscribe(&list, |this, _, event, cx| match event {
+                ListEvent::Typed(edit) if edit.delete == 0 => {
                     this.ghost.type_letters(&edit.text);
-                } else {
-                    this.ghost.press();
                 }
+                ListEvent::Typed(_) => this.ghost.press(),
+                ListEvent::Free => this.press_held(cx),
             }),
             cx.on_focus(&focus, window, |this, _, cx| this.tell_focus(true, cx)),
             cx.on_blur(&focus, window, |this, _, cx| {
@@ -154,6 +165,7 @@ impl TerminalView {
             ticking: None,
             ghost: Ghost::default(),
             list,
+            held: VecDeque::new(),
             pausing: None,
             _subscriptions: subscriptions,
         }
@@ -195,27 +207,75 @@ impl TerminalView {
             self.terminal
                 .update(cx, |terminal, _| terminal.stop_pasting());
         }
+        if self.press_key(keystroke, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Whether the key was for the terminal, or for something in it.
+    fn press_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let key = Key {
             name: &keystroke.key,
             text: keystroke.key_char.as_deref(),
             held: held(keystroke.modifiers),
         };
-        // A list for a line that is no longer in sight would be about nothing.
-        let is_theirs = self.list.update(cx, |list, cx| list.key(&key, cx));
-        if is_theirs {
-            cx.stop_propagation();
-            return;
-        }
-        if self.takes_suggestion(&key, cx) {
-            cx.stop_propagation();
-            return;
-        }
         let bytes = press(&key, self.terminal.read(cx).modes());
-        if let Some(bytes) = bytes {
-            self.press_other(cx);
-            cx.stop_propagation();
-            self.terminal
-                .update(cx, |terminal, cx| terminal.send(bytes, cx));
+        if self.list.read(cx).is_waiting() {
+            if keystroke.modifiers.control && keystroke.key == "c" {
+                self.finish_waiting(cx);
+            } else {
+                // One more for the same choice would take something that nobody has seen.
+                let is_again = keystroke.key == "tab" && self.held.is_empty();
+                if bytes.is_some() && !is_again {
+                    self.held.push_back(Kept::Key(keystroke.clone()));
+                }
+                return bytes.is_some();
+            }
+        }
+        // A list for a line that is no longer in sight would be about nothing.
+        if self.list.update(cx, |list, cx| list.key(&key, cx)) || self.takes_suggestion(&key, cx) {
+            return true;
+        }
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        self.press_other(cx);
+        self.terminal
+            .update(cx, |terminal, cx| terminal.send(bytes, cx));
+        true
+    }
+
+    fn type_letters(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.ghost.type_letters(text);
+        self.list.update(cx, |list, _| list.press());
+        let bytes = text.as_bytes().to_vec();
+        self.terminal
+            .update(cx, |terminal, cx| terminal.send(bytes, cx));
+    }
+
+    /// The keys that came while one of them waited, up to the next that has to wait.
+    fn press_held(&mut self, cx: &mut Context<Self>) {
+        while !self.list.read(cx).is_waiting()
+            && let Some(kept) = self.held.pop_front()
+        {
+            if *self.terminal.read(cx).state() != State::Runs {
+                self.held.clear();
+                return;
+            }
+            match kept {
+                Kept::Key(keystroke) => {
+                    self.press_key(&keystroke, cx);
+                }
+                Kept::Letters(letters) => self.type_letters(&letters, cx),
+            }
+        }
+    }
+
+    /// Something comes that is no key. It must not overtake them.
+    fn finish_waiting(&mut self, cx: &mut Context<Self>) {
+        while self.list.read(cx).is_waiting() {
+            self.list.update(cx, CompletionList::give_up);
+            self.press_held(cx);
         }
     }
 
@@ -341,10 +401,16 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (is_free, modes) = {
+        self.finish_waiting(cx);
+        let (is_free, knows, modes) = {
             let terminal = self.terminal.read(cx);
-            (terminal.is_at_prompt(), terminal.modes())
+            let knows = terminal.knows_commands();
+            (terminal.is_at_prompt(), knows, terminal.modes())
         };
+        if modes.alt_screen || knows && !is_free {
+            window.push_notification(BUSY, cx);
+            return;
+        }
         let runs = runs && is_free;
         self.press_other(cx);
         self.terminal.update(cx, Terminal::clear_line);
@@ -688,6 +754,7 @@ impl TerminalView {
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.finish_waiting(cx);
         self.press_other(cx);
         self.terminal.update(cx, |terminal, cx| {
             let bytes = paste(text, terminal.modes());
@@ -1304,11 +1371,11 @@ impl EntityInputHandler for TerminalView {
         self.unfinished = None;
         cx.notify();
         if !text.is_empty() {
-            let bytes = text.as_bytes().to_vec();
-            self.ghost.type_letters(text);
-            self.list.update(cx, |list, _| list.press());
-            self.terminal
-                .update(cx, |terminal, cx| terminal.send(bytes, cx));
+            if self.list.read(cx).is_waiting() {
+                self.held.push_back(Kept::Letters(text.to_owned()));
+            } else {
+                self.type_letters(text, cx);
+            }
         }
     }
 

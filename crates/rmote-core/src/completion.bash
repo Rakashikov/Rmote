@@ -1,5 +1,7 @@
 # Tells what a command line could go on with. What is asked comes as data and is never run.
 exec 3>&1 >/dev/null 2>&1
+# A project may name a program that git runs whenever it looks at the files.
+export GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false
 unset HISTFILE; shopt -s extglob progcomp
 for __rmote_file in /usr/share/bash-completion/bash_completion /usr/local/share/bash-completion/bash_completion /etc/bash_completion /opt/homebrew/etc/profile.d/bash_completion.sh; do
   [[ -r $__rmote_file ]] && . "$__rmote_file" && break

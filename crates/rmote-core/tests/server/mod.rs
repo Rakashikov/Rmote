@@ -58,6 +58,8 @@ pub struct Rules {
     pub helper_thinks: Duration,
     /// Before anybody types.
     pub prompt: &'static str,
+    /// How long every letter needs until it is seen.
+    pub echoes_after: Duration,
     /// How long the shell takes for the hidden line.
     pub thinks: Duration,
     /// Takes the hidden line for any other.
@@ -88,6 +90,7 @@ impl Default for Rules {
             completes: None,
             helper_thinks: Duration::ZERO,
             prompt: "$ ",
+            echoes_after: Duration::ZERO,
             thinks: Duration::ZERO,
             ignores_hooks: false,
             holds_files: false,
@@ -694,6 +697,10 @@ async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
             _ => continue,
         };
         for letter in String::from_utf8_lossy(&data).chars() {
+            // Even no time at all would take a millisecond.
+            if !rules.echoes_after.is_zero() {
+                tokio::time::sleep(rules.echoes_after).await;
+            }
             if letter != '\r' {
                 typed.push(letter);
                 let _ = channel.data_bytes(letter.to_string().into_bytes()).await;

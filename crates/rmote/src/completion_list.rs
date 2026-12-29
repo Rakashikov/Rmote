@@ -35,8 +35,15 @@ const CUT: usize = 300;
 const ADVICE: &str = "Install bash-completion on this server, and RMote will also suggest its \
                       services, branches and options";
 
-/// What was done to the line.
-pub(crate) struct Typed(pub Edit);
+/// Nobody waits longer for what a key was meant to do.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+pub(crate) enum ListEvent {
+    /// This was done to the line.
+    Typed(Edit),
+    /// The keys that came meanwhile can go on their way.
+    Free,
+}
 
 /// What the view knows about the terminal it draws.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -62,6 +69,8 @@ enum Knows {
 enum Wish {
     Tab,
     Open,
+    /// The chosen one, as soon as every letter is on the line.
+    Take,
 }
 
 struct Shown {
@@ -98,6 +107,10 @@ pub(crate) struct CompletionList {
     answered: Option<Aim>,
     asking: Option<(Aim, Task<()>)>,
     wish: Option<Wish>,
+    /// Keys are kept back until it is known what the last one did.
+    limit: Option<Task<()>>,
+    /// The word about which the user has asked.
+    called: Option<Aim>,
     /// A folder was taken, and what is in it comes next.
     walks: bool,
     shown: Option<Shown>,
@@ -106,7 +119,7 @@ pub(crate) struct CompletionList {
     scroll: UniformListScrollHandle,
 }
 
-impl EventEmitter<Typed> for CompletionList {}
+impl EventEmitter<ListEvent> for CompletionList {}
 
 #[expect(clippy::cast_precision_loss, reason = "a few rows")]
 fn height(rows: usize) -> Pixels {
@@ -134,6 +147,8 @@ impl CompletionList {
             answered: None,
             asking: None,
             wish: None,
+            limit: None,
+            called: None,
             walks: false,
             shown: None,
             fading: None,
@@ -166,6 +181,38 @@ impl CompletionList {
 
     /// Whether the line is another one now, so that the pause begins again.
     pub fn follow(&mut self, line: Option<Line>, is_settled: bool, cx: &mut Context<Self>) -> bool {
+        let is_other = self.look_at(line, is_settled, cx);
+        self.end_waiting(cx);
+        is_other
+    }
+
+    /// Whether the keys after the last one have to wait.
+    pub fn is_waiting(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    fn wait(&mut self, wish: Wish, cx: &mut Context<Self>) {
+        self.wish = Some(wish);
+        self.limit = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, Self::give_up);
+        }));
+    }
+
+    /// It takes too long, or something comes that cannot wait.
+    pub fn give_up(&mut self, cx: &mut Context<Self>) {
+        self.walks = false;
+        self.give_tab(cx);
+        self.end_waiting(cx);
+    }
+
+    fn end_waiting(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.wish, Some(Wish::Tab | Wish::Take)) && self.limit.take().is_some() {
+            cx.emit(ListEvent::Free);
+        }
+    }
+
+    fn look_at(&mut self, line: Option<Line>, is_settled: bool, cx: &mut Context<Self>) -> bool {
         self.is_settled = is_settled;
         if self.line == line {
             return false;
@@ -213,6 +260,11 @@ impl CompletionList {
 
     /// Nothing was typed for a while.
     pub fn rest(&mut self, cx: &mut Context<Self>) {
+        self.go_on(cx);
+        self.end_waiting(cx);
+    }
+
+    fn go_on(&mut self, cx: &mut Context<Self>) {
         (self.is_settled, self.is_rested) = (true, true);
         if self.wish.is_some() {
             if self.aim.is_none() && !self.walks {
@@ -238,7 +290,7 @@ impl CompletionList {
 
     /// A key went to the shell. What waited for an answer is no longer wanted.
     pub fn press(&mut self) {
-        self.wish = None;
+        (self.wish, self.limit) = (None, None);
         (self.is_settled, self.is_rested) = (false, false);
     }
 
@@ -247,6 +299,7 @@ impl CompletionList {
         self.wish = None;
         self.walks = false;
         self.leave(cx);
+        self.end_waiting(cx);
     }
 
     /// Whether the key was for the list.
@@ -273,7 +326,7 @@ impl CompletionList {
             }
             "up" if shown.is_entered => shown.chosen = shown.chosen.saturating_sub(1),
             "enter" if shown.is_entered => {
-                self.take(shown_choice(self.shown.as_ref()), cx);
+                self.choose(cx);
                 return true;
             }
             "escape" => {
@@ -289,11 +342,27 @@ impl CompletionList {
         true
     }
 
+    /// Takes what is lit, once it is known what stands on the line.
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.is_settled {
+            self.take(shown_choice(self.shown.as_ref()), cx);
+        } else {
+            self.wait(Wish::Take, cx);
+        }
+    }
+
+    /// Somebody wants to know it, so also what is not asked for by itself.
+    fn ask_now(&mut self, cx: &mut Context<Self>) {
+        self.called.clone_from(&self.aim);
+        self.ask(cx);
+    }
+
     fn call(&mut self, cx: &mut Context<Self>) -> bool {
         if self.aim.is_none() {
             return false;
         }
         self.dismissed = None;
+        self.ask_now(cx);
         if self.live().is_none() {
             self.advise(cx);
             if self.asking.is_some() || !self.is_settled {
@@ -311,10 +380,12 @@ impl CompletionList {
             return false;
         }
         self.advise(cx);
-        self.wish = Some(Wish::Tab);
+        self.ask_now(cx);
+        self.wait(Wish::Tab, cx);
         if self.is_settled && (self.asking.is_none() || self.live().is_some() && !self.walks) {
             self.fulfil(cx);
         }
+        self.end_waiting(cx);
         true
     }
 
@@ -343,6 +414,11 @@ impl CompletionList {
                 }
             }
             Some(Wish::Open) => self.open(cx),
+            // The list may have changed, so that nothing in it is chosen any more.
+            Some(Wish::Take) if self.live().is_some_and(|shown| shown.is_entered) => {
+                self.take(shown_choice(self.shown.as_ref()), cx);
+            }
+            Some(Wish::Take) => {}
             None => {}
         }
     }
@@ -462,7 +538,7 @@ impl CompletionList {
         self.is_settled = false;
         self.terminal
             .update(cx, |terminal, cx| terminal.edit(&edit, cx));
-        cx.emit(Typed(edit));
+        cx.emit(ListEvent::Typed(edit));
         if !self.walks {
             self.leave(cx);
         }
@@ -473,6 +549,13 @@ impl CompletionList {
         let Some(aim) = self.aim.clone() else {
             return;
         };
+        let is_called = self.called.as_ref();
+        let is_called = is_called.is_some_and(|called| called.is_same_word(&aim));
+        let is_begun = matches!(self.knows, Knows::Is(_));
+        if is_begun && aim.runs_project() && !is_called {
+            self.asking = None;
+            return;
+        }
         let is_known = self.answered.as_ref().is_some_and(|it| covers(it, &aim));
         if is_known && self.offered.len() < CUT {
             self.asking = None;
@@ -524,12 +607,13 @@ impl CompletionList {
         if self.wish.is_some() {
             self.fulfil(cx);
         } else if self.is_rested && self.live().is_none() {
-            self.rest(cx);
+            self.go_on(cx);
         }
         // The rows of the next folder are there: from now on it is a list like any other.
         if self.is_settled && self.wish.is_none() {
             self.walks = false;
         }
+        self.end_waiting(cx);
     }
 
     /// Says once what the server is missing.
@@ -611,8 +695,10 @@ impl CompletionList {
                     row.cursor_pointer()
                         .hover(|row| row.bg(colors.list_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let choice = this.live().and_then(|shown| shown.rows.get(ix));
-                            this.take(choice.cloned(), cx);
+                            if let Some(shown) = &mut this.shown {
+                                (shown.chosen, shown.is_entered) = (ix, true);
+                                this.choose(cx);
+                            }
                         }))
                 })
                 .into_any_element(),

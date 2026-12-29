@@ -116,7 +116,12 @@ mod tests {
         for kind in ALL {
             let line = hook(kind, "w0rd");
             assert!(!line.contains("@WORD@"));
-            for sign in ["133;A;w0rd", "133;B;w0rd", "133;C;w0rd", "133;D;%s;w0rd"] {
+            // Only these two have a prompt at the right.
+            let begins = match kind {
+                ShellKind::Bash => "133;A;w0rd",
+                ShellKind::Zsh | ShellKind::Fish => "133;A;r;w0rd",
+            };
+            for sign in [begins, "133;B;w0rd", "133;C;w0rd", "133;D;%s;w0rd"] {
                 assert!(line.contains(sign), "{kind:?} {sign}");
             }
             let signs = line.matches("133;").count();

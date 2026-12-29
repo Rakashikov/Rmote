@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 use rmote::{
+    actions::Duplicate,
     completion_list::Sight,
     motion::Motion,
     settings::{self, Completes},
@@ -30,6 +31,7 @@ fn answer(words: &[String], at: usize) -> Vec<String> {
             _ => &[],
         },
         ("echo", 2) => &["wzero", "wone", "wthree", "wtwo"],
+        ("make", 1) => &["wall", "wclean"],
         ("many", _) => &[
             "wa0", "wa1", "wa2", "wa3", "wa4", "wa5", "wa6", "wa7", "wa8", "wa9", "wa10", "wa11",
         ],
@@ -525,4 +527,111 @@ async fn a_click_takes_a_row(cx: &mut TestAppContext) {
     window.click(("completion", 1_usize), cx);
     window.shows("systemctl start", cx);
     assert_eq!(window.list(cx), None);
+}
+
+/// Every letter is seen only a while after it was typed.
+async fn far_away(delay: u64, cx: &mut TestAppContext) -> Fixture {
+    let window = open(cx).await;
+    window
+        .server
+        .rule(|rules| rules.echoes_after = Duration::from_millis(delay));
+    // A new shell follows the new rule.
+    window.in_window(cx, |window, cx| {
+        window.dispatch_action(Box::new(Duplicate), cx);
+    });
+    window.until("the tab", cx, |cx| window.count(cx) == 2);
+    let terminal = window.terminal(cx);
+    window.until_so("the marks", cx, |cx| {
+        terminal.read_with(cx, |terminal, _| terminal.knows_commands())
+    });
+    window.begins("echo", true, cx);
+    window.keys("enter", cx);
+    window.until_so("the prompt", cx, |cx| {
+        window.line(cx) == "$" && window.column(cx) == 2
+    });
+    window.settles(cx);
+    window
+}
+
+#[gpui_kit::test]
+async fn keys_after_a_waiting_tab_keep_their_order(cx: &mut TestAppContext) {
+    let window = far_away(30, cx).await;
+    window.types("systemctl rel", cx);
+    window.keys("tab", cx);
+    window.types("ssh", cx);
+    window.keys("enter", cx);
+    window.until_so("the command", cx, |cx| {
+        let rows = window.rows(cx);
+        rows.iter()
+            .any(|row| row.trim_end() == "$ systemctl reload ssh")
+            && window.line(cx) == "$"
+    });
+}
+
+#[gpui_kit::test]
+async fn a_tab_that_waits_too_long_goes_to_the_shell(cx: &mut TestAppContext) {
+    let window = open(cx).await;
+    window.types("hangs ", cx);
+    window.shows("hangs", cx);
+    window.keys("tab", cx);
+    window.types("x", cx);
+    // The limit is over before the server gives up.
+    window.until_so("the letter", cx, |cx| window.line(cx).ends_with('x'));
+    assert_eq!(window.column(cx), 17, "the tab came before it");
+}
+
+#[gpui_kit::test]
+async fn enter_takes_what_fits_the_line_that_arrives(cx: &mut TestAppContext) {
+    let window = far_away(60, cx).await;
+    window.types("systemctl ", cx);
+    window.shows("systemctl", cx);
+    window.until("all of it", cx, |cx| window.column(cx) == 12);
+    window.settles(cx);
+    window.passes(600, cx);
+    let rows = window.list(cx).unwrap();
+    assert_eq!(rows[1], "restart");
+    window.keys("down", cx);
+    window.types("r", cx);
+    window.keys("enter", cx);
+    window.until("the word", cx, |cx| window.line(cx).ends_with("restart"));
+    assert_eq!(window.line(cx), "$ systemctl restart");
+}
+
+#[gpui_kit::test]
+async fn a_project_is_not_run_before_somebody_asks(cx: &mut TestAppContext) {
+    let window = open(cx).await;
+    window.types("make ", cx);
+    window.shows("make", cx);
+    window.settles(cx);
+    window.passes(600, cx);
+    window.settles(cx);
+    let asks = || {
+        window
+            .server
+            .asked()
+            .iter()
+            .any(|words| words.len() > 1 && words[0] == "make")
+    };
+    assert!(!asks());
+    window.keys("tab", cx);
+    window.until("the list", cx, |cx| window.list(cx).is_some());
+    assert_eq!(window.list(cx).unwrap(), ["all", "clean"]);
+    assert!(asks());
+}
+
+#[gpui_kit::test]
+async fn a_suggestion_of_the_shell_is_left_alone(cx: &mut TestAppContext) {
+    let window = open(cx).await;
+    let terminal = window.terminal(cx);
+    window.begins("systemctl st", true, cx);
+    // What fish writes after the cursor.
+    let grey = "\x1b[90mop ssh\x1b[0m\x1b[6D".as_bytes().to_vec();
+    terminal.update(cx, |terminal, cx| terminal.send(grey, cx));
+    window.settles(cx);
+    window.passes(600, cx);
+    assert_eq!(window.list(cx).unwrap(), ["status", "start", "stop"]);
+    assert_eq!(
+        window.view.read_with(cx, |view, cx| view.suggested(cx)),
+        None
+    );
 }

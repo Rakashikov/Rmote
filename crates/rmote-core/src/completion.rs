@@ -23,6 +23,8 @@ const TRIES: usize = 3;
 const MOST: usize = 300;
 /// An answer that has more bytes is none.
 const LONGEST: usize = 1024 * 1024;
+/// With these the shell would begin another command, or put something else in their place.
+const RUNS: &[char] = &[';', '|', '&', '<', '>', '(', ')', '$', '`', '\n', '\r'];
 /// The rules of these connect to other computers.
 const ELSEWHERE: &[&str] = &[
     "scp",
@@ -57,13 +59,17 @@ pub struct Offered {
 impl Asked {
     /// Some rules run what looks like a command, and some connect to the server in the line.
     fn is_harmless(&self) -> bool {
+        let is_plain = |word: &String| !word.contains(RUNS);
         let runs = ["$(", "`", "<(", ">("];
         let is_data = |word: &String| runs.iter().all(|sign| !word.contains(sign));
         let name = self.words.first().map_or("", String::as_str);
         let name = name.rsplit('/').next().unwrap_or_default();
         let leads_away = ELSEWHERE.contains(&name)
             && self.words[1..].iter().any(|word| word.contains([':', '@']));
-        self.at < self.words.len() && self.words.iter().all(is_data) && !leads_away
+        self.words.first().is_some_and(is_plain)
+            && self.words.get(self.at).is_some_and(is_plain)
+            && self.words.iter().all(is_data)
+            && !leads_away
     }
 
     fn line(&self, number: u64) -> String {
@@ -75,7 +81,8 @@ impl Asked {
         );
         for word in &self.words {
             line.push(' ');
-            line.push_str(&coded(word.as_bytes()));
+            // Some rules give an earlier word to the shell once more.
+            line.push_str(&coded(word.replace(RUNS, "_").as_bytes()));
         }
         line.push('\n');
         line
@@ -285,7 +292,10 @@ mod tests {
             assert!(!asked(&["cat", word]).is_harmless(), "{word}");
             assert!(!asked(&[word, ""]).is_harmless(), "{word}");
         }
-        assert!(asked(&["cat", "$HOME/a b;c\n'\""]).is_harmless());
+        for word in ["$HOME/a", "a;b", "a|b", "a&b", "a>b", "a\nb", "(a"] {
+            assert!(!asked(&["cat", word]).is_harmless(), "{word}");
+        }
+        assert!(asked(&["cat", "a b*'\""]).is_harmless());
         assert!(!Asked::default().is_harmless());
     }
 
@@ -308,7 +318,8 @@ mod tests {
         asked.folder = Some("/ф".into());
         assert_eq!(
             asked.line(7),
-            "7 =\\x2f\\xd1\\x84 2 0 =cat =a\\x20b\\x3b\\x24HOME\\x0a\\x27 =\n"
+            // What a rule could run in another word is taken out of it.
+            "7 =\\x2f\\xd1\\x84 2 0 =cat =a\\x20b\\x5f\\x5fHOME\\x5f\\x27 =\n"
         );
     }
 }

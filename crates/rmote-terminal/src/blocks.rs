@@ -98,6 +98,8 @@ pub struct Blocks {
     typing: Option<Place>,
     /// This shell has marked a prompt.
     is_heard: bool,
+    /// The shell may write something at the right edge of its line.
+    has_right_prompt: bool,
     /// The places that are marked while another screen hides them.
     marked: Vec<Place>,
     /// Lines above the usual screen when another one came before it.
@@ -168,7 +170,8 @@ impl Blocks {
         let cursor = term.grid().cursor.point;
         let line = self.top(term) + i64::from(cursor.line.0);
         match sign.split_once(';').unwrap_or((sign, "")) {
-            ("A", _) => {
+            ("A", more) => {
+                self.has_right_prompt = more == "r";
                 self.is_heard = true;
                 // A prompt inside of a command: such as after `sudo -i`.
                 self.leave(line);
@@ -239,7 +242,8 @@ impl Blocks {
         let cursor = term.grid().cursor.point;
         self.line(term, from.0).map_or_else(String::new, |first| {
             // The shell has gone to the next line before it runs anything.
-            line::typed(term, first, from.1, cursor.line.max(first + 1))
+            let end = cursor.line.max(first + 1);
+            line::typed(term, first, from.1, end, self.has_right_prompt)
         })
     }
 
@@ -247,7 +251,7 @@ impl Blocks {
     pub fn on_line<T>(&self, term: &Term<T>) -> Option<line::Line> {
         let (row, column) = self.typing?;
         let row = self.line(term, row)?;
-        line::read(term, row, column)
+        line::read(term, row, column, self.has_right_prompt)
     }
 
     /// Throws away the oldest lines above what is kept, and counts them.

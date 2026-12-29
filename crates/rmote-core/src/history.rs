@@ -106,6 +106,7 @@ const NAMES: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
+    "pass",
     "pwd",
     "token",
     "secret",
@@ -134,6 +135,15 @@ const MYSQL: &[&str] = &[
     "mariadb-dump",
 ];
 
+const LDAP: &[&str] = &[
+    "ldapsearch",
+    "ldapadd",
+    "ldapmodify",
+    "ldapdelete",
+    "ldappasswd",
+    "ldapwhoami",
+];
+
 /// Whether a password or a key seems to stand in it. Not every one can be known.
 pub fn has_secret(command: &str) -> bool {
     let lower = command.to_lowercase();
@@ -145,6 +155,10 @@ pub fn has_secret(command: &str) -> bool {
         || KEYS.iter().any(|key| has_word(&lower, key))
         || has_address(&lower)
         || NAMES.iter().any(|name| names_secret(&lower, name))
+        || lower.match_indices("_key=").any(|(at, sign)| {
+            let value = lower[at + sign.len()..].chars().next();
+            value.is_some_and(|letter| !letter.is_whitespace() && letter != '$')
+        })
         || is_given(command)
 }
 
@@ -186,6 +200,10 @@ fn names_secret(lower: &str, name: &str) -> bool {
     lower.match_indices(name).any(|(at, _)| {
         let begin = lower[..at].trim_end_matches(is_of_name);
         let word = &lower[begin.len()..at];
+        // Such as `compass` and `bypass`.
+        if name == "pass" && word.ends_with(char::is_alphabetic) {
+            return false;
+        }
         // Its value is somewhere else.
         if begin.ends_with('$') || begin.ends_with("${") {
             return false;
@@ -240,7 +258,26 @@ fn is_given(command: &str) -> bool {
         password.is_some_and(|(_, password)| !password.is_empty() && !is_variable(password))
     };
     let glued = |word: &&str| word.starts_with("-p") && word.len() > 2 && !is_variable(&word[2..]);
+    // Short options in one word, the last of which takes the next word: `-su name:password`.
+    let joined = || {
+        let is_joined = |word: &str| {
+            let letters = word.strip_prefix('-').unwrap_or_default();
+            letters.len() > 1
+                && letters.ends_with('u')
+                && letters.chars().all(|letter| letter.is_ascii_alphabetic())
+        };
+        let mut pairs = words.windows(2);
+        pairs.any(|pair| is_joined(pair[0]) && with_user(Some(pair[1])))
+    };
+    let has_letter = |letter: char| {
+        let mut options = words.iter().filter_map(|word| word.strip_prefix('-'));
+        options.any(|option| !option.starts_with('-') && option.contains(letter))
+    };
     has(MYSQL) && words.iter().any(glued)
+        || has(&["curl"]) && joined()
+        || has(&["htpasswd"]) && has_letter('b')
+        || has(LDAP) && is_said(given("-w"))
+        || has(&["smbclient", "rpcclient"]) && given("-U").is_some_and(|user| user.contains('%'))
         || has(&["curl"])
             && ["-u", "--user ", "--user", "-U"]
                 .iter()
@@ -296,6 +333,18 @@ mod tests {
             "redis-cli -a hunter2 ping",
             "git remote set-url origin ghp_16C7e42F292c6912E7710c838347Ae178B4a",
             "mysql --passwd hunter2",
+            "export DB_PASS=hunter2",
+            "app --pass hunter2",
+            "app -pass=hunter2",
+            "curl -su me:hunter2 https://x",
+            "curl -fsSLu 'me:hunter2' https://x",
+            "openssl rsa -in a -passin pass:hunter2",
+            "htpasswd -b users me hunter2",
+            "htpasswd -nbB me hunter2",
+            "ldapsearch -x -w hunter2 -b dc=shop",
+            "smbclient //web/a -U me%hunter2",
+            "PRIVATE_KEY=abc x",
+            "ENCRYPTION_KEY=abc ./run",
         ] {
             assert!(!may_be_kept(command), "{command}");
         }
@@ -323,6 +372,14 @@ mod tests {
             "grep -r password .",
             "ls --token-file=/etc/token",
             "vim password.txt && mkdir -p a/b",
+            "./compass --all",
+            "make pass",
+            "curl -sSL https://example.com:443/a",
+            "openssl rsa -passin env:SECRET",
+            "htpasswd -c users me",
+            "ls -w 80",
+            "ssh-keygen -t ed25519 -f key=a",
+            "KEY=a env",
         ] {
             assert!(may_be_kept(command), "{command}");
         }

@@ -5,7 +5,11 @@ use std::{iter, ops::Range};
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line as Row},
-    term::{Term, cell::Flags},
+    term::{
+        Term,
+        cell::{Cell, Flags},
+    },
+    vte::ansi::{Color, NamedColor},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -20,6 +24,8 @@ pub struct Line {
     pub column: u16,
     /// How many columns the screen has.
     pub columns: u16,
+    /// The shell suggests in grey how to go on. That is not part of the text.
+    pub has_suggestion: bool,
 }
 
 impl Line {
@@ -141,8 +147,29 @@ pub fn is_only_data(text: &str) -> bool {
 
 /// The letters of one line, however many rows it takes, and where each of them stands.
 struct Letters {
-    all: Vec<(char, i32, usize)>,
+    all: Vec<Letter>,
     last: i32,
+}
+
+struct Letter {
+    sign: char,
+    line: i32,
+    column: usize,
+    is_grey: bool,
+}
+
+/// As zsh and fish write what they suggest.
+fn is_grey(cell: &Cell) -> bool {
+    cell.flags.contains(Flags::DIM)
+        || match cell.fg {
+            Color::Named(color) => color == NamedColor::BrightBlack,
+            Color::Indexed(number) => number == 8 || (232..=246).contains(&number),
+            Color::Spec(color) => {
+                let most = color.r.max(color.g).max(color.b);
+                let least = color.r.min(color.g).min(color.b);
+                most - least <= 16 && most <= 160
+            }
+        }
 }
 
 fn letters<T>(term: &Term<T>, row: Row, column: usize) -> Letters {
@@ -160,7 +187,13 @@ fn letters<T>(term: &Term<T>, row: Row, column: usize) -> Letters {
             if !cell.flags.intersects(spacers) {
                 let marks = cell.zerowidth().unwrap_or_default().iter().copied();
                 let all = iter::once(cell.c).chain(marks);
-                letters.all.extend(all.map(|letter| (letter, line, place)));
+                let is_grey = is_grey(cell);
+                letters.all.extend(all.map(|sign| Letter {
+                    sign,
+                    line,
+                    column: place,
+                    is_grey,
+                }));
             }
         }
         if !cells[term.last_column()].flags.contains(Flags::WRAPLINE) {
@@ -171,18 +204,18 @@ fn letters<T>(term: &Term<T>, row: Row, column: usize) -> Letters {
 }
 
 /// How many letters are left without what stands at the right edge, far from everything else.
-fn without_right_prompt(all: &[(char, i32, usize)], from: usize, columns: usize) -> usize {
-    let end = all.iter().rposition(|(letter, ..)| *letter != ' ');
+fn length(all: &[Letter], from: usize, columns: usize, has_right_prompt: bool) -> usize {
+    let end = all.iter().rposition(|letter| letter.sign != ' ');
     let Some(end) = end.filter(|end| *end >= from) else {
         return from.min(all.len());
     };
     // Shells leave a column free there, or none.
-    if all[end].2 + 2 < columns {
+    if !has_right_prompt || all[end].column + 2 < columns {
         return end + 1;
     }
     let mut gap = 0;
-    for (ix, (letter, ..)) in all.iter().enumerate().take(end).skip(from) {
-        if *letter == ' ' {
+    for (ix, letter) in all.iter().enumerate().take(end).skip(from) {
+        if letter.sign == ' ' {
             gap += 1;
         } else {
             if gap >= 2 {
@@ -196,16 +229,16 @@ fn without_right_prompt(all: &[(char, i32, usize)], from: usize, columns: usize)
 }
 
 /// What stands on the line that begins there, while the cursor is on it.
-pub fn read<T>(term: &Term<T>, row: Row, column: usize) -> Option<Line> {
+pub fn read<T>(term: &Term<T>, row: Row, column: usize, has_right_prompt: bool) -> Option<Line> {
     let letters = letters(term, row, column);
     let cursor = term.grid().cursor.point;
     if row.0 < 0 || !(row.0..=letters.last).contains(&cursor.line.0) {
         return None;
     }
-    let before = |(_, line, place): &(char, i32, usize)| {
-        (*line, *place) < (cursor.line.0, cursor.column.0) || {
+    let before = |letter: &Letter| {
+        (letter.line, letter.column) < (cursor.line.0, cursor.column.0) || {
             // Behind the last column: the next letter goes to the next row.
-            *line == cursor.line.0 && term.grid().cursor.input_needs_wrap
+            letter.line == cursor.line.0 && term.grid().cursor.input_needs_wrap
         }
     };
     let at = letters
@@ -216,31 +249,36 @@ pub fn read<T>(term: &Term<T>, row: Row, column: usize) -> Option<Line> {
     if cursor.line == row && cursor.column.0 < column {
         return None;
     }
-    let end = without_right_prompt(&letters.all, at, term.columns()).max(at);
+    let end = length(&letters.all, at, term.columns(), has_right_prompt).max(at);
+    let mut rest = letters.all[at..end].iter().filter(|it| it.sign != ' ');
+    let mut typed = letters.all[..at].iter().filter(|it| it.sign != ' ');
+    let has_suggestion = end > at && rest.all(|it| it.is_grey) && typed.any(|it| !it.is_grey);
+    let end = if has_suggestion { at } else { end };
     let narrow = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
     Some(Line {
-        text: letters.all[..end]
-            .iter()
-            .map(|(letter, ..)| letter)
-            .collect(),
+        text: letters.all[..end].iter().map(|it| it.sign).collect(),
         cursor: at,
         row: u16::try_from(row.0).ok()?,
         column: narrow(column),
         columns: narrow(term.columns()),
+        has_suggestion,
     })
 }
 
 /// What was typed there before Enter, down to the row before `end`.
-pub fn typed<T>(term: &Term<T>, row: Row, column: usize, end: Row) -> String {
+pub fn typed<T>(
+    term: &Term<T>,
+    row: Row,
+    column: usize,
+    end: Row,
+    has_right_prompt: bool,
+) -> String {
     let mut text = String::new();
     let (mut row, mut column) = (row, column);
     loop {
         let letters = letters(term, row, column);
-        let count = without_right_prompt(&letters.all, 0, term.columns());
-        let part: String = letters.all[..count]
-            .iter()
-            .map(|(letter, ..)| letter)
-            .collect();
+        let count = length(&letters.all, 0, term.columns(), has_right_prompt);
+        let part: String = letters.all[..count].iter().map(|it| it.sign).collect();
         if text.is_empty() {
             text = part;
         } else {
@@ -268,6 +306,42 @@ mod tests {
         screen.listen_for("w".to_owned());
         screen.feed(text.as_bytes());
         screen.line()
+    }
+
+    /// As in zsh and fish.
+    fn read_with_right_prompt(text: &str) -> (String, usize) {
+        let mut screen = Screen::new(Size::new(20, 6), Colors::default());
+        screen.listen_for("w".to_owned());
+        screen.feed(text.replace("133;A;w", "133;A;r;w").as_bytes());
+        let line = screen.line().unwrap();
+        (line.text, line.cursor)
+    }
+
+    #[test]
+    fn a_suggestion_of_the_shell_is_not_typed() {
+        for grey in ["90", "2", "38;5;8", "38;5;242", "38;2;85;85;85"] {
+            let text = format!("{A}$ {B}git ch\x1b[{grey}meckout main\x1b[0m\r\x1b[8C");
+            let line = line(&text).unwrap();
+            assert_eq!((line.text.as_str(), line.cursor), ("git ch", 6), "{grey}");
+            assert!(line.has_suggestion && line.is_at_end());
+        }
+        // Typed letters with the cursor among them, coloured or all in grey.
+        for color in ["0", "32", "38;5;208"] {
+            let text = format!("{A}$ {B}git \x1b[{color}mcheckout\x1b[0m\x1b[4D");
+            let line = line(&text).unwrap();
+            assert_eq!((line.text.as_str(), line.cursor), ("git checkout", 8));
+            assert!(!line.has_suggestion);
+        }
+        let grey = format!("{A}$ {B}\x1b[90mgit checkout\x1b[0m\x1b[4D");
+        assert_eq!(read(&grey), ("git checkout".to_owned(), 8));
+    }
+
+    #[test]
+    fn two_spaces_do_not_cut_a_command_of_bash() {
+        let command = "rm /one  /two/three";
+        let shown = format!("{A}$ {B}rm /one  /two/thr\x1b[2D");
+        assert_eq!(read(&shown).0, "rm /one  /two/thr");
+        assert_eq!(read(&format!("{A}$ {B}{command}")).0, command);
     }
 
     fn read(text: &str) -> (String, usize) {
@@ -314,7 +388,11 @@ mod tests {
         for (right, back) in [("main", 13), ("main ", 13), ("x", 10)] {
             let gap = " ".repeat(20 - 4 - right.len());
             let text = format!("{A}$ {B}ls{gap}{right}\r\x1b[4C");
-            assert_eq!(read(&text), ("ls".to_owned(), 2), "{right:?} {back}");
+            assert_eq!(
+                read_with_right_prompt(&text),
+                ("ls".to_owned(), 2),
+                "{right:?} {back}"
+            );
         }
         // One space is no gap, and the text of a program is far from the edge.
         let text = format!("{A}$ {B}echo a b c d e f g\x1b[5D");
@@ -351,7 +429,7 @@ mod tests {
             screen.feed(format!("{A}$ {B}{typed}\r\n\x1b]133;C;w\x07").as_bytes());
             screen.blocks()[0].command.clone()
         };
-        assert_eq!(command("ls            main "), "ls");
+        assert_eq!(command("ls            main "), "ls            main");
         assert_eq!(
             command("for i in 1 2; do\r\n> echo\r\n> done"),
             "for i in 1 2; do\necho\ndone"
@@ -360,6 +438,15 @@ mod tests {
             command("echo one two three four five"),
             "echo one two three four five"
         );
+    }
+
+    #[test]
+    fn a_right_prompt_is_no_part_of_a_command() {
+        let mut screen = Screen::new(Size::new(20, 6), Colors::default());
+        screen.listen_for("w".to_owned());
+        let begin = "\x1b]133;A;r;w\x07";
+        screen.feed(format!("{begin}$ {B}ls            main \r\n\x1b]133;C;w\x07").as_bytes());
+        assert_eq!(screen.blocks()[0].command, "ls");
     }
 
     fn split(text: &str) -> Vec<(String, bool)> {

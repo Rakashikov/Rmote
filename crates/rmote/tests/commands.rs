@@ -677,3 +677,21 @@ async fn several_lines_ask_before_they_run(cx: &mut TestAppContext) {
     window.click_label("Run", cx);
     window.until_so("both", cx, |cx| window.blocks(cx).len() == 2);
 }
+
+#[gpui_kit::test]
+async fn nothing_is_typed_into_a_program(cx: &mut TestAppContext) {
+    let (_before, _web, window) = listed(cx).await;
+    window.runs("echo one", cx);
+    window.until_so("the command", cx, |cx| window.remembers(cx).len() == 1);
+    let terminal = window.terminal(cx);
+    // Such as vim.
+    let begin = b"\x1b[?1049h".to_vec();
+    terminal.update(cx, |terminal, cx| terminal.send(begin, cx));
+    window.until_so("the other screen", cx, |cx| window.text(cx).is_empty());
+    window.keys("ctrl-shift-r", cx);
+    window.until_seen("command history", cx);
+    window.keys("enter", cx);
+    terminal.update(cx, |terminal, _| terminal.hook_here());
+    window.rest(cx);
+    assert_eq!(window.text(cx), "");
+}
