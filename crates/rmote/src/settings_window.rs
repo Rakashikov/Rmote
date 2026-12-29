@@ -332,7 +332,7 @@ impl SettingsView {
             ),
             toggle(
                 "Greet on a server",
-                "Where you are, on which way, and what is switched on",
+                "How it is, who works there, and what needs attention",
                 choices.greets,
                 |choices, is_on| choices.greets = is_on,
                 cx,
