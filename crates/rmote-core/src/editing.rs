@@ -36,6 +36,8 @@ pub struct Editing {
     /// The copy as it was sent or fetched last.
     here: Stamp<SystemTime>,
     there: Stamp<u32>,
+    /// The copy at the last look.
+    seen: Option<Stamp<SystemTime>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,7 @@ impl Editing {
                 time: None,
             },
             there,
+            seen: None,
         };
         let told = Arc::new(Progress::default());
         let done = download(files, remote, &this.folder, Clash::Ask, &told).await?;
@@ -122,6 +125,13 @@ impl Editing {
         // Some programs delete the old one first.
         let now = self.look_here().await;
         now.is_ok_and(|now| now != self.here)
+    }
+
+    /// The same, but only when it has not changed since the last look: somebody may still write.
+    pub async fn has_settled(&mut self) -> bool {
+        let now = self.look_here().await.ok();
+        let before = std::mem::replace(&mut self.seen, now);
+        now.is_some_and(|now| now != self.here) && now == before
     }
 
     /// Sends what was saved. `anyway` also over the change of somebody else.

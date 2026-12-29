@@ -115,7 +115,11 @@ fn apply(
 }
 
 impl Properties {
-    fn new(item: Item, path: RemotePath, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut item: Item, path: RemotePath, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if item.kind == Kind::Link {
+            // The server would change those of the file it leads to.
+            item.mode = None;
+        }
         let mode = item.mode.unwrap_or_default();
         let number = cx.new(|cx| InputState::new(window, cx).default_value(format!("{mode:03o}")));
         let subscription = cx.subscribe(&number, |this: &mut Self, number, event, cx| {
@@ -266,6 +270,11 @@ impl Render for Properties {
             .child(v_flex().gap_1().children(facts))
             .children(has_rights.then(|| self.render_rights(cx)))
             .children(has_rights.then_some(number))
+            .children((self.item.kind == Kind::Link).then(|| {
+                div()
+                    .text_color(colors.muted_foreground)
+                    .child("A link has no rights of its own. Those of the file it leads to count.")
+            }))
             .children(self.is_wrong.then(|| {
                 div()
                     .id("wrong rights")

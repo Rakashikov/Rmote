@@ -1195,3 +1195,77 @@ async fn close_when_done_stays_after_a_failure(cx: &mut TestAppContext) {
     window.let_time_pass(cx);
     assert_eq!(window.count(cx), 1);
 }
+
+/// `notes.txt` in the editor, and the file on this computer.
+async fn edited(tree: &Tree, cx: &mut TestAppContext) -> (Before, Fixture, PathBuf) {
+    let (before, window) = open(tree, cx).await;
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.keys("f4", cx);
+    window.until_seen("edited files", cx);
+    let (_, file) = window.opened().remove(0);
+    (before, window, file)
+}
+
+#[gpui_kit::test]
+async fn a_tab_with_an_open_file_asks_before_it_closes(cx: &mut TestAppContext) {
+    let (_before, window, file) = edited(&home(), cx).await;
+    window.keys("ctrl-shift-w", cx);
+    window.until_seen("still running", cx);
+    window.click("keep running", cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.count(cx), 1);
+    assert!(file.exists());
+    window.keys("ctrl-shift-w", cx);
+    window.click("stop and close", cx);
+    window.until("no tab", cx, |cx| window.count(cx) == 0);
+}
+
+#[gpui_kit::test]
+async fn what_was_not_sent_is_not_thrown_away_by_one_click(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window, file) = edited(&tree, cx).await;
+    tree.rewrite("/home/me/notes.txt", b"theirs");
+    fs::write(&file, "mine").unwrap();
+    window.until("the question", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        window.sees("send mine", cx)
+    });
+    window.click("stop editing", cx);
+    window.until_seen("not sent", cx);
+    window.presses("enter", cx);
+    window.let_time_pass(cx);
+    assert!(window.sees("edited files", cx) && file.exists());
+    window.click("stop editing", cx);
+    window.click("throw away", cx);
+    window.until("the end", cx, |cx| !window.sees("edited files", cx));
+}
+
+#[gpui_kit::test]
+async fn an_edited_file_does_not_go_to_another_server(cx: &mut TestAppContext) {
+    let tree = home();
+    let (before, window, file) = edited(&tree, cx).await;
+    before.server.stay_away(true);
+    before.server.hang_up();
+    window.until_seen("connection lost", cx);
+    let mut web = window.hosts(cx).hosts()[0].clone();
+    web.address = "me@127.0.0.1:1".parse().unwrap();
+    window.change(Change::Put(web), cx);
+    fs::write(&file, "mine").unwrap();
+    before.server.stay_away(false);
+    // Where it came from.
+    window.until("the way back", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        tree.read("/home/me/notes.txt") == Some(b"mine".to_vec())
+    });
+}
+
+#[gpui_kit::test]
+async fn a_link_shows_no_rights_of_its_own(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.link("/home/me/a-link", "/home/me/notes.txt");
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("a-link", Modifiers::default(), cx);
+    window.keys("alt-enter", cx);
+    window.until_seen("properties", cx);
+    assert!(!window.sees("rights number", cx));
+}

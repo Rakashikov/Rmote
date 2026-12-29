@@ -21,45 +21,21 @@ pub struct Opener(pub Rc<Open>);
 
 impl Global for Opener {}
 
-/// Windows would run these, and nobody expects that of a file that is only looked at.
-const RUNS: [&str; 30] = [
-    "exe",
-    "com",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "msi",
-    "msp",
-    "mst",
-    "scr",
-    "hta",
-    "cpl",
-    "reg",
-    "lnk",
-    "pif",
-    "jar",
-    "inf",
-    "msc",
-    "application",
-    "gadget",
-    "chm",
-    "url",
-    "scf",
-    "ws",
+/// Windows only shows these. It may run anything else: every language that is installed here can
+/// put its own files among the programs, and nobody expects that of a file that is looked at.
+const SHOWN: [&str; 44] = [
+    "txt", "log", "pdf", "rtf", "csv", "tsv", "epub", "djvu", "docx", "xlsx", "pptx", "odt", "ods",
+    "odp", "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic", "avif", "mp3",
+    "wav", "ogg", "flac", "m4a", "mp4", "mkv", "avi", "mov", "webm", "zip", "7z", "rar", "gz",
+    "tgz", "tar", "bz2", "xz", "zst",
 ];
 
+/// Whether it is opened as text instead.
 pub fn runs(file: &Path) -> bool {
     let ending = file
         .extension()
         .map(|it| it.to_string_lossy().to_lowercase());
-    ending.is_some_and(|ending| RUNS.contains(&ending.as_str()))
+    !ending.is_some_and(|ending| SHOWN.contains(&ending.as_str()))
 }
 
 pub fn open(how: How, file: &Path, cx: &mut App) -> io::Result<()> {
@@ -86,10 +62,19 @@ mod tests {
 
     #[test]
     fn a_program_is_not_run() {
-        for name in ["setup.EXE", "run.ps1", "a.txt.js"] {
+        // Whatever a language has put into Windows for its files.
+        for name in [
+            "setup.EXE",
+            "run.ps1",
+            "a.txt.js",
+            "deploy.sh",
+            "x.py",
+            "a.new",
+            "exe",
+        ] {
             assert!(runs(Path::new(name)), "{name}");
         }
-        for name in ["photo.jpg", "nginx.conf", "exe", "deploy.sh"] {
+        for name in ["photo.JPG", "book.pdf", "notes.txt"] {
             assert!(!runs(Path::new(name)), "{name}");
         }
     }

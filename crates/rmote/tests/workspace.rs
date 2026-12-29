@@ -592,8 +592,7 @@ async fn selecting_ends_with_the_button(cx: &mut TestAppContext) {
 async fn an_ended_program_leaves_nothing_behind(cx: &mut TestAppContext) {
     let window = Fixture::open(cmd(&[]), cx).await;
     window.prompt(cx);
-    window.command("exit", cx);
-    // As if it had said this last: frame signs, insert mode, another colour, and half a picture.
+    // As if it had said this and then ended, before anything else is seen: frame signs, insert mode, another colour, and half a picture.
     window.terminal(cx).update(cx, |terminal, cx| {
         terminal.look(
             |screen| {
@@ -602,6 +601,7 @@ async fn an_ended_program_leaves_nothing_behind(cx: &mut TestAppContext) {
             cx,
         );
     });
+    window.command("exit", cx);
     window.until_state(cx, &State::Ended { code: Some(0) });
     let modes = window
         .terminal(cx)

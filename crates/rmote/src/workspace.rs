@@ -152,6 +152,31 @@ enum End {
     Program,
 }
 
+/// What is not a transfer, and would be lost all the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AtStake {
+    /// Files that are open in programs here.
+    pub open: usize,
+    /// Those of them with something that the server does not have.
+    pub unsent: usize,
+    /// Folders where the server copies, packs or deletes.
+    pub at_work: usize,
+}
+
+impl AtStake {
+    fn of(tab: &Tab, cx: &App) -> Self {
+        let Some(files) = &tab.files else {
+            return Self::default();
+        };
+        let files = files.read(cx);
+        Self {
+            open: files.edited(),
+            unsent: files.unsent(),
+            at_work: files.is_at_work().into(),
+        }
+    }
+}
+
 struct Tab {
     /// Of a program. A server has its own.
     name: SharedString,
@@ -894,6 +919,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Several tabs may share a connection, and any of them may hold a file of it.
+        let held: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| AtStake::of(tab, cx) != AtStake::default())
+            .filter_map(|tab| tab.connection(cx).cloned())
+            .collect();
         for tab in &mut self.tabs {
             let hosts = library.read(cx).hosts();
             let Some(host) = tab.host(cx).and_then(|id| hosts.host(id)).cloned() else {
@@ -901,9 +933,15 @@ impl Workspace {
             };
             let route = hosts.route(&host);
             match tab.connection(cx).cloned() {
-                Some(connection) => connection.update(cx, |connection, cx| {
-                    connection.adopt(&host, route, cx);
-                }),
+                Some(connection) => {
+                    let is_held = held.contains(&connection);
+                    let rules = self.keeper.read(cx).rules();
+                    let user = host.credential.and_then(|id| rules.credential(id));
+                    let user = user.map(|credential| credential.user.clone());
+                    connection.update(cx, |connection, cx| {
+                        connection.adopt(&host, route, user, is_held, cx);
+                    })
+                }
                 None => tab.name = host.name.clone().into(),
             }
             let options = host.options.terminal;
@@ -1432,6 +1470,23 @@ impl Workspace {
         }
     }
 
+    /// What of its files would end with it.
+    fn held_by(&self, end: &End, cx: &App) -> AtStake {
+        let ended = self.tabs.iter().filter(|tab| match end {
+            End::Tab(terminal) => tab.terminal == *terminal,
+            End::Connection(connection) => tab.connection(cx) == Some(connection),
+            End::Window | End::Program => true,
+        });
+        ended.fold(AtStake::default(), |all, tab| {
+            let one = AtStake::of(tab, cx);
+            AtStake {
+                open: all.open + one.open,
+                unsent: all.unsent + one.unsent,
+                at_work: all.at_work + one.at_work,
+            }
+        })
+    }
+
     /// Whose transfers would stop.
     fn ended_by(&self, end: &End, cx: &App) -> Vec<Entity<Connection>> {
         let is_ended = |tab: &&Tab| match end {
@@ -1472,7 +1527,8 @@ impl Workspace {
     fn may_end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let connections = self.ended_by(&end, cx);
         let count = unfinished(&connections, cx);
-        if count == 0 && !self.is_missed(&end, cx) {
+        let held = self.held_by(&end, cx);
+        if count == 0 && held == AtStake::default() && !self.is_missed(&end, cx) {
             return true;
         }
         if std::mem::replace(&mut self.is_asking_to_stop, true) {
@@ -1491,7 +1547,7 @@ impl Workspace {
                 }
             });
         };
-        file_questions::stop(connections, then, window, cx);
+        file_questions::stop(connections, held, then, window, cx);
         false
     }
 
@@ -1512,7 +1568,8 @@ impl Workspace {
                 cx.background_executor().timer(WAIT_FOR_FILES).await;
                 let is_over = this.update_in(cx, |this, window, cx| {
                     let connections = this.ended_by(&end, cx);
-                    if unfinished(&connections, cx) > 0 {
+                    let held = this.held_by(&end, cx);
+                    if unfinished(&connections, cx) + held.at_work > 0 {
                         return false;
                     }
                     let transfers = connections
@@ -1522,7 +1579,11 @@ impl Workspace {
                         matches!(one.state, rmote_core::State::Failed(_))
                             && !before.contains(&one.id)
                     });
-                    if let Some(one) = failed.next() {
+                    if held.unsent > 0 {
+                        let why =
+                            "What you have edited is not on the server yet, so nothing was closed.";
+                        window.push_notification(Notification::warning(why), cx);
+                    } else if let Some(one) = failed.next() {
                         let why = format!("{} did not arrive, so nothing was closed.", one.name);
                         window.push_notification(Notification::warning(why), cx);
                     } else {

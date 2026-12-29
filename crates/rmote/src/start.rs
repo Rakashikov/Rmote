@@ -301,6 +301,21 @@ impl Workspace {
             };
             known.to_owned()
         });
+        let visited = div()
+            .id((if works { "works" } else { "visited" }, ix))
+            .test_support()
+            .flex_none()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(if works {
+                colors.success
+            } else {
+                colors.muted_foreground
+            })
+            .child(if works {
+                "Connected".to_owned()
+            } else {
+                ago(recent.at, now(), &TimeZone::system())
+            });
         h_flex()
             .id(("recent", ix))
             .test_support()
@@ -344,7 +359,9 @@ impl Workspace {
                                     .size(theme::SMALL_ICON)
                                     .flex_none()
                                     .text_color(colors.muted_foreground)
-                            })),
+                            }))
+                            .child(div().flex_1())
+                            .child(visited),
                     )
                     .child(
                         div()
@@ -362,23 +379,6 @@ impl Workspace {
                             .text_color(colors.muted_foreground)
                             .child(known),
                     ),
-            )
-            .child(
-                div()
-                    .id((if works { "works" } else { "visited" }, ix))
-                    .test_support()
-                    .flex_none()
-                    .text_size(theme::SMALL_TEXT)
-                    .text_color(if works {
-                        colors.success
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .child(if works {
-                        "Connected".to_owned()
-                    } else {
-                        ago(recent.at, now(), &TimeZone::system())
-                    }),
             )
             .context_menu(move |menu, _, _| {
                 let copied = copied.clone();

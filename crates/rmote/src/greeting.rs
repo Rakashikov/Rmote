@@ -284,11 +284,11 @@ fn life(health: &Health) -> Vec<Ranked> {
 }
 
 /// Lets go of what matters least until the rest can be seen at once, with the edges between the
-/// parts and the line of the shell.
+/// parts, the line of the shell, and the question about the password that comes above.
 fn shorten(parts: &mut Vec<Vec<Ranked>>, lines: usize) {
     loop {
         parts.retain(|part| !part.is_empty());
-        let needed = parts.iter().map(|part| part.len() + 1).sum::<usize>() + 3;
+        let needed = parts.iter().map(|part| part.len() + 1).sum::<usize>() + 5;
         let ranks = parts.iter().flatten().map(|(rank, _)| *rank);
         let least = ranks.min().filter(|rank| *rank < MUST);
         let Some(least) = least.filter(|_| needed > lines) else {
@@ -565,8 +565,8 @@ mod tests {
             ..health()
         });
         let rows = plain(&facts, 80, 18);
-        // The shell needs the last one.
-        assert!(rows.len() < 18, "{rows:#?}");
+        // The shell needs the last one, and a question may take two.
+        assert!(rows.len() < 16, "{rows:#?}");
         let text = rows.join("\n");
         for part in ["web-01", "Memory", "Disk /", "Ubuntu", "nginx has failed"] {
             assert!(text.contains(part), "{part} is not in\n{text}");

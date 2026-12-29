@@ -32,6 +32,7 @@ use crate::{
     file_panel::{FilePanel, bytes, minute},
     popup, theme,
     transfer_list::{percent, said},
+    workspace::AtStake,
 };
 
 /// Why this is no name on a server.
@@ -473,6 +474,7 @@ const SHOWN: usize = 3;
 /// Something goes to or from a server, and it would end now.
 pub fn stop(
     connections: Vec<Entity<Connection>>,
+    held: AtStake,
     then: impl Fn(Stop, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -488,6 +490,9 @@ pub fn stop(
         let running: Vec<_> = transfers.filter(|one| !one.state.is_over()).collect();
         let count = running.len();
         let title = match count {
+            0 if held.at_work > 0 => "The server is still at work".to_owned(),
+            0 if held.unsent > 0 => "Your changes are not on the server yet".to_owned(),
+            0 if held.open > 0 => "A file is still open on this computer".to_owned(),
             0 => "Close this tab?".to_owned(),
             1 => "A file is still on its way".to_owned(),
             count => format!("{count} files are still on their way"),
@@ -516,7 +521,19 @@ pub fn stop(
                     .gap_2()
                     .children(cards)
                     .children(more)
-                    .child(div().text_color(colors.muted_foreground).child(if count == 0 {
+                    .children((held.open > 0).then(|| {
+                        let files = match held.open {
+                            1 => "1 file is".to_owned(),
+                            count => format!("{count} files are"),
+                        };
+                        div().text_color(colors.warning).child(format!(
+                            "{files} open in a program here. What you save there from now on \
+                             reaches the server no more, and the copy here is deleted."
+                        ))
+                    }))
+                    .child(div().text_color(colors.muted_foreground).child(if held.at_work > 0 {
+                        "What it copies, moves, packs or deletes may stay half done."
+                    } else if count == 0 {
                         "The connection works. Programs that run in this tab end with it."
                     } else {
                         "If you stop now, half a file is not kept. Files that would be replaced \
@@ -533,7 +550,7 @@ pub fn stop(
                         }),
                         Stop::Now,
                     ))
-                    .children((count > 0).then(|| {
+                    .children((count + held.at_work > 0).then(|| {
                         let when = Button::new("close when done").label("Close when done");
                         button(when, Stop::WhenDone)
                     }))

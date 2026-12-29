@@ -10,14 +10,15 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, StyledExt as _, TitleBar, WindowExt as _,
-        button::{Button, ButtonVariant},
+        button::{Button, ButtonVariant, ButtonVariants as _},
+        dialog::DialogFooter,
         h_flex,
         input::{Input, InputEvent, InputState},
         notification::Notification,
@@ -382,6 +383,8 @@ impl PasswordsWindow {
             "The servers in the list".into(),
             "The accounts there".into(),
         ];
+        let main = cx.focus_handle();
+        let focus = main.clone();
         let view = cx.entity();
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let (view, entries) = (view.clone(), entries.clone());
@@ -389,9 +392,6 @@ impl PasswordsWindow {
                 .confirm()
                 .width(theme::QUESTION_WIDTH)
                 .title(title.clone())
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Cancel")
                 .child(
                     div()
                         .id("delete question")
@@ -399,11 +399,32 @@ impl PasswordsWindow {
                         .text_sm()
                         .child(popup::fate(&goes, &stays, cx)),
                 )
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.delete(entries.clone(), window, cx));
-                    true
-                })
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("delete for good")
+                                .danger()
+                                .outline()
+                                .label("Delete")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    view.update(cx, |this, cx| {
+                                        this.delete(entries.clone(), window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("keep them")
+                                .primary()
+                                .track_focus(&main)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+                // Enter keeps them.
+                .on_ok(|_, _, _| true)
         });
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
     }
 
     fn delete(&mut self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
@@ -879,18 +900,50 @@ impl Render for PasswordsWindow {
 }
 
 /// Whatever is copied afterwards stays. It goes on when the window is closed meanwhile.
+/// What was copied last, until it has left the clipboard.
+#[derive(Default)]
+struct Copied {
+    secret: Option<Secret>,
+    /// Tells a second time of the same one from the first.
+    count: usize,
+}
+
+impl Global for Copied {}
+
 fn copy_for_a_while(secret: Secret, cx: &mut App) {
+    if !cx.has_global::<Copied>() {
+        // Nobody would do it afterwards.
+        cx.on_app_quit(|cx| {
+            forget_copied(cx);
+            std::future::ready(())
+        })
+        .detach();
+    }
     cx.write_to_clipboard(ClipboardItem::new_string(secret.reveal().to_owned()));
+    let copied = cx.default_global::<Copied>();
+    copied.secret = Some(secret);
+    copied.count += 1;
+    let count = copied.count;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(COPIED).await;
         cx.update(|cx| {
-            let now = cx.read_from_clipboard().and_then(|item| item.text());
-            if now.as_deref() == Some(secret.reveal()) {
-                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            if cx.default_global::<Copied>().count == count {
+                forget_copied(cx);
             }
         });
     })
     .detach();
+}
+
+/// Unless something else is in the clipboard by now.
+fn forget_copied(cx: &mut App) {
+    let Some(secret) = cx.default_global::<Copied>().secret.take() else {
+        return;
+    };
+    let now = cx.read_from_clipboard().and_then(|item| item.text());
+    if now.as_deref() == Some(secret.reveal()) {
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    }
 }
 
 /// Never over a file that is there, unless the user has said so. How many there were.

@@ -242,9 +242,17 @@ impl Connection {
     }
 
     /// The server was edited in the list, or one on the way to it. One that works stays where it is: programs run there.
-    pub fn adopt(&mut self, host: &Host, route: Route, cx: &mut Context<Self>) {
+    /// `user` is the one of its credential, and `is_held` while something of it is open here.
+    pub fn adopt(
+        &mut self,
+        host: &Host,
+        route: Route,
+        user: Option<String>,
+        is_held: bool,
+        cx: &mut Context<Self>,
+    ) {
         let is_elsewhere = self.address != host.address;
-        let is_busy = self.transfers.iter().any(|one| !one.state.is_over());
+        let is_busy = is_held || self.transfers.iter().any(|one| !one.state.is_over());
         // What waits for the other machine must not vanish, and must not go to this one.
         if is_elsewhere && (self.works() || is_busy) {
             // From now on the name belongs to another machine.
@@ -270,7 +278,7 @@ impl Connection {
         }
         self.address = host.address.clone();
         if self.settings.credential != host.credential {
-            self.user = None;
+            self.user = user;
         }
         self.settings.credential = host.credential;
         self.settings.way = host.way.clone();

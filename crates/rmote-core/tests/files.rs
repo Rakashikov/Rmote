@@ -1406,9 +1406,12 @@ fn a_saved_file_goes_back() {
     let mut editing = block_on(Editing::begin(&files, &path("/etc/app.conf"))).unwrap();
     assert_eq!(fs::read(editing.file()).unwrap(), b"one");
     assert!(!block_on(editing.is_changed()));
+    assert!(!block_on(editing.has_settled()));
     assert_eq!(block_on(editing.send(&files, false)), Ok(Saved::Same));
     fs::write(editing.file(), "two!").unwrap();
     assert!(block_on(editing.is_changed()));
+    assert!(!block_on(editing.has_settled()), "it may be half a file");
+    assert!(block_on(editing.has_settled()));
     assert_eq!(block_on(editing.send(&files, false)), Ok(Saved::Sent));
     assert_eq!(tree.read("/etc/app.conf"), Some(b"two!".to_vec()));
     assert_eq!(tree.mode("/etc/app.conf"), 0o600);

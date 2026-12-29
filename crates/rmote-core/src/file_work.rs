@@ -21,10 +21,11 @@ const SAID: usize = 4096;
 pub fn quoted(word: &[u8]) -> Vec<u8> {
     let mut quoted = vec![b'\''];
     for byte in word {
-        if *byte == b'\'' {
-            quoted.extend(br"'\''");
-        } else {
-            quoted.push(*byte);
+        match byte {
+            b'\'' => quoted.extend(br"'\''"),
+            // Between the quotes fish would read it together with what follows.
+            b'\\' => quoted.extend(br"'\\'"),
+            _ => quoted.push(*byte),
         }
     }
     quoted.push(b'\'');
@@ -264,6 +265,9 @@ mod tests {
         assert_eq!(quoted(b"a b"), b"'a b'");
         assert_eq!(quoted(b"$(rm -rf /)\n;"), b"'$(rm -rf /)\n;'");
         assert_eq!(quoted(b"it's"), br"'it'\''s'");
+        // In fish a backslash means something between the quotes, too.
+        assert_eq!(quoted(br"a\b"), br"'a'\\'b'");
+        assert_eq!(quoted(br"\'; id"), br"''\\''\''; id'");
         assert_eq!(quoted(b"caf\xe9"), b"'caf\xe9'");
         assert_eq!(command("cp -a", &[b"/a b", b"/c"]), b"cp -a '/a b' '/c'");
     }

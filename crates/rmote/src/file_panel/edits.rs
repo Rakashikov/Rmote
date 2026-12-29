@@ -2,6 +2,11 @@
 
 use std::time::Duration;
 
+use gpui_kit::component::{
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
+};
 use rmote_core::Saved;
 
 use super::*;
@@ -34,10 +39,26 @@ enum State {
     Failed(SharedString),
 }
 
+impl Edited {
+    fn is_unsent(&self) -> bool {
+        !matches!(self.state, State::Open | State::Sent(_))
+    }
+}
+
 impl FilePanel {
     /// How many files are open in programs here.
     pub fn edited(&self) -> usize {
         self.edits.len()
+    }
+
+    /// How many of them hold something that the server does not have.
+    pub fn unsent(&self) -> usize {
+        self.edits.iter().filter(|one| one.is_unsent()).count()
+    }
+
+    /// The server copies, packs or deletes something for it.
+    pub fn is_at_work(&self) -> bool {
+        self.doing.is_some()
     }
 
     pub(super) fn open_picked(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
@@ -121,6 +142,51 @@ impl FilePanel {
         self.edits.iter_mut().find(|one| one.id == id)
     }
 
+    fn ask_to_stop(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(one) = self.edit(id) else { return };
+        if !one.is_unsent() {
+            self.stop_edit(id, cx);
+            return;
+        }
+        let (view, name) = (cx.entity(), one.name.clone());
+        let main = cx.focus_handle();
+        let focus = main.clone();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .width(theme::QUESTION_WIDTH)
+                .title(format!("Throw away your changes to {name}?"))
+                .child(
+                    div().id("not sent").test_support().child(
+                        "They are not on the server yet. The copy on this computer goes, too.",
+                    ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("throw away")
+                                .danger()
+                                .outline()
+                                .label("Throw away")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    view.update(cx, |this, cx| this.stop_edit(id, cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("keep mine")
+                                .primary()
+                                .track_focus(&main)
+                                .label("Keep them")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+                .on_ok(|_, _, _| true)
+        });
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+    }
+
     fn stop_edit(&mut self, id: u64, cx: &mut Context<Self>) {
         self.edits.retain(|one| one.id != id);
         cx.notify();
@@ -188,8 +254,10 @@ impl FilePanel {
                     controls::icon("stop editing")
                         .size(theme::SEGMENT_HEIGHT)
                         .icon(IconName::X)
-                        .tooltip("Forget it: what you save from now on stays here")
-                        .on_click(cx.listener(move |this, _, _, cx| this.stop_edit(id, cx))),
+                        .tooltip("Stop: the copy on this computer is deleted")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ask_to_stop(id, window, cx);
+                        })),
                 )
         });
         let section = v_flex()
@@ -211,7 +279,8 @@ async fn watch(
 ) {
     loop {
         cx.background_executor().timer(LOOK).await;
-        if !editing.is_changed().await {
+        // In the middle of saving it would be half a file.
+        if !editing.has_settled().await {
             continue;
         }
         let begun = panel.update(cx, |panel, cx| {

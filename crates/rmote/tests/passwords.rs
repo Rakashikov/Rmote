@@ -577,3 +577,29 @@ async fn a_new_credential_reaches_its_servers(cx: &mut TestAppContext) {
     assert_eq!(with(web.id, cx), Some(id));
     assert_eq!(with(db.id, cx), None);
 }
+
+#[gpui_kit::test]
+async fn a_copied_password_does_not_outlive_rmote(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    before.vault.answer(Confirmed::Yes);
+    let window = Passwords::open(&before, cx).await;
+    window.click(("copy password", 0_usize), cx);
+    window.settle(cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("three"));
+    cx.quit();
+    assert_ne!(clipboard(cx).as_deref(), Some("three"));
+}
+
+#[gpui_kit::test]
+async fn enter_does_not_delete_a_password(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    let window = Passwords::open(&before, cx).await;
+    let count = window.column(3, cx).len();
+    window.click(("delete password", 0_usize), cx);
+    window.settle(cx);
+    window.keys("enter", cx);
+    window.settle(cx);
+    assert_eq!(window.column(3, cx).len(), count);
+}
