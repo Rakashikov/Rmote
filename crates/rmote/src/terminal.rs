@@ -17,7 +17,7 @@ use rmote_core::{
     TerminalOptions, hook_here, may_be_kept, new_word,
 };
 use rmote_terminal::{
-    Block, FairMutex, Key, Line, Modes, Screen, ScreenEvent, Size, Snapshot, paste, press,
+    Block, FairMutex, Key, Line, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot, paste, press,
 };
 
 use crate::{
@@ -322,6 +322,17 @@ impl Terminal {
             let bytes: &[u8] = if is_here { b"\x1b[I" } else { b"\x1b[O" };
             let _ = shell.write(bytes.to_vec());
         }
+    }
+
+    pub fn is_at_end(&self) -> bool {
+        self.screen.lock().offset() == 0
+    }
+
+    /// The command under the mouse, unless a program wants the mouse for itself.
+    pub fn block_at(&self, row: u16) -> Option<u64> {
+        let screen = self.screen.lock();
+        let is_free = screen.modes().mouse == Mouse::Off;
+        is_free.then(|| screen.block_at(row)).flatten()
     }
 
     pub fn snapshot(&self) -> Snapshot {

@@ -73,8 +73,10 @@ pub fn mark(spot: Spot) -> impl IntoElement + use<> {
 }
 
 /// What is not drawn any more is no place to go to.
-pub fn forget_places() {
-    SPOTS.set([None; 2]);
+pub fn forget_place(spot: Spot) {
+    let mut spots = SPOTS.get();
+    spots[spot as usize] = None;
+    SPOTS.set(spots);
 }
 
 pub fn place(spot: Spot) -> Option<Point<Pixels>> {

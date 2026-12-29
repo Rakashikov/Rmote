@@ -16,11 +16,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     uniform_list,
 };
-use rmote_core::{Helper, Offered};
+use rmote_core::{Done, Helper, Offered};
 use rmote_terminal::{Key, Line};
 
 use crate::{
-    completing::{Aim, Choice, Edit, aim},
+    completing::{Aim, Choice, Edit, Used, aim},
     motion,
     settings::{self, Completes},
     terminal::Terminal,
@@ -73,6 +73,14 @@ enum Wish {
     Take,
 }
 
+/// For which words the history was read, and what was in it.
+#[derive(PartialEq)]
+struct Of {
+    words: Vec<String>,
+    count: usize,
+    last: Option<Done>,
+}
+
 struct Shown {
     aim: Aim,
     rows: Vec<Choice>,
@@ -105,6 +113,7 @@ pub(crate) struct CompletionList {
     is_sure: bool,
     /// What the server was asked about.
     answered: Option<Aim>,
+    used: Option<(Of, Used)>,
     asking: Option<(Aim, Task<()>)>,
     wish: Option<Wish>,
     /// Keys are kept back until it is known what the last one did.
@@ -145,6 +154,7 @@ impl CompletionList {
             offered: Vec::new(),
             is_sure: false,
             answered: None,
+            used: None,
             asking: None,
             wish: None,
             limit: None,
@@ -428,7 +438,7 @@ impl CompletionList {
         aim.is_some_and(|aim| aim.words[aim.at].contains('/'))
     }
 
-    fn rows(&self, cx: &mut Context<Self>) -> Vec<Choice> {
+    fn rows(&mut self, cx: &mut Context<Self>) -> Vec<Choice> {
         let Some(aim) = self.aim.clone() else {
             return Vec::new();
         };
@@ -437,7 +447,20 @@ impl CompletionList {
             .update(cx, |terminal, cx| terminal.remembered(cx));
         let is_answer = self.answered.as_ref().is_some_and(|it| covers(it, &aim));
         let offered: &[Offered] = if is_answer { &self.offered } else { &[] };
-        aim.choices(offered, remembered.read(cx).history())
+        let history = remembered.read(cx).history();
+        // All the commands of years would be read again with every letter.
+        let of = Of {
+            words: aim.words[..aim.at].to_vec(),
+            count: history.done().len(),
+            last: history.done().last().cloned(),
+        };
+        let used = match self.used.take() {
+            Some((same, used)) if same == of => used,
+            _ => aim.used(history),
+        };
+        let choices = aim.choices(offered, &used);
+        self.used = Some((of, used));
+        choices
     }
 
     /// The same list for what is known now. What the user has chosen stays chosen, and so does

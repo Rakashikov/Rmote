@@ -650,6 +650,23 @@ impl Screen {
         }
     }
 
+    /// How many lines the view is above the end.
+    pub fn offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// The command to which a line in sight belongs.
+    pub fn block_at(&self, row: u16) -> Option<u64> {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let line = (*self.shown().get(usize::from(row))?)?;
+        let top = self.blocks.top(&self.term);
+        let now = top + i64::from(self.term.grid().cursor.point.line.0);
+        let (seen, _) = self.blocks.seen(&[Some(top + i64::from(line))], now);
+        seen.first().map(|seen| seen.id)
+    }
+
     /// Selects the next match from the selection on, or from the end, and brings it into sight. After
     /// the last one it starts again. The case matters only when there is a capital letter.
     pub fn find(&mut self, text: &str, way: Way) -> bool {
@@ -1250,5 +1267,29 @@ mod tests {
         assert!(!screen.find("nothing", Way::Older));
         assert_eq!(screen.selected_text(), None);
         assert!(!screen.find("", Way::Older));
+    }
+
+    #[test]
+    fn the_block_of_a_row_is_the_one_in_the_picture() {
+        let mut screen = Screen::new(Size::new(20, 6), Colors::default());
+        screen.listen_for("w".to_owned());
+        let sign = |what: &str| format!("\x1b]133;{what};w\x07");
+        for command in ["one", "two", "three", "four"] {
+            let (a, b, c, d) = (sign("A"), sign("B"), sign("C"), sign("D;0"));
+            screen.feed(format!("{a}$ {b}{command}\r\n{c}said\r\n{d}").as_bytes());
+        }
+        for lines in [0, 1, 2] {
+            screen.scroll(lines);
+            let snapshot = screen.snapshot();
+            assert_eq!(screen.offset(), snapshot.offset);
+            for row in 0..7 {
+                let mut seen = snapshot.blocks.iter();
+                let seen = seen.find(|seen| (seen.first..=seen.last).contains(&row));
+                assert_eq!(screen.block_at(row), seen.map(|seen| seen.id), "{row}");
+            }
+        }
+        assert!(screen.block_at(0).is_some());
+        screen.feed(b"\x1b[?1049h");
+        assert_eq!(screen.block_at(0), None);
     }
 }

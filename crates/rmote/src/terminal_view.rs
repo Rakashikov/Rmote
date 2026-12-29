@@ -310,7 +310,7 @@ impl TerminalView {
     fn after_the_pause(&mut self, cx: &mut Context<Self>) {
         self.pausing = None;
         self.ghost.settle();
-        if self.unfinished.is_none() && self.terminal.read(cx).snapshot().offset == 0 {
+        if self.unfinished.is_none() && self.terminal.read(cx).is_at_end() {
             self.list.update(cx, CompletionList::rest);
         }
         if !settings::get(cx).suggests {
@@ -626,13 +626,7 @@ impl TerminalView {
     fn hover(&mut self, position: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         let is_here = bounds.contains(&position) && self.pressed.is_none();
         let spot = self.spot(position, cx).filter(|_| is_here);
-        let snapshot = spot.map(|spot| (spot, self.terminal.read(cx).snapshot()));
-        let hovered = snapshot.and_then(|(spot, snapshot)| {
-            let is_free = snapshot.modes.mouse == Mouse::Off;
-            let mut blocks = snapshot.blocks.iter();
-            let seen = blocks.find(|seen| (seen.first..=seen.last).contains(&spot.line))?;
-            is_free.then_some(seen.id)
-        });
+        let hovered = spot.and_then(|spot| self.terminal.read(cx).block_at(spot.line));
         if self.hovered != hovered {
             self.hovered = hovered;
             cx.notify();

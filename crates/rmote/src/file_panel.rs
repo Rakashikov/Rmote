@@ -44,6 +44,7 @@ use crate::{
     },
     connection::{Connection, StatusChanged},
     controls,
+    effects::{self, Spot},
     file_kind::{self, FileKind},
     file_questions, loading,
     local_files::{Carried, Fetched, LocalFiles, load},
@@ -147,6 +148,9 @@ impl FilePanel {
     ) -> Self {
         let field = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
+            // It is drawn anew only when it is told so.
+            cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.observe(&downloads, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &connection,
                 window,
@@ -863,6 +867,7 @@ impl Focusable for FilePanel {
 
 impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        effects::forget_place(Spot::Transfers);
         self.entrance.update(self.path.clone(), window, cx);
         let is_waiting = self.reading.is_some() && self.items.is_empty();
         let loading = is_waiting.then(|| loading::rows(self.began, window, cx));

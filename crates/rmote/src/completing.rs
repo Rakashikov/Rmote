@@ -38,6 +38,9 @@ const OF_PROJECTS: &[&str] = &[
 /// Signs that a shell would not take as they are.
 const SPECIAL: &str = " \t!\"#$&'()*;<>?[\\]^`{|}";
 
+/// How often each word was used, and whether its signs are for the shell.
+pub(crate) type Used = HashMap<String, (u32, bool)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
     /// Of a path only the piece after its last slash.
@@ -281,8 +284,7 @@ impl Aim {
     }
 
     /// The best ones first.
-    pub fn choices(&self, offered: &[Offered], history: &History) -> Vec<Choice> {
-        let used = self.used(history);
+    pub fn choices(&self, offered: &[Offered], used: &Used) -> Vec<Choice> {
         let way = self.way();
         let knows = explained::with_words_at(&self.words, self.at);
         let own = knows.filter(|it| it.at == self.at || self.word().starts_with('-'));
@@ -343,8 +345,8 @@ impl Aim {
     }
 
     /// How often each word stood in this place before, and whether its signs are for the shell.
-    fn used(&self, history: &History) -> HashMap<String, (u32, bool)> {
-        let mut used: HashMap<String, (u32, bool)> = HashMap::new();
+    pub fn used(&self, history: &History) -> Used {
+        let mut used = Used::new();
         let name = if self.at == 0 {
             ""
         } else {
@@ -492,7 +494,7 @@ mod tests {
         let Some(aim) = aim(&line(text)) else {
             return Vec::new();
         };
-        let all = aim.choices(&offered(server), &history(old));
+        let all = aim.choices(&offered(server), &aim.used(&history(old)));
         all.into_iter().map(|choice| choice.text).collect()
     }
 
@@ -560,7 +562,7 @@ mod tests {
                 .map(|end| format!("{way}{}{end}", aim.begun()))
                 .to_vec();
             let server: Vec<_> = server.iter().map(String::as_str).collect();
-            let choices = aim.choices(&offered(&server), &History::default());
+            let choices = aim.choices(&offered(&server), &Used::new());
             assert!(!choices.is_empty(), "{text}");
             for choice in choices {
                 let edit = aim.edit(&choice).unwrap();
@@ -684,9 +686,8 @@ mod tests {
         ];
         let all = pieces("systemctl ", ACTIONS, &old);
         assert_eq!(all[..2], ["reload", "stop"]);
-        let choices = aim(&line("systemctl r"))
-            .unwrap()
-            .choices(&offered(ACTIONS), &history(&old));
+        let aim = aim(&line("systemctl r")).unwrap();
+        let choices = aim.choices(&offered(ACTIONS), &aim.used(&history(&old)));
         assert_eq!(
             choices[0].why,
             Some("Read its settings again, without a stop")
@@ -760,7 +761,7 @@ mod tests {
         let choose = |begun: &str, text: &str| {
             let line = line(begun);
             let aim = aim(&line).unwrap();
-            let all = aim.choices(&[], &history(&old));
+            let all = aim.choices(&[], &aim.used(&history(&old)));
             let choice = all.iter().find(|choice| choice.text == text)?;
             Some(begun.to_owned() + &aim.edit(choice)?.text)
         };

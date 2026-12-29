@@ -697,8 +697,8 @@ async fn shell(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
             _ => continue,
         };
         for letter in String::from_utf8_lossy(&data).chars() {
-            // Even no time at all would take a millisecond.
-            if !rules.echoes_after.is_zero() {
+            // The hidden line is long. Even no time at all would take a millisecond.
+            if word.is_some() && !rules.echoes_after.is_zero() {
                 tokio::time::sleep(rules.echoes_after).await;
             }
             if letter != '\r' {

@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 use rmote::{
-    actions::Duplicate,
     completion_list::Sight,
     motion::Motion,
     settings::{self, Completes},
 };
+use rmote_core::Done;
 use window::{Before, Fixture, prepare};
 
 const BASH: &str = "/bin/bash\nGNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n";
@@ -116,12 +116,23 @@ impl Fixture {
 }
 
 async fn open_with(cx: &mut TestAppContext, completes: Completes, moves: Motion) -> Fixture {
+    open_slow(cx, completes, moves, 0).await
+}
+
+/// Every letter is seen only so many milliseconds after it was typed.
+async fn open_slow(
+    cx: &mut TestAppContext,
+    completes: Completes,
+    moves: Motion,
+    delay: u64,
+) -> Fixture {
     prepare(cx);
     let window = Before::new().open(cx).await;
     window.befriend();
     window.server.rule(|rules| {
         rules.shell = Some(BASH);
         rules.completes = Some(answer);
+        rules.echoes_after = Duration::from_millis(delay);
     });
     cx.update(move |cx| {
         settings::change(cx, move |choices| {
@@ -529,28 +540,8 @@ async fn a_click_takes_a_row(cx: &mut TestAppContext) {
     assert_eq!(window.list(cx), None);
 }
 
-/// Every letter is seen only a while after it was typed.
 async fn far_away(delay: u64, cx: &mut TestAppContext) -> Fixture {
-    let window = open(cx).await;
-    window
-        .server
-        .rule(|rules| rules.echoes_after = Duration::from_millis(delay));
-    // A new shell follows the new rule.
-    window.in_window(cx, |window, cx| {
-        window.dispatch_action(Box::new(Duplicate), cx);
-    });
-    window.until("the tab", cx, |cx| window.count(cx) == 2);
-    let terminal = window.terminal(cx);
-    window.until_so("the marks", cx, |cx| {
-        terminal.read_with(cx, |terminal, _| terminal.knows_commands())
-    });
-    window.begins("echo", true, cx);
-    window.keys("enter", cx);
-    window.until_so("the prompt", cx, |cx| {
-        window.line(cx) == "$" && window.column(cx) == 2
-    });
-    window.settles(cx);
-    window
+    open_slow(cx, Completes::AfterPause, Motion::Vivid, delay).await
 }
 
 #[gpui_kit::test]
@@ -560,7 +551,8 @@ async fn keys_after_a_waiting_tab_keep_their_order(cx: &mut TestAppContext) {
     window.keys("tab", cx);
     window.types("ssh", cx);
     window.keys("enter", cx);
-    window.until_so("the command", cx, |cx| {
+    // The clock stands still, so that the limit does not come first.
+    window.until("the command", cx, |cx| {
         let rows = window.rows(cx);
         rows.iter()
             .any(|row| row.trim_end() == "$ systemctl reload ssh")
@@ -634,4 +626,24 @@ async fn a_suggestion_of_the_shell_is_left_alone(cx: &mut TestAppContext) {
         window.view.read_with(cx, |view, cx| view.suggested(cx)),
         None
     );
+}
+
+#[gpui_kit::test]
+async fn a_forgotten_word_is_not_offered_again(cx: &mut TestAppContext) {
+    let window = open(cx).await;
+    let terminal = window.terminal(cx);
+    let remembered = terminal.update(cx, |terminal, cx| terminal.remembered(cx));
+    for command in ["foo one", "foo two", "foo three"] {
+        let done = Done {
+            command: command.to_owned(),
+            ..Done::default()
+        };
+        remembered.update(cx, |remembered, cx| remembered.add(done, cx));
+    }
+    window.begins("foo ", true, cx);
+    window.passes(600, cx);
+    assert_eq!(window.list(cx).unwrap().len(), 3);
+    remembered.update(cx, |remembered, cx| remembered.forget("foo two", cx));
+    window.begins("t", false, cx);
+    assert_eq!(window.list(cx).unwrap(), ["three"]);
 }

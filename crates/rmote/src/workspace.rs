@@ -11,8 +11,8 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
     FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, WindowOptions,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, WindowBounds, WindowOptions,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, StyledExt as _, TitleBar, WindowExt as _,
@@ -2385,9 +2385,15 @@ impl Focusable for Workspace {
     }
 }
 
+/// A panel that takes all of its place is drawn anew only when something in it has changed, and not
+/// with every letter in the terminal.
+fn whole() -> StyleRefinement {
+    StyleRefinement::default().size_full()
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        effects::forget_places();
+        effects::forget_place(Spot::Server);
         self.follow_reach(window, cx);
         self.arriving.update(self.is_on_start(), window, cx);
         let colors = cx.theme();
@@ -2415,6 +2421,9 @@ impl Render for Workspace {
         } else {
             self.files_width
         };
+        if files.is_none() {
+            effects::forget_place(Spot::Transfers);
+        }
         // A group of their own: a panel that comes into sight later would lose its width.
         let middle = match files {
             Some(files) => h_resizable("file columns")
@@ -2425,7 +2434,7 @@ impl Render for Workspace {
                         .size(files_width)
                         .size_range(theme::FILES_LEAST..files_most)
                         .fixed()
-                        .child(files),
+                        .child(files.cached(whole())),
                 )
                 .into_any_element(),
             None => middle,
@@ -2517,7 +2526,7 @@ impl Render for Workspace {
                                         .size(self.sidebar_width)
                                         .size_range(theme::SIDEBAR_LEAST..theme::SIDEBAR_MOST)
                                         .fixed()
-                                        .child(self.sidebar.clone()),
+                                        .child(self.sidebar.clone().cached(whole())),
                                 )
                                 .child(resizable_panel().child(middle)),
                         )
