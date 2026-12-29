@@ -13,10 +13,12 @@ use rmote_core::{
 };
 use rmote_terminal::Size;
 
-use crate::{controls::Dot, transfer_list::Moved};
+use crate::{controls::Dot, greeting::Facts, transfer_list::Moved};
 
 pub struct Connection {
     address: Address,
+    /// Who signs in, as far as the address does not say it.
+    user: Option<String>,
     /// Its number in the list of servers.
     host: Option<u64>,
     /// As the list calls it.
@@ -75,6 +77,7 @@ impl Connection {
             host: host.as_ref().map(|host| host.id),
             options: host.map(|host| host.options.ssh).unwrap_or_default(),
             address,
+            user: None,
             session: None,
             settings,
             status: Status::Closed,
@@ -138,6 +141,23 @@ impl Connection {
                 }
             }),
         );
+    }
+
+    /// By a credential of this user.
+    pub fn signs_in_as(&mut self, user: Option<String>) {
+        self.user = user;
+    }
+
+    /// For the greeting of a terminal.
+    pub(crate) fn facts(&self, record: Option<String>) -> Facts<'_> {
+        Facts {
+            address: &self.address,
+            user: self.user.as_deref(),
+            route: &self.settings.route,
+            compression: self.settings.compression,
+            has_files: self.options.shows_files,
+            record,
+        }
     }
 
     pub fn is_asleep(&self) -> bool {
@@ -244,6 +264,9 @@ impl Connection {
             return;
         }
         self.address = host.address.clone();
+        if self.settings.credential != host.credential {
+            self.user = None;
+        }
         self.settings.credential = host.credential;
         self.settings.way = host.way.clone();
         self.settings.route = route;
@@ -278,6 +301,11 @@ impl Connection {
 
     pub fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
         if self.question().is_some() {
+            match &answer {
+                Answer::User(user) if self.asked_by().is_none() => self.user = Some(user.clone()),
+                Answer::Else => self.user = None,
+                _ => {}
+            }
             if let Some(session) = &self.session {
                 session.answer(answer);
             }

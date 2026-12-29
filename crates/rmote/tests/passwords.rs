@@ -120,7 +120,8 @@ async fn the_rules_count_at_once(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = Passwords::open(&before, cx).await;
     assert_eq!(before.vault.rules().unwrap().policy, Policy::Ask);
-    window.click("Never", cx);
+    window.click("page Protection", cx);
+    window.click("Never save", cx);
     window.settle(cx);
     window.click("saves passphrases", cx);
     window.settle(cx);
@@ -140,7 +141,7 @@ async fn the_rules_count_at_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn the_table_is_sorted_and_searched(cx: &mut TestAppContext) {
+async fn the_list_is_sorted_and_searched(cx: &mut TestAppContext) {
     let before = Before::new();
     fill(&before);
     let window = Passwords::open(&before, cx).await;
@@ -149,10 +150,6 @@ async fn the_table_is_sorted_and_searched(cx: &mut TestAppContext) {
         ["api", "db:2222", "web", "C:/keys/id"]
     );
     assert!(window.column(3, cx).iter().all(|cell| cell == "••••••••"));
-    window.click(("password column", 1_usize), cx);
-    assert_eq!(window.column(1, cx), ["", "me", "root", "you"]);
-    window.click(("password column", 1_usize), cx);
-    assert_eq!(window.column(1, cx), ["you", "root", "me", ""]);
     window.click("search passwords", cx);
     window.types("DB", cx);
     assert_eq!(window.column(2, cx), ["db:2222"]);
@@ -195,6 +192,7 @@ async fn a_master_password_of_another_window_counts_here(cx: &mut TestAppContext
     before.vault.set_master(None).unwrap();
     window.settle(cx);
     let window = Passwords::beside(window.main, &before, cx);
+    window.click("page Protection", cx);
     before.vault.set_master(Some(&secret("other"))).unwrap();
     window.click("set master", cx);
     window.settle(cx);
@@ -206,12 +204,14 @@ async fn a_master_password_of_another_window_counts_here(cx: &mut TestAppContext
 async fn never_is_not_for_ever(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = Passwords::open(&before, cx).await;
+    window.click("page Protection", cx);
     assert!(!window.sees("ask again", cx));
     before
         .vault
         .change(|rules| rules.never.push(password("me@web")))
         .unwrap();
     let window = Passwords::beside(window.main, &before, cx);
+    window.click("page Protection", cx);
     window.click("ask again", cx);
     window.settle(cx);
     assert_eq!(before.vault.rules().unwrap().never, []);
@@ -269,13 +269,12 @@ async fn deleting_asks_first(cx: &mut TestAppContext) {
     let before = Before::new();
     fill(&before);
     let window = Passwords::open(&before, cx).await;
-    window.click(("password row", 0_usize), cx);
-    window.click("delete selected", cx);
+    window.click(("delete password", 0_usize), cx);
     window.until_seen("delete question", cx);
     window.keys("escape", cx);
     window.let_time_pass(cx);
     assert_eq!(window.table(cx).len(), 4);
-    window.click("delete selected", cx);
+    window.click(("delete password", 0_usize), cx);
     window.click_label("Delete", cx);
     window.let_time_pass(cx);
     assert_eq!(window.column(2, cx), ["db:2222", "web", "C:/keys/id"]);
@@ -316,6 +315,7 @@ async fn a_file_is_written_only_after_a_warning(cx: &mut TestAppContext) {
     let path = folder.path().join("out.csv");
     fs::write(&path, "mine").unwrap();
     let chosen = path.clone();
+    window.click("page Protection", cx);
     window.click("export", cx);
     window.settle(cx);
     window.until_seen("export question", cx);
@@ -353,13 +353,12 @@ async fn a_credential_in_use_names_its_servers(cx: &mut TestAppContext) {
     let put = Change::Put(host.clone());
     before.hosts().change(|hosts| hosts.apply(put)).unwrap();
     let window = Passwords::open(&before, cx).await;
-    window.click("Credentials", cx);
+    window.click("page Credentials", cx);
     assert_eq!(
         window.table(cx)[0][..3],
         ["Work", "me", "Password, 1 server"]
     );
-    window.click(("password row", 0_usize), cx);
-    window.click("delete selected", cx);
+    window.click(("delete password", 0_usize), cx);
     window.until_seen("delete question", cx);
     window.click_label("Delete", cx);
     window.let_time_pass(cx);
@@ -375,19 +374,18 @@ async fn a_credential_in_use_names_its_servers(cx: &mut TestAppContext) {
 async fn a_credential_is_made_and_changed(cx: &mut TestAppContext) {
     let before = Before::new();
     let window = Passwords::open(&before, cx).await;
-    window.click("Credentials", cx);
+    window.click("page Credentials", cx);
     window.click("new credential", cx);
     window.until_seen("credential user", cx);
     window.fill("credential user", "me", cx);
-    window.click_label("Save", cx);
+    window.click_label("Create", cx);
     assert!(window.sees("wrong credential", cx));
     window.fill("credential secret", "x", cx);
-    window.click_label("Save", cx);
+    window.click_label("Create", cx);
     window.let_time_pass(cx);
     let one = before.vault.rules().unwrap().credentials()[0].clone();
     assert_eq!((&*one.name, &*one.user), ("me", "me"));
-    window.click(("password row", 0_usize), cx);
-    window.click("edit credential", cx);
+    window.click(("edit credential", 0_usize), cx);
     window.until_seen("credential name", cx);
     window.fill("credential name", "Work", cx);
     window.click_label("Save", cx);
@@ -397,7 +395,7 @@ async fn a_credential_is_made_and_changed(cx: &mut TestAppContext) {
     assert_eq!(kept.reveal(), "x");
     assert_eq!(window.table(cx)[0][0], "Work");
     // A password is no passphrase.
-    window.click("edit credential", cx);
+    window.click(("edit credential", 0_usize), cx);
     window.click("with key", cx);
     window.fill("credential key", "C:/keys/id", cx);
     window.click_label("Save", cx);
@@ -413,6 +411,7 @@ async fn everything_moves_to_the_other_place(cx: &mut TestAppContext) {
     let before = Before::new();
     fill(&before);
     let window = Passwords::open(&before, cx).await;
+    window.click("page Protection", cx);
     window.click("Encrypted file", cx);
     window.new_master("open", cx);
     window.until("the move", cx, |_| {
@@ -425,7 +424,7 @@ async fn everything_moves_to_the_other_place(cx: &mut TestAppContext) {
     window.click("remove master", cx);
     window.let_time_pass(cx);
     assert!(!window.sees("master password", cx));
-    window.click("Windows Credential Manager", cx);
+    window.click("Windows", cx);
     assert!(window.sees("busy", cx) || window.vault.rules().unwrap().keeping() == Keeping::Windows);
     window.until("the way back", cx, |_| {
         window.vault.rules().unwrap().keeping() == Keeping::Windows
@@ -457,7 +456,7 @@ async fn it_goes_with_the_main_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn tiles_count_what_is_kept(cx: &mut TestAppContext) {
+async fn the_pages_count_what_is_kept(cx: &mut TestAppContext) {
     let before = Before::new();
     fill(&before);
     let one = Credential::new("Work".to_owned(), "root".to_owned(), With::Password);
@@ -474,8 +473,107 @@ async fn tiles_count_what_is_kept(cx: &mut TestAppContext) {
     before.host("other", None);
     let window = Passwords::open(&before, cx).await;
     window.view.read_with(cx, |view, cx| {
-        assert_eq!(view.counts(cx), [3, 1, 1, 2]);
+        assert_eq!(view.counts(cx), [4, 1]);
         let users = view.used_by(&Entry::Credential(one.id), cx);
         assert_eq!(users.unwrap(), "Used by db, web");
     });
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+#[gpui_kit::test]
+async fn copying_asks_for_the_master_password(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    before.vault.set_master(Some(&secret("open"))).unwrap();
+    let window = Passwords::open(&before, cx).await;
+    window.click(("copy password", 0_usize), cx);
+    window.settle(cx);
+    window.until_seen("master password", cx);
+    assert_eq!(clipboard(cx), None);
+    window.unlock("open", cx);
+    window.until("the copy", cx, |cx| {
+        clipboard(cx).as_deref() == Some("three")
+    });
+    // It is not shown because of that.
+    assert_eq!(window.column(3, cx)[0], "••••••••");
+}
+
+#[gpui_kit::test]
+async fn a_copied_password_leaves_the_clipboard(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    before.vault.answer(Confirmed::Yes);
+    let window = Passwords::open(&before, cx).await;
+    window.click(("copy password", 0_usize), cx);
+    window.settle(cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("three"));
+    cx.executor().advance_clock(Duration::from_secs(31));
+    window.settle(cx);
+    assert_ne!(clipboard(cx).as_deref(), Some("three"));
+    // What somebody has copied since then is theirs.
+    window.click(("copy password", 0_usize), cx);
+    window.settle(cx);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("mine".to_owned()));
+    cx.executor().advance_clock(Duration::from_secs(31));
+    window.settle(cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("mine"));
+}
+
+#[gpui_kit::test]
+async fn one_is_shown_and_not_the_others(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    before.vault.answer(Confirmed::Yes);
+    let window = Passwords::open(&before, cx).await;
+    window.click(("show password", 1_usize), cx);
+    window.settle(cx);
+    assert_eq!(window.column(3, cx)[..2], ["••••••••", "two"]);
+    window.click(("show password", 1_usize), cx);
+    window.settle(cx);
+    assert_eq!(window.column(3, cx)[1], "••••••••");
+}
+
+#[gpui_kit::test]
+async fn a_row_is_deleted_after_a_question(cx: &mut TestAppContext) {
+    let before = Before::new();
+    fill(&before);
+    let window = Passwords::open(&before, cx).await;
+    window.click(("delete password", 1_usize), cx);
+    window.until_seen("delete question", cx);
+    assert_eq!(window.table(cx).len(), 4);
+    window.click_label("Delete", cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.column(2, cx), ["api", "web", "C:/keys/id"]);
+}
+
+#[gpui_kit::test]
+async fn a_new_credential_reaches_its_servers(cx: &mut TestAppContext) {
+    let before = Before::new();
+    let [web, db, other] = ["web", "db", "other"].map(|name| before.host(name, None));
+    let window = Passwords::open(&before, cx).await;
+    window.click("page Credentials", cx);
+    window.click("new credential", cx);
+    window.until_seen("credential user", cx);
+    window.fill("credential user", "me", cx);
+    window.fill("credential secret", "x", cx);
+    window.click("use for web", cx);
+    window.click("use for db", cx);
+    window.click_label("Create", cx);
+    window.let_time_pass(cx);
+    let id = before.vault.rules().unwrap().credentials()[0].id;
+    let with = |id, cx: &mut TestAppContext| window.main.hosts(cx).host(id).unwrap().credential;
+    assert_eq!(with(web.id, cx), Some(id));
+    assert_eq!(with(db.id, cx), Some(id));
+    assert_eq!(with(other.id, cx), None);
+    // And leaves one of them again.
+    window.click(("edit credential", 0_usize), cx);
+    window.until_seen("credential user", cx);
+    window.click("use for db", cx);
+    window.click_label("Save", cx);
+    window.let_time_pass(cx);
+    assert_eq!(with(web.id, cx), Some(id));
+    assert_eq!(with(db.id, cx), None);
 }

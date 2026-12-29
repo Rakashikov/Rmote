@@ -330,6 +330,13 @@ impl SettingsView {
                 controls::segments("cursor", cursors),
                 cx,
             ),
+            toggle(
+                "Greet on a server",
+                "Where you are, on which way, and what is switched on",
+                choices.greets,
+                |choices, is_on| choices.greets = is_on,
+                cx,
+            ),
             note(
                 "A server with a look of its own keeps it: see its Terminal page.",
                 cx,

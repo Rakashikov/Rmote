@@ -83,6 +83,12 @@ pub const PROPERTIES_WIDTH: Pixels = px(480.);
 pub const RIGHT_COLUMN: Pixels = px(88.);
 pub const FACT_LABEL: Pixels = px(76.);
 pub const CARD_WIDTH: Pixels = px(192.);
+/// A saved password: its row, and the room for the secret.
+pub const PASSWORD_ROW: Pixels = px(56.);
+pub const SECRET_WIDTH: Pixels = px(112.);
+pub const PASSWORD_SEARCH: Pixels = px(220.);
+/// Many names to pick from scroll.
+pub const CHIPS_HEIGHT: Pixels = px(116.);
 /// An answer in two lines.
 pub const CHOICE_HEIGHT: Pixels = px(54.);
 pub const PROGRESS_HEIGHT: Pixels = px(5.);

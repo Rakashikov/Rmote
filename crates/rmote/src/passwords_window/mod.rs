@@ -10,17 +10,18 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, StyledExt as _, TitleBar, WindowExt as _,
-        button::{Button, ButtonVariant, ButtonVariants as _},
-        checkbox::Checkbox,
+        button::{Button, ButtonVariant},
         h_flex,
         input::{Input, InputEvent, InputState},
         notification::Notification,
+        switch::Switch,
         v_flex,
     },
     div,
@@ -34,18 +35,41 @@ use crate::{
     controls::{self, Segment, Segments},
     keeper::Keeper,
     library::Library,
-    motion::Entrance,
-    theme, unlock,
+    motion::{Entrance, Slider},
+    popup, theme, unlock,
 };
 use table::Row;
 
 /// So long secrets stay in sight.
 const SHOWN: Duration = Duration::from_secs(60);
+/// So long a copied one stays in the clipboard.
+const COPIED: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Passwords,
     Credentials,
+    Protection,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Passwords, Self::Credentials, Self::Protection];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Passwords => "Saved",
+            Self::Credentials => "Credentials",
+            Self::Protection => "Protection",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Passwords => IconName::Lock,
+            Self::Credentials => IconName::Users,
+            Self::Protection => IconName::Shield,
+        }
+    }
 }
 
 type Act = Arc<dyn Fn(&Vault) -> Result<(), VaultError> + Send + Sync>;
@@ -56,16 +80,15 @@ pub struct PasswordsWindow {
     library: Entity<Library>,
     tab: Tab,
     search: Entity<InputState>,
-    /// The column, and whether it goes backwards.
-    order: (usize, bool),
     chosen: Vec<Entry>,
     /// Where a range begins.
     anchor: usize,
-    /// `None` for one that cannot be read.
-    shown: Option<HashMap<Entry, Option<Secret>>>,
+    /// Those in sight. `None` for one that cannot be read.
+    shown: HashMap<Entry, Option<Secret>>,
     hiding: Option<Task<()>>,
     /// What takes a while.
     busy: Option<&'static str>,
+    slider: Slider,
     entrance: Entrance<Tab>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -106,12 +129,12 @@ impl PasswordsWindow {
             library,
             tab: Tab::Passwords,
             search,
-            order: (0, false),
             chosen: Vec::new(),
             anchor: 0,
-            shown: None,
+            shown: HashMap::new(),
             hiding: None,
             busy: None,
+            slider: Slider::default(),
             entrance: Entrance::default(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -240,26 +263,41 @@ impl PasswordsWindow {
 
     // Showing.
 
-    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown.is_some() {
-            self.hide(cx);
+    /// Shows these, or hides them when they are in sight.
+    fn show(&mut self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        if entries.iter().any(|entry| self.shown.contains_key(entry)) {
+            self.shown.retain(|entry, _| !entries.contains(entry));
+            cx.notify();
             return;
         }
-        let then: Then = Rc::new(|this, window, cx| this.read_secrets(window, cx));
-        self.prove(
-            "RMote is about to show your saved passwords.",
-            then,
-            window,
-            cx,
-        );
+        let then: Then = Rc::new(move |this, window, cx| {
+            this.read_secrets(entries.clone(), window, cx, |this, secrets, _, cx| {
+                this.shown.extend(secrets);
+                this.hiding = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SHOWN).await;
+                    let _ = this.update(cx, |this, cx| this.hide(cx));
+                }));
+                cx.notify();
+            });
+        });
+        self.prove("RMote is about to show a saved password.", then, window, cx);
     }
 
-    fn read_secrets(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn read_secrets(
+        &self,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, HashMap<Entry, Option<Secret>>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
         let reading = self.keeper.update(cx, |keeper, cx| {
-            let read = |vault: &Vault| {
-                let rules = vault.rules()?;
-                let one = |entry: &Entry| (entry.clone(), vault.get(entry).ok().flatten());
-                Ok(rules.entries().iter().map(one).collect::<HashMap<_, _>>())
+            let read = move |vault: &Vault| {
+                let one = |entry: Entry| {
+                    let secret = vault.get(&entry).ok().flatten();
+                    (entry, secret)
+                };
+                Ok(entries.into_iter().map(one).collect::<HashMap<_, _>>())
             };
             keeper.work(read, cx)
         });
@@ -267,20 +305,29 @@ impl PasswordsWindow {
             let Ok(secrets) = reading.await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                this.shown = Some(secrets);
-                this.hiding = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(SHOWN).await;
-                    let _ = this.update(cx, |this, cx| this.hide(cx));
-                }));
-                cx.notify();
-            });
+            let _ = this.update_in(cx, |this, window, cx| then(this, secrets, window, cx));
         })
         .detach();
     }
 
+    fn copy(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let then: Then = Rc::new(move |this, window, cx| {
+            this.read_secrets(vec![entry.clone()], window, cx, |_, secrets, window, cx| {
+                let secret = secrets.into_values().next().flatten();
+                let note = if let Some(secret) = secret {
+                    copy_for_a_while(secret, cx);
+                    Notification::success("Copied. It leaves the clipboard in 30 seconds")
+                } else {
+                    Notification::warning("This password cannot be read")
+                };
+                window.push_notification(note, cx);
+            });
+        });
+        self.prove("RMote is about to copy a saved password.", then, window, cx);
+    }
+
     fn hide(&mut self, cx: &mut Context<Self>) {
-        self.shown = None;
+        self.shown.clear();
         self.hiding = None;
         cx.notify();
     }
@@ -297,44 +344,46 @@ impl PasswordsWindow {
         entries.iter().flat_map(of).cloned().collect()
     }
 
-    fn ask_to_delete(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let entries: Vec<Entry> = if all {
-            let rules = self.rules(cx);
-            match self.tab {
-                Tab::Passwords => {
-                    let entries = rules.entries().iter();
-                    let is_one = |entry: &&Entry| !matches!(entry, Entry::Credential(_));
-                    entries.filter(is_one).cloned().collect()
-                }
-                Tab::Credentials => {
-                    let all = rules.credentials().iter();
-                    all.map(|one| Entry::Credential(one.id)).collect()
+    fn ask_to_delete(&self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        let rules = self.rules(cx);
+        let is_credential = matches!(entries.first(), Some(Entry::Credential(_)));
+        let title = match &*entries {
+            [] => return,
+            [entry] => {
+                let [first, user, place] = table::cells(entry, rules);
+                match entry {
+                    Entry::Password { .. } => format!("Delete the password of {user} on {place}?"),
+                    Entry::Passphrase { .. } => "Delete this passphrase?".to_owned(),
+                    Entry::Credential(_) => format!("Delete the {} {place}?", first.to_lowercase()),
                 }
             }
-        } else {
-            self.chosen.clone()
-        };
-        if entries.is_empty() {
-            return;
-        }
-        let (one, many) = match self.tab {
-            Tab::Passwords => ("saved password", "saved passwords"),
-            Tab::Credentials => ("credential", "credentials"),
-        };
-        let title = match entries.len() {
-            1 => format!("Delete this {one}?"),
-            count => format!("Delete {count} {many}?"),
+            all if is_credential => format!("Delete {} credentials?", all.len()),
+            all => format!("Delete {} saved passwords?", all.len()),
         };
         let users = self.users(&entries, cx);
         let names: Vec<_> = users.iter().map(|host| host.name.clone()).collect();
-        let text = if names.is_empty() {
-            "RMote asks for it the next time it is needed.".to_owned()
-        } else {
-            let names = names.join(", ");
-            format!("These servers sign in with it, and will ask again: {names}.")
+        let what = match (is_credential, entries.len()) {
+            (true, 1) => "The credential and its password",
+            (true, _) => "The credentials and their passwords",
+            (false, 1) => "The saved password",
+            (false, _) => "The saved passwords",
         };
+        let mut goes = vec![SharedString::from(what)];
+        if !names.is_empty() {
+            goes.push(
+                format!(
+                    "The sign-in of {}: RMote asks there again",
+                    names.join(", ")
+                )
+                .into(),
+            );
+        }
+        let stays = [
+            "The servers in the list".into(),
+            "The accounts there".into(),
+        ];
         let view = cx.entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let (view, entries) = (view.clone(), entries.clone());
             dialog
                 .confirm()
@@ -348,7 +397,7 @@ impl PasswordsWindow {
                         .id("delete question")
                         .test_support()
                         .text_sm()
-                        .child(text.clone()),
+                        .child(popup::fate(&goes, &stays, cx)),
                 )
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| this.delete(entries.clone(), window, cx));
@@ -533,211 +582,191 @@ impl PasswordsWindow {
         controls::segments(id, choices)
     }
 
-    /// How many passwords, keys and credentials there are, and servers that sign in with one.
-    pub fn counts(&self, cx: &App) -> [usize; 4] {
+    /// How many are saved, and how many credentials there are.
+    pub fn counts(&self, cx: &App) -> [usize; 2] {
         let rules = self.rules(cx);
-        let count =
-            |fits: fn(&Entry) -> bool| rules.entries().iter().filter(|one| fits(one)).count();
-        let hosts = self.library.read(cx).hosts().hosts().iter();
-        [
-            count(|one| matches!(one, Entry::Password { .. })),
-            count(|one| matches!(one, Entry::Passphrase { .. })),
-            rules.credentials().len(),
-            hosts.filter(|host| host.credential.is_some()).count(),
-        ]
+        let entries = rules.entries().iter();
+        let saved = entries.filter(|one| !matches!(one, Entry::Credential(_)));
+        [saved.count(), rules.credentials().len()]
     }
 
-    fn render_tiles(&self, cx: &App) -> impl IntoElement + use<> {
-        let colors = cx.theme();
-        let about = [
-            (IconName::KeyRound, "Server passwords", colors.primary),
-            (IconName::FileKey, "Key passphrases", colors.success),
-            (IconName::UserRound, "Credentials", colors.magenta),
-            (IconName::Server, "Servers using them", colors.cyan),
-        ];
-        let tiles = about.into_iter().zip(self.counts(cx));
-        h_flex()
-            .id("tiles")
-            .test_support()
-            .flex_none()
-            .gap_3()
-            .children(tiles.map(|((icon, label, color), count)| {
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(colors.radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.muted)
-                    .child(Icon::new(icon).flex_none().text_color(color))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(div().text_lg().font_semibold().child(count.to_string()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(theme::SMALL_TEXT)
-                                    .text_color(colors.muted_foreground)
-                                    .child(label),
-                            ),
-                    )
-            }))
+    fn render_pages(&self, cx: &Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        let [saved, credentials] = self.counts(cx);
+        let pages = Tab::ALL.map(|tab| {
+            let view = view.clone();
+            let count = match tab {
+                Tab::Passwords => Some(saved),
+                Tab::Credentials => Some(credentials),
+                Tab::Protection => None,
+            };
+            controls::Page {
+                id: format!("page {}", tab.name()).into(),
+                icon: tab.icon(),
+                label: tab.name(),
+                is_shown: self.tab == tab,
+                is_marked: false,
+                note: count.map(|count| count.to_string().into()),
+                pick: Box::new(move |cx| {
+                    view.update(cx, |this, cx| {
+                        this.tab = tab;
+                        this.chosen.clear();
+                        cx.notify();
+                    });
+                }),
+            }
+        });
+        controls::pages(&self.slider, pages, cx)
     }
 
-    fn line(label: &'static str, cx: &App) -> Div {
-        h_flex()
-            .flex_wrap()
-            .gap_3()
-            .child(Self::faint(label, cx).w(theme::PORT_WIDTH).flex_none())
-    }
-
-    fn render_rules(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_protection(&self, cx: &Context<Self>) -> Div {
         let rules = self.rules(cx);
         let policies = [
-            (Policy::Ask, "Ask"),
-            (Policy::Always, "Always"),
-            (Policy::Never, "Never"),
+            (Policy::Ask, "Ask me"),
+            (Policy::Always, "Save it"),
+            (Policy::Never, "Never save"),
         ];
+        let policies = Self::choose(
+            "policy",
+            policies,
+            rules.policy,
+            |this, policy, window, cx| {
+                this.change(move |rules| rules.policy = policy, window, cx);
+            },
+            cx,
+        );
+        let phrases = Switch::new("saves passphrases")
+            .accessibility_label("Also save passphrases of keys")
+            .checked(rules.saves_passphrases)
+            .on_click(cx.listener(|this, is_on: &bool, window, cx| {
+                let is_on = *is_on;
+                this.change(move |rules| rules.saves_passphrases = is_on, window, cx);
+            }));
         let places = [
-            (Keeping::Windows, "Windows Credential Manager"),
+            (Keeping::Windows, "Windows"),
             (Keeping::File, "Encrypted file"),
         ];
+        let places = Self::choose("place", places, rules.keeping(), Self::keep_in, cx);
         let is_mastered = rules.is_mastered();
         let must_stay = rules.keeping() == Keeping::File;
+        let master = h_flex()
+            .gap_2()
+            .child(
+                Button::new("set master")
+                    .label(if is_mastered { "Change…" } else { "Set…" })
+                    .on_click(cx.listener(|this, _, window, cx| this.set_master(window, cx))),
+            )
+            .when(is_mastered, |buttons| {
+                buttons.child(
+                    Button::new("remove master")
+                        .label("Remove…")
+                        .disabled(must_stay)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.remove_master(window, cx)),
+                        ),
+                )
+            });
+        let export = Button::new("export")
+            .label("Export…")
+            .disabled(rules.entries().is_empty())
+            .on_click(cx.listener(|this, _, window, cx| this.export(window, cx)));
+        let never = self.render_never(cx).map(|button| {
+            let hint = match rules.never.len() {
+                1 => "1 server is not asked about".to_owned(),
+                count => format!("{count} servers are not asked about"),
+            };
+            controls::setting("Servers where I said never", hint, button, cx)
+        });
         v_flex()
-            .gap_3()
-            .child(
-                Self::line("Save passwords", cx)
-                    .child(Self::choose(
-                        "policy",
-                        policies,
-                        rules.policy,
-                        |this, policy, window, cx| {
-                            this.change(move |rules| rules.policy = policy, window, cx);
-                        },
-                        cx,
-                    ))
-                    .child(
-                        Checkbox::new("saves passphrases")
-                            .label("Save passphrases of SSH keys as well")
-                            .checked(rules.saves_passphrases)
-                            .on_click(cx.listener(|this, is_on: &bool, window, cx| {
-                                let is_on = *is_on;
-                                this.change(
-                                    move |rules| rules.saves_passphrases = is_on,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                Self::line("Keep them in", cx)
-                    .child(Self::choose(
-                        "place",
-                        places,
-                        rules.keeping(),
-                        Self::keep_in,
-                        cx,
-                    ))
-                    .children(self.busy.map(|busy| {
-                        div()
-                            .id("busy")
-                            .test_support()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(busy)
-                    })),
-            )
-            .child(
-                Self::line("Master password", cx)
-                    .child(
-                        Button::new("set master")
-                            .label(if is_mastered { "Change…" } else { "Set…" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_master(window, cx);
-                            })),
-                    )
-                    .when(is_mastered, |line| {
-                        line.child(
-                            Button::new("remove master")
-                                .label("Remove…")
-                                .disabled(must_stay)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.remove_master(window, cx);
-                                })),
-                        )
-                    })
-                    .when(!is_mastered, |line| {
-                        line.child(Self::faint(
-                            "Asked before passwords are shown or exported. Servers do not need it.",
-                            cx,
-                        ))
-                    }),
-            )
+            .child(controls::setting(
+                "After a sign-in with a new password",
+                "For servers where you have not decided yet",
+                policies,
+                cx,
+            ))
+            .child(controls::setting(
+                "Also save passphrases of keys",
+                "So that a key opens without a question",
+                phrases,
+                cx,
+            ))
+            .child(controls::setting(
+                "Master password",
+                "Asked before RMote shows a password. Servers never need it",
+                master,
+                cx,
+            ))
+            .child(controls::setting(
+                "Where they are kept",
+                "In the Credential Manager of Windows, or in an encrypted file to carry along",
+                places,
+                cx,
+            ))
+            .children(never)
+            .child(controls::setting(
+                "Take them out",
+                "Writes all passwords into a file that everybody can read. Careful",
+                export,
+                cx,
+            ))
     }
 
     fn render_buttons(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_empty = self.rows(cx).is_empty();
-        let chosen = self.chosen.len();
+        let rows = self.rows(cx);
+        let kept = rows.iter().filter(|row| row.is_kept);
+        let entries: Vec<_> = kept.map(|row| row.entry.clone()).collect();
+        let all: Vec<_> = rows.into_iter().map(|row| row.entry).collect();
+        let (is_empty, has_secrets) = (all.is_empty(), !entries.is_empty());
+        let chosen = self.chosen.clone();
         h_flex()
-            .flex_wrap()
+            .flex_none()
             .gap_2()
             .when(self.tab == Tab::Credentials, |buttons| {
-                buttons
-                    .child(
-                        Button::new("new credential")
-                            .primary()
-                            .label("New…")
-                            .on_click(
-                                cx.listener(|_, _, window, cx| credential::open(None, window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("edit credential")
-                            .label("Edit…")
-                            .disabled(chosen != 1)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.edit_credential(window, cx);
-                            })),
-                    )
+                buttons.child(
+                    controls::main_action("new credential")
+                        .icon(IconName::Plus)
+                        .label("New credential")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            credential::open(None, this.library.clone(), window, cx);
+                        })),
+                )
             })
-            .child(
-                Button::new("show passwords")
-                    .label(if self.shown.is_some() {
-                        "Hide passwords"
-                    } else {
-                        "Show passwords"
-                    })
-                    .disabled(is_empty && self.shown.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.show(window, cx))),
-            )
-            .child(
-                Button::new("delete selected")
-                    .label("Delete selected")
-                    .disabled(chosen == 0)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.ask_to_delete(false, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("delete all")
-                    .label("Delete all")
-                    .disabled(is_empty)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.ask_to_delete(true, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("export")
-                    .label("Export to file…")
-                    .disabled(self.rules(cx).entries().is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
-            )
-            .children(self.render_never(cx))
+            .child(div().flex_1())
+            .when(chosen.len() > 1, |buttons| {
+                buttons.child(
+                    Button::new("delete selected")
+                        .label(format!("Delete {} selected…", chosen.len()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ask_to_delete(chosen.clone(), window, cx);
+                        })),
+                )
+            })
+            .when(has_secrets, |buttons| {
+                buttons.child(
+                    Button::new("show passwords")
+                        .label(if self.shown.is_empty() {
+                            "Show all"
+                        } else {
+                            "Hide all"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.shown.is_empty() {
+                                this.show(entries.clone(), window, cx);
+                            } else {
+                                this.hide(cx);
+                            }
+                        })),
+                )
+            })
+            .when(!is_empty, |buttons| {
+                buttons.child(
+                    Button::new("delete all")
+                        .label("Delete all…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ask_to_delete(all.clone(), window, cx);
+                        })),
+                )
+            })
     }
 
     /// The way back from "Never for this server".
@@ -751,7 +780,7 @@ impl PasswordsWindow {
         let names = names.collect::<Vec<_>>().join("\n");
         (count > 0).then(|| {
             Button::new("ask again")
-                .label(format!("Ask again where I said never ({count})"))
+                .label("Ask again")
                 .tooltip(names)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.change(|rules| rules.never.clear(), window, cx);
@@ -763,16 +792,6 @@ impl PasswordsWindow {
 impl Render for PasswordsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.entrance.update(self.tab, window, cx);
-        let tabs = [
-            (Tab::Passwords, "Passwords"),
-            (Tab::Credentials, "Credentials"),
-        ];
-        let set = |this: &mut Self, tab, _: &mut Window, cx: &mut Context<Self>| {
-            this.tab = tab;
-            this.order = (0, false);
-            this.chosen.clear();
-            cx.notify();
-        };
         let problem = self.keeper.read(cx).problem().cloned();
         let colors = cx.theme();
         v_flex()
@@ -793,8 +812,36 @@ impl Render for PasswordsWindow {
                     .min_h_0()
                     .p_4()
                     .gap_4()
-                    .child(self.render_tiles(cx))
-                    .child(self.render_rules(cx))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_3()
+                            .h(theme::CONTROL_HEIGHT)
+                            .child(
+                                Self::faint("RMote types them for you when you connect", cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .children(
+                                self.busy
+                                    .map(|busy| Self::faint(busy, cx).id("busy").test_support()),
+                            )
+                            .when(self.tab != Tab::Protection, |line| {
+                                line.child(
+                                    div()
+                                        .id("search passwords")
+                                        .test_support()
+                                        .flex_none()
+                                        .w(theme::PASSWORD_SEARCH)
+                                        .child(
+                                            Input::new(&self.search)
+                                                .prefix(Icon::new(IconName::Search))
+                                                .aria_label("Search"),
+                                        ),
+                                )
+                            }),
+                    )
                     .children(problem.map(|problem| {
                         div()
                             .id("problem")
@@ -804,21 +851,46 @@ impl Render for PasswordsWindow {
                     }))
                     .child(
                         h_flex()
-                            .gap_3()
-                            .child(Self::choose("tabs", tabs, self.tab, set, cx))
-                            .child(
-                                div()
-                                    .id("search passwords")
-                                    .test_support()
+                            .flex_1()
+                            .min_h_0()
+                            .items_stretch()
+                            .gap_5()
+                            .child(self.render_pages(cx))
+                            .child(if self.tab == Tab::Protection {
+                                v_flex()
+                                    .id("protection")
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.search).aria_label("Search")),
-                            ),
-                    )
-                    .child(self.render_table(cx))
-                    .child(self.render_buttons(cx)),
+                                    .overflow_y_scroll()
+                                    .child(self.entrance.page(self.render_protection(cx)))
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .child(self.render_table(cx))
+                                    .child(self.render_buttons(cx))
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
+}
+
+/// Whatever is copied afterwards stays. It goes on when the window is closed meanwhile.
+fn copy_for_a_while(secret: Secret, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(secret.reveal().to_owned()));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(COPIED).await;
+        cx.update(|cx| {
+            let now = cx.read_from_clipboard().and_then(|item| item.text());
+            if now.as_deref() == Some(secret.reveal()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            }
+        });
+    })
+    .detach();
 }
 
 /// Never over a file that is there, unless the user has said so. How many there were.

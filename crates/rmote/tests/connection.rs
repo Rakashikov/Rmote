@@ -32,6 +32,28 @@ async fn an_address_opens_a_tab_on_the_server(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_server_is_greeted_once(cx: &mut TestAppContext) {
+    let window = Fixture::with(&[50], cx).await;
+    window.befriend();
+    window.connect(cx);
+    window.prompt(cx);
+    let greetings = |cx: &mut TestAppContext| {
+        let rows = window.rows(cx);
+        let is_one = |row: &&String| row.contains("SSH session to me@127.0.0.1");
+        rows.iter().filter(is_one).count()
+    };
+    assert_eq!(greetings(cx), 1);
+    assert!(!window.sees("upload tool", cx) && !window.sees("download picked", cx));
+    window.keys("ctrl-shift-w", cx);
+    window.in_window(cx, |_, cx| {
+        rmote::settings::change(cx, |choices| choices.greets = false);
+    });
+    window.connect(cx);
+    window.prompt(cx);
+    assert_eq!(greetings(cx), 0);
+}
+
+#[gpui_kit::test]
 async fn a_wrong_address_stays_in_its_field(cx: &mut TestAppContext) {
     let window = Fixture::open(cx).await;
     window.types("me@web:0", cx);

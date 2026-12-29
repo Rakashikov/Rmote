@@ -15,6 +15,7 @@ use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
     connection::{Connection, StatusChanged},
+    greeting::greeting,
     recording::Recording,
     settings::{self, Held},
     theme,
@@ -93,6 +94,8 @@ pub struct Terminal {
     is_marked: bool,
     /// The first one that the shell has named. Others are further away.
     computer: Option<String>,
+    /// It has said where one is.
+    is_greeted: bool,
     /// The round of the connection in which it had its last shell.
     round: usize,
     screen: Arc<FairMutex<Screen>>,
@@ -134,6 +137,7 @@ impl Terminal {
             pasting: None,
             is_marked: false,
             computer: None,
+            is_greeted: false,
             round: 0,
             screen: Arc::new(FairMutex::new(screen)),
             size: None,
@@ -225,7 +229,16 @@ impl Terminal {
             _ => false,
         };
         if is_time && connection.works() && self.size.is_some() {
-            self.round = connection.round();
+            let round = connection.round();
+            // After a loss the old words are still above.
+            if !std::mem::replace(&mut self.is_greeted, true) && settings::get(cx).greets {
+                let record = self.options.log.as_ref();
+                let record = record.map(|path| path.display().to_string());
+                let columns = self.size().columns;
+                let words = greeting(&connection.facts(record), columns.into());
+                self.screen.lock().feed(&words);
+            }
+            self.round = round;
             self.begin(cx);
         }
     }

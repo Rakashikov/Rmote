@@ -4,10 +4,12 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Styled as _, TestSupportExt as _, Window,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, Selectable as _, WindowExt as _,
-        button::{Button, ButtonGroup},
+        ActiveTheme as _, WindowExt as _,
+        button::Button,
         h_flex,
         input::{Input, InputState},
         v_flex,
@@ -15,10 +17,10 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Credential, Entry, Secret, With};
+use rmote_core::{Change, Credential, Entry, Host, Secret, With};
 
-use super::{Act, PasswordsWindow, Tab};
-use crate::theme;
+use super::{Act, PasswordsWindow, Then};
+use crate::{controls, library::Library, popup, theme};
 
 struct Form {
     before: Option<Credential>,
@@ -27,12 +29,15 @@ struct Form {
     key: Entity<InputState>,
     secret: Entity<InputState>,
     has_key: bool,
+    /// The servers there are, and whether they sign in with it.
+    servers: Vec<(Host, bool)>,
     wrong: Option<&'static str>,
 }
 
 /// `None` makes a new one.
 pub(super) fn open(
     before: Option<Credential>,
+    library: Entity<Library>,
     window: &mut Window,
     cx: &mut Context<PasswordsWindow>,
 ) {
@@ -60,11 +65,17 @@ pub(super) fn open(
     let key = field(r"C:\Users\me\.ssh\id_ed25519", key);
     let secret = cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true));
     let first = name.clone();
-    let title = if before.is_some() {
-        "Edit credential"
+    let (title, done) = if before.is_some() {
+        ("Edit credential", "Save")
     } else {
-        "New credential"
+        ("New credential", "Create")
     };
+    let id = before.as_ref().map(|one| one.id);
+    let hosts = library.read(cx).hosts().hosts().iter();
+    let servers = hosts
+        .filter(|host| host.is_server())
+        .map(|host| (host.clone(), id.is_some() && host.credential == id))
+        .collect();
     let form = cx.new(|_| Form {
         before,
         name,
@@ -72,16 +83,17 @@ pub(super) fn open(
         key,
         secret,
         has_key,
+        servers,
         wrong: None,
     });
     let view = cx.entity();
     window.open_alert_dialog(cx, move |dialog, _, _| {
-        let (form, view) = (form.clone(), view.clone());
+        let (form, view, library) = (form.clone(), view.clone(), library.clone());
         dialog
             .confirm()
             .width(theme::QUESTION_WIDTH)
             .title(title)
-            .ok_text("Save")
+            .ok_text(done)
             .cancel_text("Cancel")
             .child(form.clone())
             .on_ok(move |_, window, cx| {
@@ -89,6 +101,12 @@ pub(super) fn open(
                 let Some((one, secret)) = form.update(cx, Form::read) else {
                     return false;
                 };
+                let id = one.id;
+                let chosen: Vec<_> = form.read(cx).servers.clone();
+                let library = library.clone();
+                let then: Then = Rc::new(move |_, _, cx| {
+                    library.update(cx, |library, cx| point_at(id, &chosen, library, cx));
+                });
                 let act: Act = Arc::new(move |vault| {
                     match &secret {
                         Some(secret) => vault.put(&Entry::Credential(one.id), secret)?,
@@ -103,7 +121,7 @@ pub(super) fn open(
                 view.update(cx, |this, cx| {
                     // What is in sight would be the old one.
                     this.hide(cx);
-                    this.run("Saving…", act, Rc::new(|_, _, _| {}), window, cx);
+                    this.run("Saving…", act, then.clone(), window, cx);
                 });
                 true
             })
@@ -111,7 +129,58 @@ pub(super) fn open(
     first.update(cx, |field, cx| field.focus(window, cx));
 }
 
+/// Says it to the servers whose answer has changed.
+fn point_at(id: u64, chosen: &[(Host, bool)], library: &mut Library, cx: &mut Context<Library>) {
+    for (host, is_on) in chosen {
+        // As it is now: it may have been changed meanwhile.
+        let Some(mut now) = library.hosts().host(host.id).cloned() else {
+            continue;
+        };
+        let had_it = now.credential == Some(id);
+        if had_it != *is_on {
+            now.credential = is_on.then_some(id);
+            library.change(Change::Put(now), cx);
+        }
+    }
+}
+
 impl Form {
+    fn render_servers(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let servers = self.servers.iter().enumerate().map(|(ix, (host, is_on))| {
+            Button::new(SharedString::from(format!("use for {}", host.name)))
+                .outline()
+                .when(*is_on, |button| controls::lit(button, cx))
+                .label(host.name.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some((_, is_on)) = this.servers.get_mut(ix) {
+                        *is_on = !*is_on;
+                    }
+                    cx.notify();
+                }))
+        });
+        let servers: Vec<_> = servers.collect();
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Use it for"),
+            )
+            .child(
+                div()
+                    .id("servers of the credential")
+                    .max_h(theme::CHIPS_HEIGHT)
+                    .overflow_y_scroll()
+                    .child(h_flex().flex_wrap().gap_2().children(servers)),
+            )
+            .child(
+                div()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("More can be added later in the server itself"),
+            )
+    }
+
     fn changes_kind(&self) -> bool {
         let before = self.before.as_ref();
         before.is_some_and(|one| (one.with != With::Password) != self.has_key)
@@ -185,44 +254,65 @@ impl Render for Form {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_key = self.has_key;
         let ways = [
-            ("with password", "Password", false),
-            ("with key", "Key", true),
+            (
+                "with password",
+                IconName::Lock,
+                "Password",
+                "Typed once here",
+                false,
+            ),
+            (
+                "with key",
+                IconName::FileKey,
+                "Key",
+                "A file on this computer",
+                true,
+            ),
         ];
-        let ways = ways.map(|(id, label, is_key)| {
-            Button::new(id)
-                .label(label)
-                .flex_1()
-                .selected(has_key == is_key)
+        let ways = ways.map(|(id, icon, label, hint, is_key)| {
+            let way = popup::choice(id, icon, label, hint, cx)
+                .when(has_key == is_key, |button| controls::lit(button, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.has_key = is_key;
+                    this.wrong = None;
+                    cx.notify();
+                }));
+            div().flex_1().child(way)
         });
         v_flex()
             .gap_3()
             .text_sm()
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("One sign-in for many servers. Change it here, and it changes for all"),
+            )
             .child(
                 h_flex()
                     .items_start()
                     .gap_3()
                     .child(Self::field(
                         "credential name",
-                        "Name",
+                        "What do you call it?",
                         Input::new(&self.name),
                         cx,
                     ))
                     .child(Self::field(
                         "credential user",
-                        "User",
+                        "User name on the servers",
                         Input::new(&self.user),
                         cx,
                     )),
             )
             .child(
-                ButtonGroup::new("with")
-                    .w_full()
-                    .children(ways)
-                    .on_click(cx.listener(|this, chosen: &Vec<usize>, _, cx| {
-                        this.has_key = chosen.first() == Some(&1);
-                        this.wrong = None;
-                        cx.notify();
-                    })),
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("How does it sign in?"),
+                    )
+                    .child(h_flex().gap_2().children(ways)),
             )
             .when(has_key, |form| {
                 form.child(
@@ -252,6 +342,9 @@ impl Render for Form {
                 Input::new(&self.secret).mask_toggle(),
                 cx,
             ))
+            .when(!self.servers.is_empty(), |form| {
+                form.child(self.render_servers(cx))
+            })
             .children(self.wrong.map(|wrong| {
                 div()
                     .id("wrong credential")
@@ -263,14 +356,17 @@ impl Render for Form {
 }
 
 impl PasswordsWindow {
-    pub(super) fn edit_credential(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab != Tab::Credentials {
-            return;
-        }
-        if let [Entry::Credential(id)] = self.chosen[..]
+    pub(super) fn edit_credential(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.rows(cx).into_iter().nth(ix).map(|row| row.entry);
+        if let Some(Entry::Credential(id)) = entry
             && let Some(one) = self.rules(cx).credential(id).cloned()
         {
-            open(Some(one), window, cx);
+            open(Some(one), self.library.clone(), window, cx);
         }
     }
 }

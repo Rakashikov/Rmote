@@ -7,15 +7,16 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _,
     assets::IconName,
-    component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex},
+    component::{ActiveTheme as _, Disableable as _, StyledExt as _, h_flex, v_flex},
     div,
     prelude::FluentBuilder as _,
     uniform_list,
 };
+use jiff::tz::TimeZone;
 use rmote_core::{Entry, Passwords, With};
 
 use super::{PasswordsWindow, Tab};
-use crate::theme;
+use crate::{controls, popup, start::ago, theme, workspace::now};
 
 const HIDDEN: &str = "••••••••";
 
@@ -87,24 +88,17 @@ impl PasswordsWindow {
                 };
                 rules.credentials().iter().map(row).collect()
             }
+            Tab::Protection => Vec::new(),
         };
         let query = self.search.read(cx).value().to_lowercase();
         rows.retain(|row| {
             let text = row.cells.join(" ").to_lowercase();
             query.split_whitespace().all(|word| text.contains(word))
         });
-        let (column, is_backwards) = self.order;
         rows.sort_by_cached_key(|row| {
             let [first, second, third] = row.cells.each_ref().map(|cell| cell.to_lowercase());
-            match column {
-                0 => [first, third, second],
-                1 => [second, third, first],
-                _ => [third, second, first],
-            }
+            [first, third, second]
         });
-        if is_backwards {
-            rows.reverse();
-        }
         rows
     }
 
@@ -113,19 +107,11 @@ impl PasswordsWindow {
         if !is_kept {
             return ("None".into(), false);
         }
-        match &self.shown {
+        match self.shown.get(entry) {
             None => (HIDDEN.into(), false),
-            Some(shown) => match shown.get(entry) {
-                Some(Some(secret)) => (secret.reveal().to_owned().into(), true),
-                _ => ("It cannot be read".into(), false),
-            },
+            Some(Some(secret)) => (secret.reveal().to_owned().into(), true),
+            Some(None) => ("It cannot be read".into(), false),
         }
-    }
-
-    fn sort(&mut self, column: usize, cx: &mut Context<Self>) {
-        let (now, is_backwards) = self.order;
-        self.order = (column, now == column && !is_backwards);
-        cx.notify();
     }
 
     fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
@@ -151,55 +137,85 @@ impl PasswordsWindow {
         cx.notify();
     }
 
+    /// The last visit to the server that this password is for.
+    fn last_used(&self, entry: &Entry, cx: &App) -> Option<String> {
+        let recent = self.library.read(cx).hosts().recent().iter();
+        let at = recent
+            .filter(|visit| Entry::password(&visit.address) == *entry)
+            .map(|visit| visit.at)
+            .max()?;
+        Some(format!("Used {}", ago(at, now(), &TimeZone::system())))
+    }
+
     fn render_row(&self, ix: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme();
         let is_chosen = self.chosen.contains(&row.entry);
         let (secret, is_real) = self.secret(&row.entry, row.is_kept);
         let [first, second, third] = row.cells.clone();
-        let users = SharedString::from(self.used_by(&row.entry, cx).unwrap_or_default());
-        let cell = |text: String| div().flex_1().min_w_0().truncate().child(text);
+        let users = self.used_by(&row.entry, cx);
+        let (icon, color, name, place, about) = match &row.entry {
+            Entry::Password { .. } => {
+                let used = self.last_used(&row.entry, cx).unwrap_or_default();
+                let about = ["Server password".to_owned(), used];
+                (IconName::Server, colors.primary, second, third, about)
+            }
+            Entry::Passphrase { file } => {
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                let about = ["Passphrase of a key".to_owned(), String::new()];
+                (
+                    IconName::FileKey,
+                    colors.success,
+                    name.into_owned(),
+                    third,
+                    about,
+                )
+            }
+            Entry::Credential(_) => {
+                let used = users.clone().unwrap_or_else(|| "Not used yet".to_owned());
+                (IconName::User, colors.magenta, first, second, [third, used])
+            }
+        };
+        let small = |text: String| {
+            div()
+                .truncate()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.muted_foreground)
+                .child(text)
+        };
+        let is_shown = self.shown.contains_key(&row.entry);
+        let entries = || (row.entry.clone(), row.entry.clone(), row.entry.clone());
+        let (shown, copied, deleted) = entries();
         h_flex()
             .id(("password row", ix))
             .test_support()
-            .h(theme::row_height())
+            .h(theme::PASSWORD_ROW)
             .w_full()
             .px_3()
             .gap_3()
+            .border_b_1()
+            .border_color(colors.border)
             .when(is_chosen, |row| row.bg(colors.list_active))
             .hover(|row| row.bg(colors.list_hover))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.pick(ix, event.modifiers(), cx);
                 if event.click_count() == 2 {
-                    this.edit_credential(window, cx);
+                    this.edit_credential(ix, window, cx);
                 }
             }))
             .opacity(self.entrance.part(ix))
-            .when(!users.is_empty(), |row| {
-                row.tooltip(move |window, cx| Tooltip::new(users.clone()).build(window, cx))
-            })
+            .child(popup::tile(icon, color))
             .child(
-                h_flex()
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .child(
-                        Icon::new(match &row.entry {
-                            Entry::Password { .. } => IconName::KeyRound,
-                            Entry::Passphrase { .. } => IconName::FileKey,
-                            Entry::Credential(_) => IconName::UserRound,
-                        })
-                        .flex_none()
-                        .size(theme::SMALL_ICON)
-                        .text_color(colors.muted_foreground),
-                    )
-                    .child(cell(first)),
+                    .child(div().truncate().font_semibold().child(name))
+                    .child(small(place)),
             )
-            .child(cell(second))
-            .child(cell(third))
+            .child(v_flex().flex_1().min_w_0().children(about.map(small)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(theme::SECRET_WIDTH)
                     .truncate()
                     .when(is_real, |cell| {
                         cell.font_family(colors.mono_font_family.clone())
@@ -207,6 +223,54 @@ impl PasswordsWindow {
                     })
                     .when(!is_real, |cell| cell.text_color(colors.muted_foreground))
                     .child(secret),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .when(matches!(row.entry, Entry::Credential(_)), |buttons| {
+                        buttons.child(
+                            controls::icon(("edit credential", ix))
+                                .icon(IconName::Pencil)
+                                .tooltip("Change it")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.edit_credential(ix, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        controls::icon(("show password", ix))
+                            .icon(if is_shown {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if is_shown { "Hide it" } else { "Show it" })
+                            .disabled(!row.is_kept)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.show(vec![shown.clone()], window, cx);
+                            })),
+                    )
+                    .child(
+                        controls::icon(("copy password", ix))
+                            .icon(IconName::Copy)
+                            .tooltip("Copy it for 30 seconds")
+                            .disabled(!row.is_kept)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.copy(copied.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        controls::icon(("delete password", ix))
+                            .icon(IconName::Trash)
+                            .tooltip("Delete it…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.ask_to_delete(vec![deleted.clone()], window, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -220,42 +284,11 @@ impl PasswordsWindow {
 
     pub(super) fn render_table(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
-        let titles = match self.tab {
-            Tab::Passwords => ["Protocol", "User", "Server"],
-            Tab::Credentials => ["Name", "User", "Signs in with"],
-        };
-        let (column, is_backwards) = self.order;
-        let title = |ix: usize, text: &'static str| {
-            h_flex()
-                .id(("password column", ix))
-                .test_support()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .cursor_pointer()
-                .hover(|title| title.text_color(colors.foreground))
-                .on_click(cx.listener(move |this, _, _, cx| this.sort(ix, cx)))
-                .child(text)
-                .when(ix == column, |title| {
-                    title.child(
-                        Icon::new(if is_backwards {
-                            IconName::ArrowDown
-                        } else {
-                            IconName::ArrowUp
-                        })
-                        .size(theme::SMALL_ICON),
-                    )
-                })
-        };
-        let titles: Vec<_> = titles
-            .into_iter()
-            .enumerate()
-            .map(|(ix, text)| title(ix, text))
-            .collect();
         let rows = self.rows(cx);
         let count = rows.len();
         let nothing = match (self.tab, self.search.read(cx).value().trim().is_empty()) {
             (_, false) => "Nothing fits.",
+            (Tab::Protection, true) => "",
             (Tab::Passwords, true) => "Nothing is saved yet. RMote offers it after a sign-in.",
             (Tab::Credentials, true) => {
                 "No credentials yet. One name and password can serve many servers."
@@ -268,19 +301,6 @@ impl PasswordsWindow {
             .border_color(colors.border)
             .rounded(colors.radius)
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(theme::row_height())
-                    .px_3()
-                    .gap_3()
-                    .text_size(theme::SMALL_TEXT)
-                    .text_color(colors.muted_foreground)
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .children(titles)
-                    .child(div().flex_1().child("Password")),
-            )
             .map(|table| {
                 if count == 0 {
                     let note = div().id("no passwords").test_support().p_3();

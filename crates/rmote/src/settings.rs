@@ -26,6 +26,8 @@ pub struct Choices {
     /// Start with the tabs that were open the last time.
     pub reopens: bool,
     pub asks_before_closing: bool,
+    /// A terminal on a server begins with where one is.
+    pub greets: bool,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -47,6 +49,7 @@ impl Default for Choices {
         Self {
             reopens: true,
             asks_before_closing: false,
+            greets: true,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,

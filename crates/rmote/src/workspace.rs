@@ -1085,12 +1085,16 @@ impl Workspace {
             settings.compression = host.options.ssh.compression;
             settings.route = self.library.read(cx).hosts().route(host);
         }
+        let credential = settings.credential;
+        let user = credential.and_then(|id| Some(self.rules(cx).credential(id)?.user.clone()));
         let connection = cx.new(|cx| {
-            if is_asleep {
+            let mut connection = if is_asleep {
                 Connection::asleep(address, host, settings)
             } else {
                 Connection::open(address, host, settings, cx)
-            }
+            };
+            connection.signs_in_as(user);
+            connection
         });
         let library = self.library.clone();
         let mut is_written = false;

@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    actions::{NewConnection, UploadFiles, UploadFolder},
+    actions::NewConnection,
     controls::{self, dot},
     session_dialog::Kind,
     theme,
@@ -201,29 +201,6 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
             );
         }
-        let mut tools: Vec<_> = tools.into_iter().map(Button::into_any_element).collect();
-        // Files alone have buttons of their own between both sides.
-        if reach.can_hide_files {
-            tools.push(
-                tool("upload tool", "Upload", IconName::Upload)
-                    .disabled(!reach.has_files)
-                    .tooltip("Into the folder that is in sight")
-                    .dropdown_menu(|menu, _, _| {
-                        menu.menu("Upload Files…", Box::new(UploadFiles))
-                            .menu("Upload Folder…", Box::new(UploadFolder))
-                    })
-                    .into_any_element(),
-            );
-            tools.push(
-                tool("download picked", "Download", IconName::Download)
-                    .disabled(!reach.has_picked)
-                    .tooltip("What is picked in the files of the server")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.download_picked(window, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        tools
+        tools.into_iter().map(Button::into_any_element).collect()
     }
 }
