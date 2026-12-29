@@ -60,7 +60,7 @@ impl Workspace {
                         })),
                 )
             })
-            .when(is_remote, |bar| {
+            .when(self.can_hide_files(cx), |bar| {
                 bar.child(
                     controls::tool("toggle files")
                         .icon(IconName::PanelRight)

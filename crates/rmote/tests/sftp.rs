@@ -125,7 +125,8 @@ async fn both_sides_are_in_sight_and_no_shell_begins(cx: &mut TestAppContext) {
     let window = Both::open(cx).await;
     assert!(!window.sees("terminal", cx));
     assert!(window.server.sizes().is_empty(), "a shell was opened");
-    // The usual button has nothing to hide here.
+    // There is nothing to hide here.
+    assert!(!window.sees("toggle files", cx));
     window.keys("ctrl-shift-e", cx);
     assert!(window.sees("file theirs.txt", cx));
 }

@@ -487,6 +487,12 @@ impl Workspace {
         tab?.files.as_ref()
     }
 
+    /// Files alone are always in sight.
+    pub(crate) fn can_hide_files(&self, cx: &App) -> bool {
+        let tab = self.tabs.get(self.active);
+        self.is_remote(cx) && tab.is_some_and(|tab| tab.local.is_none())
+    }
+
     fn files_in_sight(&self, cx: &App) -> Option<&Entity<FilePanel>> {
         let connection = self.connection(cx);
         let wants = connection.is_none_or(|one| one.read(cx).options().shows_files);
