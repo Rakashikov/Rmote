@@ -43,15 +43,12 @@ fn a_command_becomes_a_block() {
     assert_eq!((block.prompt, block.output, block.end), (0, 1, Some(3)));
     assert_eq!(block.state, BlockState::Done);
     assert_eq!(screen.output(block.id).as_deref(), Some("one\ntwo"));
-    assert_eq!(
-        screen.snapshot().blocks,
-        [Seen {
-            id: block.id,
-            first: 0,
-            last: 2,
-            has_head: true
-        }]
-    );
+    let [seen] = screen.snapshot().blocks[..] else {
+        panic!("one block")
+    };
+    assert_eq!((seen.id, seen.first, seen.last), (block.id, 0, 2));
+    assert!(seen.has_head);
+    assert_eq!(seen.state, BlockState::Done);
     assert_eq!(events.remove(0), ScreenEvent::Began { block: block.id });
     assert!(
         matches!(&events[0], ScreenEvent::Ended { command, code: Some(0), .. } if command == "ls -l"),
@@ -289,6 +286,153 @@ fn the_letters_before_the_cursor_are_told() {
     let mut screen = screen();
     screen.feed("a\r\nя漢$  x\x1b[D".as_bytes());
     assert_eq!(screen.before_cursor(), "я漢$  ");
+}
+
+fn rows(screen: &Screen) -> Vec<String> {
+    let snapshot = screen.snapshot();
+    snapshot.rows.iter().map(crate::Row::text).collect()
+}
+
+fn answered(count: u64, lines: usize) -> Screen {
+    let mut screen = screen();
+    let mut text = prompt();
+    for ix in 0..count {
+        let output: String = (0..lines).map(|line| format!("{ix}.{line}\r\n")).collect();
+        text += &run(&format!("cmd{ix}"), &output, 0);
+    }
+    screen.feed(text.as_bytes());
+    screen
+}
+
+#[test]
+fn a_folded_output_takes_no_rows() {
+    let mut screen = answered(3, 3);
+    let id = |screen: &Screen, ix: usize| screen.blocks()[ix].id;
+    assert_eq!(rows(&screen), ["1.2", "$ cmd2", "2.0", "2.1", "2.2", "$"]);
+    let last = id(&screen, 2);
+    assert!(screen.fold(last, true));
+    assert_eq!(
+        rows(&screen),
+        ["$ cmd1", "1.0", "1.1", "1.2", "$ cmd2", "$"]
+    );
+    let snapshot = screen.snapshot();
+    assert_eq!(snapshot.cursor.map(|cursor| cursor.line), Some(5));
+    let hidden: Vec<_> = snapshot.blocks.iter().map(|seen| seen.hidden).collect();
+    assert_eq!(hidden, [0, 3]);
+    // What comes next moves it up as usual.
+    screen.feed(run("cmd3", "3.0\r\n", 0).as_bytes());
+    assert_eq!(
+        rows(&screen),
+        ["1.1", "1.2", "$ cmd2", "$ cmd3", "3.0", "$"]
+    );
+    screen.fold(last, false);
+    assert_eq!(rows(&screen), ["2.0", "2.1", "2.2", "$ cmd3", "3.0", "$"]);
+}
+
+#[test]
+fn one_scrolls_past_what_is_folded() {
+    let mut screen = answered(3, 200);
+    for ix in 0..3 {
+        let id = screen.blocks()[ix].id;
+        screen.fold(id, true);
+    }
+    // Everything fits now.
+    assert_eq!(rows(&screen), ["$ cmd0", "$ cmd1", "$ cmd2", "$", "", ""]);
+    let id = screen.blocks()[1].id;
+    screen.fold(id, false);
+    assert_eq!(rows(&screen)[4..], ["$ cmd2", "$"]);
+    screen.scroll(1);
+    assert_eq!(rows(&screen)[5..], ["$ cmd2"]);
+    screen.scroll(199);
+    assert_eq!(
+        rows(&screen),
+        ["$ cmd0", "$ cmd1", "1.0", "1.1", "1.2", "1.3"]
+    );
+    screen.scroll(-199);
+    assert_eq!(rows(&screen)[5..], ["$ cmd2"]);
+    assert!(screen.scroll_to_block(Way::Older));
+    assert_eq!(rows(&screen)[0], "$ cmd1");
+    assert!(screen.scroll_to_block(Way::Older));
+    assert_eq!(rows(&screen)[0], "$ cmd0");
+}
+
+#[test]
+fn a_click_below_a_folded_output_hits_the_right_letter() {
+    let mut screen = answered(3, 3);
+    let id = screen.blocks()[1].id;
+    screen.fold(id, true);
+    assert_eq!(
+        rows(&screen),
+        ["$ cmd1", "$ cmd2", "2.0", "2.1", "2.2", "$"]
+    );
+    let spot = |line| crate::Spot {
+        line,
+        column: 0,
+        is_right_half: false,
+    };
+    screen.select(spot(1), crate::Extent::Line);
+    assert_eq!(
+        screen.selected_text().as_deref().map(str::trim),
+        Some("$ cmd2")
+    );
+    assert_eq!(screen.snapshot().selection, [(1, 0..20)]);
+    screen.select(spot(0), crate::Extent::Line);
+    assert_eq!(
+        screen.selected_text().as_deref().map(str::trim),
+        Some("$ cmd1")
+    );
+}
+
+#[test]
+fn what_is_found_is_unfolded() {
+    let mut screen = answered(3, 3);
+    let id = screen.blocks()[0].id;
+    screen.fold(id, true);
+    assert!(screen.find("0.1", Way::Older));
+    assert!(rows(&screen).contains(&"0.1".to_owned()));
+}
+
+#[test]
+fn only_a_finished_output_can_be_folded() {
+    let mut screen = screen();
+    screen.feed(
+        (prompt() + &run("true", "", 0) + &format!("top\r\n\x1b]133;C;{WORD}\x07a\r\n")).as_bytes(),
+    );
+    for ix in 0..2 {
+        let id = screen.blocks()[ix].id;
+        assert!(!screen.fold(id, true));
+    }
+    // A prompt behind an output without a line end stays in sight.
+    let mut screen = self::screen();
+    screen.feed((prompt() + &run("printf", "a\r\nb", 0)).as_bytes());
+    let id = screen.blocks()[0].id;
+    assert!(screen.fold(id, true));
+    assert_eq!(rows(&screen)[..3], ["$ printf", "b$", ""]);
+}
+
+#[test]
+fn a_long_output_tells_whose_it_is() {
+    let mut screen = answered(2, 9);
+    let above = |screen: &Screen| screen.snapshot().above.map(|above| above.1);
+    assert_eq!(above(&screen).as_deref(), Some("cmd1"));
+    screen.scroll_to_block(Way::Older);
+    assert_eq!(above(&screen), None);
+    screen.scroll(2);
+    assert_eq!(above(&screen).as_deref(), Some("cmd0"));
+}
+
+#[test]
+fn a_command_in_sight_is_not_told_again() {
+    let mut screen = screen();
+    // The prompt has two lines, and only the first one is above.
+    let two = format!("\x1b]133;A;{WORD}\x07here\r\n$ \x1b]133;B;{WORD}\x07");
+    screen.feed((two + &run("cmd", &"x\r\n".repeat(4), 0)).as_bytes());
+    assert_eq!(rows(&screen)[0], "$ cmd");
+    assert_eq!(screen.snapshot().above, None);
+    screen.feed(b"\r\n");
+    assert_eq!(rows(&screen)[0], "x");
+    let above = screen.snapshot().above.map(|above| above.1);
+    assert_eq!(above.as_deref(), Some("cmd"));
 }
 
 #[test]

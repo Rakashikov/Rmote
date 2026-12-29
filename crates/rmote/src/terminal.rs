@@ -14,7 +14,7 @@ use rmote_core::{
     Error, Health, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind, TerminalOptions,
     new_word,
 };
-use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
+use rmote_terminal::{Block, FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot, paste};
 
 use crate::{
     connection::{Connection, StatusChanged},
@@ -60,7 +60,21 @@ pub enum TerminalEvent {
     Folder(Vec<u8>),
     /// Something beside the program does not work.
     Trouble(SharedString),
+    /// A command of the shell is over.
+    Finished(Finished),
 }
+
+/// A command that is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub command: String,
+    /// `None` when the shell did not tell.
+    pub code: Option<i32>,
+    pub lasted: Duration,
+}
+
+/// So many can end between two looks of the window. A person does not type that fast.
+const FINISHED: usize = 100;
 
 /// What happened since the window looked last. Only the latest of each counts, so a program that
 /// talks without end cannot fill the memory.
@@ -71,6 +85,7 @@ struct News {
     folder: Option<(String, Vec<u8>)>,
     trouble: Option<String>,
     ended: Option<State>,
+    finished: Vec<Finished>,
 }
 
 /// So many bytes at once go to the screen. Few of them can already keep it busy for a while.
@@ -376,6 +391,36 @@ impl Terminal {
         self.screen.lock().knows_commands()
     }
 
+    /// One of the commands whose lines are still here.
+    pub fn block(&self, id: u64) -> Option<Block> {
+        let screen = self.screen.lock();
+        screen.blocks().iter().find(|block| block.id == id).cloned()
+    }
+
+    /// The last command that is over.
+    pub fn last_finished(&self) -> Option<u64> {
+        let screen = self.screen.lock();
+        let mut blocks = screen.blocks().iter().rev();
+        blocks.find(|block| block.end.is_some()).map(|it| it.id)
+    }
+
+    /// Puts a command on the line, as if it had been typed, without running it. Only when the shell
+    /// waits for one.
+    pub fn type_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
+        let command = command.trim_end();
+        let (is_free, modes) = {
+            let screen = self.screen.lock();
+            (screen.line().is_some(), screen.modes())
+        };
+        // Without its marks every line of a paste would run.
+        let is_safe = modes.bracketed_paste || !command.contains(['\n', '\r']);
+        if command.is_empty() || !is_free || !is_safe {
+            return false;
+        }
+        self.send(paste(command, modes), cx);
+        true
+    }
+
     /// The user has gone into another shell, whose commands are to be marked, too.
     pub fn hook_here(&self) {
         if let Some(asks) = &self.asks {
@@ -527,6 +572,9 @@ impl Terminal {
             if is_near || *self.computer.get_or_insert_with(|| computer.clone()) == computer {
                 cx.emit(TerminalEvent::Folder(path));
             }
+        }
+        for finished in news.finished {
+            cx.emit(TerminalEvent::Finished(finished));
         }
         if let Some(why) = news.trouble {
             cx.emit(TerminalEvent::Trouble(why.into()));
@@ -721,7 +769,22 @@ impl Reader {
                 ScreenEvent::Folder { computer, path } => {
                     self.news().folder = Some((computer, path));
                 }
-                ScreenEvent::Bell | ScreenEvent::Began { .. } | ScreenEvent::Ended { .. } => {}
+                ScreenEvent::Ended {
+                    command,
+                    code,
+                    lasted,
+                    ..
+                } => {
+                    let finished = &mut self.news().finished;
+                    if finished.len() < FINISHED {
+                        finished.push(Finished {
+                            command,
+                            code,
+                            lasted,
+                        });
+                    }
+                }
+                ScreenEvent::Bell | ScreenEvent::Began { .. } => {}
             }
         }
     }

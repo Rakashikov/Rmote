@@ -1,6 +1,9 @@
 //! Draws a terminal and passes on what is typed.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
@@ -8,22 +11,33 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
-    Styled as _, Subscription, TestSupportExt as _, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas,
-    component::{ActiveTheme as _, WindowExt as _, h_flex},
+    Styled as _, Subscription, Task, TestSupportExt as _, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window,
+    assets::IconName,
+    canvas,
+    component::{
+        ActiveTheme as _, Icon, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+    },
     div, fill, outline, point,
     prelude::FluentBuilder as _,
     size,
 };
+use jiff::tz::TimeZone;
 use rmote_core::Scheme;
 use rmote_terminal::{
-    Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Screen, Size, Snapshot,
-    Spot, Style, paste, paste_starts_commands, point as mouse, press,
+    Act, BlockState, Button as Pushed, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run,
+    Screen, Seen, Size, Snapshot, Spot, Style, Way, paste, paste_starts_commands, point as mouse,
+    press,
 };
 
 use crate::{
-    actions::{Copy, Find, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
+    actions::{
+        Copy, Find, NextCommand, Paste, PreviousCommand, ScrollPageDown, ScrollPageUp, TERMINAL,
+    },
     arrival::Arrival,
+    block_view::{self, BUTTONS, columns, free_row, room},
     boxes,
     connection::Connection,
     find_bar::{Closed, FindBar},
@@ -50,14 +64,38 @@ pub struct TerminalView {
     past: Past,
     arrival: Arrival,
     find: Option<(Entity<FindBar>, Subscription)>,
+    /// What was in sight when it was drawn last.
+    shown: Shown,
+    /// The block under the mouse.
+    hovered: Option<u64>,
+    /// Draws the time of a command that runs once a second.
+    ticking: Option<Task<()>>,
     _subscriptions: [Subscription; 4],
+}
+
+/// The commands in sight, for what lies over the terminal.
+#[derive(Clone, Default, PartialEq)]
+struct Shown {
+    /// The buttons of a block, by their row.
+    buttons: Option<(Seen, u16)>,
+    /// Begins above the first row.
+    above: Option<(u64, SharedString)>,
+}
+
+/// What can be done with a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockAct {
+    CopyOutput,
+    CopyCommand,
+    Repeat,
+    Fold,
 }
 
 /// What the mouse is doing while a button is down.
 #[derive(Clone, Copy)]
 enum Pressed {
     Selects,
-    Tells(Button),
+    Tells(Pushed),
 }
 
 impl TerminalView {
@@ -90,6 +128,9 @@ impl TerminalView {
             past: Past::default(),
             arrival: Arrival::default(),
             find: None,
+            shown: Shown::default(),
+            hovered: None,
+            ticking: None,
             _subscriptions: subscriptions,
         }
     }
@@ -190,6 +231,266 @@ impl TerminalView {
                         .child("Enter starts it again"),
                 ),
         )
+    }
+
+    pub(crate) fn terminal(&self) -> &Entity<Terminal> {
+        &self.terminal
+    }
+
+    pub(crate) fn go_to_command(&mut self, way: Way, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.look(
+                |screen| {
+                    // After the last one there is the line where one types.
+                    if !screen.scroll_to_block(way) && way == Way::Newer {
+                        screen.scroll_to_end();
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    /// The one under the mouse, the first one in sight of those that one has gone back to, or the
+    /// last one that is over.
+    fn chosen(&self, cx: &App) -> Option<u64> {
+        let terminal = self.terminal.read(cx);
+        let snapshot = terminal.snapshot();
+        let first = snapshot.blocks.iter().find(|seen| seen.has_head);
+        let first = first.filter(|_| snapshot.offset > 0).map(|seen| seen.id);
+        self.hovered.or(first).or_else(|| terminal.last_finished())
+    }
+
+    /// Without a block it is the one that the user means most likely.
+    pub(crate) fn act_on_block(&mut self, act: BlockAct, id: Option<u64>, cx: &mut Context<Self>) {
+        let Some(id) = id.or_else(|| self.chosen(cx)) else {
+            return;
+        };
+        let Some(block) = self.terminal.read(cx).block(id) else {
+            return;
+        };
+        match act {
+            BlockAct::CopyOutput => {
+                let output = self
+                    .terminal
+                    .update(cx, |terminal, cx| terminal.look(|it| it.output(id), cx));
+                if let Some(output) = output {
+                    cx.write_to_clipboard(ClipboardItem::new_string(output));
+                }
+            }
+            BlockAct::CopyCommand => {
+                cx.write_to_clipboard(ClipboardItem::new_string(block.command));
+            }
+            BlockAct::Repeat => {
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.type_command(&block.command, cx);
+                });
+            }
+            BlockAct::Fold => {
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.look(|screen| screen.fold(id, !block.is_folded), cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// What can be done with the block under the mouse.
+    fn render_buttons(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (seen, row) = self.shown.buttons?;
+        let height = self.pen.as_ref()?.cell.height;
+        let colors = cx.theme();
+        let (fold, fold_hint) = if seen.hidden > 0 {
+            (IconName::ChevronsUpDown, "Show the output")
+        } else {
+            (IconName::ChevronsDownUp, "Hide the output")
+        };
+        let buttons = [
+            (
+                "copy output",
+                IconName::Copy,
+                "Copy the output",
+                BlockAct::CopyOutput,
+            ),
+            (
+                "copy command",
+                IconName::SquareTerminal,
+                "Copy the command",
+                BlockAct::CopyCommand,
+            ),
+            (
+                "repeat command",
+                IconName::Repeat,
+                "Type it again, without running it",
+                BlockAct::Repeat,
+            ),
+            ("fold output", fold, fold_hint, BlockAct::Fold),
+        ];
+        Some(
+            h_flex()
+                .id("block buttons")
+                .test_support()
+                .absolute()
+                .top(theme::TERMINAL_TOP + height * f32::from(row))
+                .right(theme::TERMINAL_EDGE)
+                .h(height)
+                .rounded(theme::CHIP_RADIUS)
+                .bg(colors.popover)
+                .shadow_sm()
+                // A press here selects no letters.
+                .occlude()
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .children(buttons.map(|(id, icon, hint, act)| {
+                    Button::new(id)
+                        .ghost()
+                        .h(height)
+                        .w(self.button_width())
+                        .icon(Icon::new(icon).size(theme::BLOCK_ICON))
+                        .tooltip(hint)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act_on_block(act, Some(seen.id), cx);
+                            this.focus.focus(window, cx);
+                        }))
+                })),
+        )
+    }
+
+    fn button_width(&self) -> Pixels {
+        let height = self
+            .pen
+            .as_ref()
+            .map_or(Pixels::ZERO, |pen| pen.cell.height);
+        height * 1.4
+    }
+
+    /// Whose output it is that one has gone back in.
+    fn render_above(&self, paper: Hsla, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (id, command) = self.shown.above.clone()?;
+        let pen = self.pen.as_ref()?;
+        let colors = cx.theme();
+        Some(
+            h_flex()
+                .id("command above")
+                .test_support()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(theme::TERMINAL_EDGE)
+                .h(theme::TERMINAL_TOP + pen.cell.height)
+                .pl(theme::TERMINAL_EDGE)
+                .gap_2()
+                .bg(paper)
+                .border_b_1()
+                .border_color(colors.border)
+                .occlude()
+                .cursor_pointer()
+                .font_family(pen.font.family.clone())
+                .text_size(pen.letter_size)
+                .text_color(colors.muted_foreground)
+                .hover(|row| row.text_color(colors.foreground))
+                .child(
+                    Icon::new(IconName::ChevronUp)
+                        .flex_none()
+                        .size(theme::SMALL_ICON),
+                )
+                .child(div().min_w_0().truncate().child(command))
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.terminal.update(cx, |terminal, cx| {
+                        terminal.look(|screen| screen.show_block(id), cx);
+                    });
+                })),
+        )
+    }
+
+    /// Finds the block under the mouse. A program that wants the mouse has it alone.
+    fn hover(&mut self, position: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let is_here = bounds.contains(&position) && self.pressed.is_none();
+        let spot = self.spot(position, cx).filter(|_| is_here);
+        let snapshot = spot.map(|spot| (spot, self.terminal.read(cx).snapshot()));
+        let hovered = snapshot.and_then(|(spot, snapshot)| {
+            let is_free = snapshot.modes.mouse == Mouse::Off;
+            let mut blocks = snapshot.blocks.iter();
+            let seen = blocks.find(|seen| (seen.first..=seen.last).contains(&spot.line))?;
+            is_free.then_some(seen.id)
+        });
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    /// The stripes of the commands, and what became of them.
+    fn draw_blocks(
+        &mut self,
+        pen: &Pen,
+        snapshot: &Snapshot,
+        bounds: Bounds<Pixels>,
+        picture: &mut Picture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = SystemTime::now();
+        let zone = TimeZone::system();
+        let wanted = columns(pen.cell.height * 1.4 * f32::from(BUTTONS), pen.cell.width);
+        let hovered = snapshot
+            .blocks
+            .iter()
+            .find(|seen| Some(seen.id) == self.hovered);
+        let buttons = hovered.and_then(|seen| Some((*seen, free_row(snapshot, seen, wanted)?)));
+        for seen in &snapshot.blocks {
+            let first = pen.cells(seen.first, 0, 1);
+            let last = pen.cells(seen.last, 0, 1);
+            let stripe = Bounds::from_corners(
+                point(bounds.left() + theme::BLOCK_EDGE, first.top()),
+                point(
+                    bounds.left() + theme::BLOCK_EDGE + theme::BLOCK_STRIPE,
+                    last.bottom() - theme::BLOCK_GAP,
+                ),
+            );
+            picture.marks.push((stripe, block_view::color(seen.state)));
+            let has_buttons = buttons.is_some_and(|(_, row)| row == seen.first);
+            if !seen.has_head || has_buttons {
+                continue;
+            }
+            let color = match seen.state {
+                BlockState::Done => cx.theme().muted_foreground,
+                state => block_view::color(state),
+            };
+            let text = block_view::note(seen, now, &zone);
+            let text = pen.shape(text, PLAIN, color, false, window);
+            if room(snapshot, seen.first) >= columns(text.width, pen.cell.width) {
+                let edge = pen.cells(seen.first, snapshot.size.columns, 0).left();
+                picture
+                    .texts
+                    .push((point(edge - text.width, first.top()), text));
+            }
+        }
+        let runs = snapshot
+            .blocks
+            .iter()
+            .any(|seen| seen.state == BlockState::Runs);
+        if runs && self.ticking.is_none() {
+            self.ticking = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.ticking = None;
+                    cx.notify();
+                });
+            }));
+        }
+        let above = snapshot.above.as_ref().filter(|_| snapshot.offset > 0);
+        let above = above.map(|(id, command)| {
+            let command = command.lines().next().unwrap_or_default().to_owned();
+            (*id, SharedString::from(command))
+        });
+        let shown = Shown { buttons, above };
+        if self.shown != shown {
+            self.shown = shown;
+            // What lies over the terminal was made before this was known.
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
     }
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -302,7 +603,7 @@ impl TerminalView {
     /// Whether the program took what the mouse did. With Shift the mouse is the user's.
     fn tell_mouse(
         &mut self,
-        button: Option<Button>,
+        button: Option<Pushed>,
         act: Act,
         spot: Spot,
         modifiers: Modifiers,
@@ -330,9 +631,9 @@ impl TerminalView {
             return;
         };
         let button = match event.button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Middle => Button::Middle,
-            MouseButton::Right => Button::Right,
+            MouseButton::Left => Pushed::Left,
+            MouseButton::Middle => Pushed::Middle,
+            MouseButton::Right => Pushed::Right,
             MouseButton::Navigate(_) => return,
         };
         if self.tell_mouse(Some(button), Act::Down, spot, event.modifiers, cx) {
@@ -341,7 +642,7 @@ impl TerminalView {
             return;
         }
         match button {
-            Button::Left => {
+            Pushed::Left => {
                 let extent = match event.click_count {
                     0 | 1 => Extent::Letters,
                     2 => Extent::Word,
@@ -352,7 +653,7 @@ impl TerminalView {
                     terminal.look(|screen| screen.select(spot, extent), cx);
                 });
             }
-            Button::Right => self.paste(&Paste, window, cx),
+            Pushed::Right => self.paste(&Paste, window, cx),
             _ => {}
         }
     }
@@ -364,6 +665,7 @@ impl TerminalView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.hover(event.position, bounds, cx);
         let Some(spot) = self.spot(event.position, cx) else {
             return;
         };
@@ -432,9 +734,9 @@ impl TerminalView {
         let modes = self.terminal.read(cx).modes();
         if modes.alt_screen || modes.mouse != Mouse::Off && !event.modifiers.shift {
             let button = if whole > 0. {
-                Button::WheelUp
+                Pushed::WheelUp
             } else {
-                Button::WheelDown
+                Pushed::WheelDown
             };
             for _ in 0..lines {
                 self.tell_mouse(Some(button), Act::Down, spot, event.modifiers, cx);
@@ -472,6 +774,7 @@ impl TerminalView {
                 pen.run(line, run, &mut picture, window);
             }
         }
+        self.draw_blocks(&pen, &snapshot, bounds, &mut picture, window, cx);
         for (line, columns) in &snapshot.selection {
             let width = columns.end - columns.start;
             let place = pen.cells(*line, columns.start, width);
@@ -497,6 +800,16 @@ fn held(modifiers: Modifiers) -> Held {
         shift: modifiers.shift,
     }
 }
+
+const PLAIN: Style = Style {
+    ink: Ink::Foreground,
+    paper: Ink::Background,
+    is_bold: false,
+    is_dim: false,
+    is_italic: false,
+    is_underlined: false,
+    is_struck: false,
+};
 
 /// Later parts lie on top of earlier ones.
 #[derive(Default)]
@@ -731,13 +1044,8 @@ impl Pen {
 
     fn unfinished(&self, text: &str, cursor: Cursor, picture: &mut Picture, window: &Window) {
         let style = Style {
-            ink: Ink::Foreground,
-            paper: Ink::Background,
-            is_bold: false,
-            is_dim: false,
-            is_italic: false,
             is_underlined: true,
-            is_struck: false,
+            ..PLAIN
         };
         let mut place = self.cells(cursor.line, cursor.column, cursor.width);
         let text = self.shape(
@@ -894,6 +1202,12 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| {
+                this.go_to_command(Way::Older, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextCommand, _, cx| {
+                this.go_to_command(Way::Newer, cx);
+            }))
             .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| this.scroll_page(true, cx)))
             .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_page(false, cx)))
             .on_any_mouse_down(cx.listener(Self::on_mouse_down))
@@ -927,6 +1241,8 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
+            .children(self.render_above(paper, cx))
+            .children(self.render_buttons(cx))
             .children(self.arrival.render(paper, window, cx));
         // The bar stands beside the terminal: what is typed there must not reach the program.
         div()

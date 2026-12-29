@@ -2,20 +2,25 @@
 
 use gpui_kit::{ClipboardItem, Context, InteractiveElement, Window};
 use rmote_core::{Host, What};
+use rmote_terminal::Way;
 
 use super::{End, Workspace};
 use crate::{
     actions::{
-        self, About, Connect, Copy, CopyAddress, Disconnect, DownloadFiles, EditServer,
-        FileRefresh, Find, LargerText, MakeShortcut, NewConnection, NewFile, NewFolder, OpenFiles,
-        OpenSettingsFolder, Paste, Reach, Reconnect, SelectAll, ShowShortcuts, SmallerText,
-        ToggleFullScreen, ToggleHidden, ToggleServers, ToggleSides, UploadFiles, UploadFolder,
+        self, About, Connect, Copy, CopyAddress, CopyCommand, CopyOutput, Disconnect,
+        DownloadFiles, EditServer, FileRefresh, Find, FoldOutput, HookHere, LargerText,
+        MakeShortcut, NewConnection, NewFile, NewFolder, NextCommand, OpenFiles,
+        OpenSettingsFolder, Paste, PreviousCommand, Reach, Reconnect, RepeatCommand, SelectAll,
+        ShowShortcuts, SmallerText, ToggleFullScreen, ToggleHidden, ToggleServers, ToggleSides,
+        UploadFiles, UploadFolder,
     },
     file_panel::FilePanel,
     help,
     place::TabPlace,
     session_dialog::{self, Kind},
-    settings, theme,
+    settings,
+    terminal_view::BlockAct,
+    theme,
 };
 
 /// So many closed tabs can come back.
@@ -78,6 +83,31 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &Find, window, cx| {
             this.with_terminal(cx, |view, cx| view.find(&Find, window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| {
+            this.with_terminal(cx, |view, cx| view.go_to_command(Way::Older, cx));
+        }))
+        .on_action(cx.listener(|this, _: &NextCommand, _, cx| {
+            this.with_terminal(cx, |view, cx| view.go_to_command(Way::Newer, cx));
+        }))
+        .on_action(cx.listener(|this, _: &CopyOutput, _, cx| {
+            this.with_terminal(cx, |view, cx| {
+                view.act_on_block(BlockAct::CopyOutput, None, cx)
+            });
+        }))
+        .on_action(cx.listener(|this, _: &CopyCommand, _, cx| {
+            this.with_terminal(cx, |view, cx| {
+                view.act_on_block(BlockAct::CopyCommand, None, cx)
+            });
+        }))
+        .on_action(cx.listener(|this, _: &RepeatCommand, _, cx| {
+            this.with_terminal(cx, |view, cx| view.act_on_block(BlockAct::Repeat, None, cx));
+        }))
+        .on_action(cx.listener(|this, _: &FoldOutput, _, cx| {
+            this.with_terminal(cx, |view, cx| view.act_on_block(BlockAct::Fold, None, cx));
+        }))
+        .on_action(cx.listener(|this, _: &HookHere, _, cx| {
+            this.with_terminal(cx, |view, cx| view.terminal().read(cx).hook_here());
         }))
         .on_action(cx.listener(|this, _: &ToggleServers, window, cx| {
             this.toggle_servers(window, cx);

@@ -40,6 +40,7 @@ use crate::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
         Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
+    block_view::{ended_with, lasts},
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     effects::{self, Cue, Effects, Spot},
@@ -56,7 +57,7 @@ use crate::{
     questions, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
-    terminal::{Source, State, Terminal, TerminalEvent},
+    terminal::{Finished, Source, State, Terminal, TerminalEvent},
     terminal_view::TerminalView,
     theme,
     transfer_list::{Downloads, progress, unfinished},
@@ -177,6 +178,9 @@ impl AtStake {
     }
 }
 
+/// A command that took so long is worth a word when nobody watches.
+const LONG: Duration = Duration::from_secs(10);
+
 struct Tab {
     /// Of a program. A server has its own.
     name: SharedString,
@@ -189,6 +193,8 @@ struct Tab {
     /// Those of this computer. Only a tab without a terminal has them: it is never drawn, so no
     /// shell begins.
     local: Option<Entity<LocalFiles>>,
+    /// How a long command ended while nobody looked: well or not.
+    news: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -744,6 +750,56 @@ impl Workspace {
         !self.is_start && self.connection(cx) == Some(connection)
     }
 
+    /// A command that took its time is over, and the user is somewhere else.
+    fn tell_of_end(
+        &mut self,
+        terminal: &Entity<Terminal>,
+        finished: &Finished,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tabs.iter().position(|tab| tab.terminal == *terminal) else {
+            return;
+        };
+        let is_active = window.is_window_active();
+        let in_sight = !self.is_start && ix == self.active;
+        if finished.lasted < LONG || in_sight && is_active {
+            return;
+        }
+        let is_well = finished.code.is_none_or(|code| code == 0);
+        let tab = &mut self.tabs[ix];
+        // The one in sight is seen as soon as the user comes back.
+        tab.news = (!in_sight).then_some(is_well);
+        let connection = tab.connection(cx);
+        let name = connection.map_or_else(|| tab.name.clone(), |one| one.read(cx).name());
+        let took = lasts(finished.lasted).unwrap_or_default();
+        let command = finished.command.lines().next().unwrap_or_default();
+        let command: String = command.chars().take(60).collect();
+        let text = match finished.code {
+            Some(code @ 1..) => format!("{name}: {command}\n{}, {took}", ended_with(code)),
+            _ => format!("{name}: {command}\nDone in {took}"),
+        };
+        let (view, terminal) = (cx.entity(), terminal.clone());
+        let note = if is_well {
+            Notification::success(text)
+        } else {
+            Notification::warning(text)
+        };
+        let note = note.on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let ix = this.tabs.iter().position(|tab| tab.terminal == terminal);
+                if let Some(ix) = ix {
+                    this.activate(ix, window, cx);
+                }
+            });
+        });
+        window.push_notification(note, cx);
+        if !is_active {
+            window.request_attention();
+        }
+        cx.notify();
+    }
+
     fn tell_of_loss(
         &mut self,
         connection: &Entity<Connection>,
@@ -1293,6 +1349,9 @@ impl Workspace {
                     this.library
                         .update(cx, |library, cx| library.change(saw, cx));
                 }
+                TerminalEvent::Finished(finished) => {
+                    this.tell_of_end(terminal, finished, window, cx);
+                }
                 TerminalEvent::Copy(_) | TerminalEvent::Arrived(None) => {}
             },
         ));
@@ -1303,6 +1362,7 @@ impl Workspace {
             view,
             files,
             local,
+            news: None,
             _subscriptions: subscriptions,
         });
     }
@@ -1645,6 +1705,9 @@ impl Workspace {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix;
         self.is_start = false;
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            tab.news = None;
+        }
         self.scroll.scroll_to_item(ix);
         self.focus_active(window, cx);
         // A menu gives the focus back to where it was opened, after it has done what it was asked
@@ -1775,6 +1838,17 @@ impl Workspace {
                     .text_color(colors.muted_foreground)
             }))
             .child(div().flex_1().min_w_0().truncate().child(name))
+            .children(tab.news.map(|is_well| {
+                let color = if is_well {
+                    theme::succeeded()
+                } else {
+                    theme::failed()
+                };
+                div()
+                    .id(("tab news", ix))
+                    .test_support()
+                    .child(dot(color, Dot::Full))
+            }))
             .children(waits.then(|| {
                 Icon::new(IconName::CircleQuestionMark)
                     .flex_none()

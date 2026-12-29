@@ -6,6 +6,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::Range,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -61,6 +62,11 @@ pub struct Seen {
     pub last: u16,
     /// Whether the line of its prompt is among them.
     pub has_head: bool,
+    pub state: BlockState,
+    pub began: SystemTime,
+    pub lasted: Option<Duration>,
+    /// So many lines are folded away.
+    pub hidden: usize,
 }
 
 /// How a block came to its end.
@@ -369,37 +375,90 @@ impl Blocks {
         self.cut(term, true);
     }
 
-    /// The rows that belong to each block.
-    pub fn seen<T>(&self, term: &Term<T>) -> Vec<Seen> {
-        if term.mode().contains(TermMode::ALT_SCREEN) || self.all.is_empty() {
-            return Vec::new();
+    /// The lines of the output of a block. The next prompt may stand on the last one.
+    fn output_of(&self, ix: usize) -> Option<Range<i64>> {
+        let block = self.all.get(ix)?;
+        let next = self.all.get(ix + 1).map(|next| next.prompt);
+        let next = next.or(self.prompt).filter(|next| *next > block.output);
+        let end = block.end?.min(next.unwrap_or(i64::MAX));
+        (end > block.output).then_some(block.output..end)
+    }
+
+    fn at(&self, line: i64) -> Option<usize> {
+        let after = self.all.partition_point(|block| block.prompt <= line);
+        after.checked_sub(1)
+    }
+
+    /// The lines that are folded away around this one.
+    pub fn folded_at(&self, line: i64) -> Option<Range<i64>> {
+        let ix = self.at(line).filter(|ix| self.all[*ix].is_folded)?;
+        self.output_of(ix).filter(|lines| lines.contains(&line))
+    }
+
+    pub fn has_folds(&self) -> bool {
+        self.all.iter().any(|block| block.is_folded)
+    }
+
+    /// Only what is over, and has printed something. Says whether it did.
+    pub fn fold(&mut self, id: u64, is_folded: bool) -> bool {
+        let Some(ix) = self.all.iter().rposition(|block| block.id == id) else {
+            return false;
+        };
+        let can_be = self.output_of(ix).is_some();
+        self.all[ix].is_folded = is_folded && can_be;
+        can_be
+    }
+
+    /// Shows a line again that was folded away.
+    pub fn unfold_at(&mut self, line: i64) {
+        if let Some(ix) = self.at(line) {
+            self.all[ix].is_folded = false;
         }
-        let first = self.top(term) - whole(term.grid().display_offset());
-        let after = first + whole(term.screen_lines());
-        // One that runs reaches down to where it prints.
-        let now = self.top(term) + i64::from(term.grid().cursor.point.line.0) + 1;
-        let mut seen = Vec::new();
-        for (ix, block) in self.all.iter().enumerate().rev() {
-            let next = self.all.get(ix + 1).map_or(after, |next| next.prompt);
-            let end = block.end.unwrap_or(now).max(block.prompt + 1).min(next);
-            if end <= first {
-                break;
-            }
-            let from = block.prompt.max(first);
-            let to = end.min(after);
-            if from >= to {
+    }
+
+    /// Which rows belong to which block, and the command whose beginning is above the first one.
+    /// `rows` are the numbers of the lines in sight, `now` is the one with the cursor.
+    pub fn seen(&self, rows: &[Option<i64>], now: i64) -> (Vec<Seen>, Option<(u64, String)>) {
+        let mut seen: Vec<Seen> = Vec::new();
+        for (row, line) in (0..).zip(rows) {
+            let Some(line) = *line else {
+                continue;
+            };
+            let Some(ix) = self.at(line) else {
+                continue;
+            };
+            let block = &self.all[ix];
+            if line >= block.end.unwrap_or(now + 1).max(block.prompt + 1) {
                 continue;
             }
-            let row = |line: i64| u16::try_from(line - first).unwrap_or(0);
+            if let Some(last) = seen.last_mut().filter(|last| last.id == block.id) {
+                last.last = row;
+                continue;
+            }
+            let hidden = self.output_of(ix).filter(|_| block.is_folded);
             seen.push(Seen {
                 id: block.id,
-                first: row(from),
-                last: row(to - 1),
-                has_head: block.prompt >= first,
+                first: row,
+                last: row,
+                has_head: line == block.prompt,
+                state: block.state,
+                began: block.began,
+                lasted: block.lasted,
+                hidden: hidden.map_or(0, |lines| {
+                    usize::try_from(lines.end - lines.start).unwrap_or(0)
+                }),
             });
         }
-        seen.reverse();
-        seen
+        let above = seen
+            .first()
+            .filter(|first| !first.has_head && first.first == 0);
+        let top = rows.first().copied().flatten().unwrap_or(0);
+        let above = above.and_then(|first| {
+            let block = self.get(first.id)?;
+            // The command itself may still be in sight, below the first line of its prompt.
+            (top >= block.output).then(|| (block.id, block.command.clone()))
+        });
+        (seen, above)
     }
 }
 

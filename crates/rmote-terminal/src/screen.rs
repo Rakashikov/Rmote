@@ -300,17 +300,31 @@ impl Screen {
             return false;
         }
         let top = self.blocks.top(&self.term);
-        let shown = top - i64::try_from(self.term.grid().display_offset()).unwrap_or(0);
+        let shown = self.shown().first().copied().flatten().unwrap_or(0);
+        let shown = top + i64::from(shown);
         let first = self.first_line();
         let mut heads = self.blocks().iter().map(|block| block.prompt);
         let head = match way {
             Way::Older => heads.rev().find(|head| *head < shown && *head >= first),
             Way::Newer => heads.find(|head| *head > shown),
         };
-        let Some(head) = head else {
+        head.is_some_and(|head| self.show_on_top(head))
+    }
+
+    /// The same for one of them.
+    pub fn show_block(&mut self, id: u64) -> bool {
+        let head = self.blocks.get(id).map(|block| block.prompt);
+        head.is_some_and(|head| self.show_on_top(head))
+    }
+
+    fn show_on_top(&mut self, line: i64) -> bool {
+        let top = self.blocks.top(&self.term);
+        let Ok(head) = i32::try_from(line - top) else {
             return false;
         };
-        self.scroll_to(usize::try_from(top - head).unwrap_or(0));
+        let last = self.walk(head, i32::from(self.size.lines) - 1);
+        let offset = i32::from(self.size.lines) - 1 - last;
+        self.scroll_to(usize::try_from(offset).unwrap_or(0));
         true
     }
 
@@ -396,20 +410,103 @@ impl Screen {
 
     /// Positive goes back in time.
     pub fn scroll(&mut self, lines: i32) {
-        self.term.scroll_display(Scroll::Delta(lines));
+        if !self.has_folds() {
+            self.term.scroll_display(Scroll::Delta(lines));
+            return;
+        }
+        // What is folded away counts as nothing.
+        let last = self.last_row();
+        let to = self.walk(last, -lines);
+        self.term.scroll_display(Scroll::Delta(last - to));
+    }
+
+    fn has_folds(&self) -> bool {
+        self.blocks.has_folds() && !self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// The line of the terminal in the last row of the view.
+    fn last_row(&self) -> i32 {
+        let offset = i32::try_from(self.term.grid().display_offset()).unwrap_or(0);
+        i32::from(self.size.lines) - 1 - offset
+    }
+
+    /// So many lines down, or up, without those that are folded away.
+    fn walk(&self, from: i32, by: i32) -> i32 {
+        let top = self.blocks.top(&self.term);
+        let (first, last) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let mut line = i64::from(from);
+        for _ in 0..by.unsigned_abs() {
+            line += i64::from(by.signum());
+            if let Some(folded) = self.blocks.folded_at(top + line) {
+                line = if by > 0 { folded.end } else { folded.start - 1 } - top;
+            }
+            if line <= first.into() || line >= last.into() {
+                break;
+            }
+        }
+        i32::try_from(line).unwrap_or(from).clamp(first, last)
+    }
+
+    /// The line of the terminal in each row of the view. The last rows may be empty when much is
+    /// folded away.
+    fn shown(&self) -> Vec<Option<i32>> {
+        let rows = i32::from(self.size.lines);
+        let last = self.last_row();
+        if !self.has_folds() {
+            return (last + 1 - rows..=last).map(Some).collect();
+        }
+        let top = self.blocks.top(&self.term);
+        let count = usize::from(self.size.lines);
+        let (oldest, newest) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let folded = |line: i32| self.blocks.folded_at(top + i64::from(line));
+        let near = |line: i64| i32::try_from(line - top).unwrap_or(oldest);
+        let mut lines = Vec::with_capacity(count);
+        let mut line = last;
+        while lines.len() < count && line >= oldest {
+            match folded(line) {
+                Some(range) => line = near(range.start) - 1,
+                None => {
+                    lines.push(line);
+                    line -= 1;
+                }
+            }
+        }
+        lines.reverse();
+        // There is nothing older: the view goes on below.
+        let mut line = last + 1;
+        while lines.len() < count && line <= newest {
+            match folded(line) {
+                Some(range) => line = near(range.end),
+                None => {
+                    lines.push(line);
+                    line += 1;
+                }
+            }
+        }
+        let mut rows: Vec<_> = lines.into_iter().map(Some).collect();
+        rows.resize(count, None);
+        rows
+    }
+
+    /// Leaves out what a command has printed, or shows it again. `false` when there is nothing.
+    pub fn fold(&mut self, id: u64, is_folded: bool) -> bool {
+        self.blocks.fold(id, is_folded)
     }
 
     /// So many lines above the end, or as many as there are.
     pub fn scroll_to(&mut self, offset: usize) {
         let to = i32::try_from(offset).unwrap_or(i32::MAX);
         let from = i32::try_from(self.term.grid().display_offset()).unwrap_or(0);
-        self.scroll(to - from);
+        self.term.scroll_display(Scroll::Delta(to - from));
     }
 
     fn point(&self, spot: Spot) -> (Point, Side) {
-        let line = GridLine(spot.line.min(self.size.lines - 1).into());
+        let rows = self.shown();
+        let row = usize::from(spot.line.min(self.size.lines - 1));
+        // Below the last line there is only the end of it.
+        let line = rows[..=row].iter().rev().find_map(|line| *line);
         let point = Point::new(
-            line - self.term.grid().display_offset(),
+            GridLine(line.unwrap_or(0)),
             Column(spot.column.min(self.size.columns - 1).into()),
         );
         let side = if spot.is_right_half {
@@ -492,15 +589,15 @@ impl Screen {
         let content = self.term.renderable_content();
         let offset = content.display_offset;
         let mut rows = vec![Row::default(); self.size.lines.into()];
-        let mut line = None;
-        let mut place = 0;
-        for cell in content.display_iter {
-            if line != Some(cell.point.line) {
-                place = line.map_or(0, |_| place + 1);
-                line = Some(cell.point.line);
-            }
-            if let Some(row) = rows.get_mut(place) {
-                add(row, narrow(cell.point.column.0), cell.cell, content.colors);
+        let shown = self.shown();
+        for (row, line) in rows.iter_mut().zip(&shown) {
+            let Some(line) = *line else {
+                continue;
+            };
+            let cells = &self.term.grid()[GridLine(line)];
+            for column in 0..self.size.columns {
+                let cell = &cells[Column(column.into())];
+                add(row, column, cell, content.colors);
             }
         }
         rows.iter_mut().for_each(trim);
@@ -513,24 +610,35 @@ impl Screen {
         let point = content.cursor.point;
         let is_wide = self.term.grid()[point].flags.contains(Flags::WIDE_CHAR);
         let cursor = shape
-            .zip(self.on_screen(point.line, offset))
+            .zip(row_of(&shown, point.line))
             .map(|(shape, line)| Cursor {
                 line,
                 column: narrow(point.column.0),
                 width: if is_wide { 2 } else { 1 },
                 shape,
             });
+        let (blocks, above) = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            (Vec::new(), None)
+        } else {
+            let top = self.blocks.top(&self.term);
+            let numbers: Vec<_> = shown
+                .iter()
+                .map(|line| line.map(|line| top + i64::from(line)))
+                .collect();
+            self.blocks.seen(&numbers, top + i64::from(point.line.0))
+        };
         Snapshot {
             size: self.size,
             rows,
             cursor,
             selection: content
                 .selection
-                .map_or_else(Vec::new, |range| self.selected(range, offset)),
+                .map_or_else(Vec::new, |range| selected(&shown, range, self.size.columns)),
             offset,
             history: self.term.grid().history_size(),
             modes: self.modes(),
-            blocks: self.blocks.seen(&self.term),
+            blocks,
+            above,
         }
     }
 
@@ -567,30 +675,30 @@ impl Screen {
         let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
         selection.update(*found.end(), Side::Right);
         self.term.selection = Some(selection);
+        let line = self.blocks.top(&self.term) + i64::from(found.start().line.0);
+        self.blocks.unfold_at(line);
         self.term.scroll_to_point(*found.start());
         true
     }
+}
 
-    /// Where a line of the terminal is on the screen, if it is there.
-    fn on_screen(&self, line: GridLine, offset: usize) -> Option<u16> {
-        let line = i64::from(line.0) + i64::try_from(offset).ok()?;
-        u16::try_from(line)
-            .ok()
-            .filter(|line| *line < self.size.lines)
-    }
+/// Where a line of the terminal is in the view, if it is there.
+fn row_of(shown: &[Option<i32>], line: GridLine) -> Option<u16> {
+    let row = shown.iter().position(|shown| *shown == Some(line.0))?;
+    u16::try_from(row).ok()
+}
 
-    fn selected(&self, range: SelectionRange, offset: usize) -> Vec<(u16, Range<u16>)> {
-        let lines = range.start.line.0..=range.end.line.0;
-        lines
-            .filter_map(|line| {
-                let place = self.on_screen(GridLine(line), offset)?;
-                let is_edge = |edge: GridLine| range.is_block || edge.0 == line;
-                let first = is_edge(range.start.line).then_some(narrow(range.start.column.0));
-                let last = is_edge(range.end.line).then_some(narrow(range.end.column.0) + 1);
-                Some((place, first.unwrap_or(0)..last.unwrap_or(self.size.columns)))
-            })
-            .collect()
-    }
+fn selected(shown: &[Option<i32>], range: SelectionRange, columns: u16) -> Vec<(u16, Range<u16>)> {
+    let lines = range.start.line.0..=range.end.line.0;
+    let rows = (0..).zip(shown);
+    rows.filter_map(|(row, line)| {
+        let line = line.filter(|line| lines.contains(line))?;
+        let is_edge = |edge: GridLine| range.is_block || edge.0 == line;
+        let first = is_edge(range.start.line).then_some(narrow(range.start.column.0));
+        let last = is_edge(range.end.line).then_some(narrow(range.end.column.0) + 1);
+        Some((row, first.unwrap_or(0)..last.unwrap_or(columns)))
+    })
+    .collect()
 }
 
 /// `file://computer/path`, where odd bytes are written as `%20`.

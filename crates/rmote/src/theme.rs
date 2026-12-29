@@ -148,6 +148,12 @@ pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);
+/// The stripe beside a command, and how far it stands from the edge.
+pub const BLOCK_STRIPE: Pixels = px(3.);
+pub const BLOCK_EDGE: Pixels = px(6.);
+/// Between the stripes of two commands.
+pub const BLOCK_GAP: Pixels = px(2.);
+pub const BLOCK_ICON: Pixels = px(13.);
 /// Of frames, and under and through letters.
 pub const TERMINAL_LINE: Pixels = px(1.);
 /// A cursor that is no block.
@@ -176,6 +182,19 @@ const SILVER: u32 = 0xc5cbd6;
 const ROSE: u32 = 0xe39be8;
 const REMOVED: u32 = 0xff8b7d;
 const ADDED: u32 = 0x7ee2a8;
+
+/// The states of a command.
+pub fn runs() -> Hsla {
+    rgb(ACCENT).into()
+}
+
+pub fn succeeded() -> Hsla {
+    rgb(ADDED).into()
+}
+
+pub fn failed() -> Hsla {
+    rgb(REMOVED).into()
+}
 
 /// The colour of the main action, of marks and of links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,7 +7,14 @@ mod window;
 
 use std::time::Duration;
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{
+    Action, Modifiers, MouseMoveEvent, PlatformInput, TestAppContext, component::WindowExt as _,
+    point, px, test::TestWindowExt as _,
+};
+use rmote::{
+    actions::{CopyCommand, Duplicate},
+    terminal::{Finished, TerminalEvent},
+};
 use rmote_terminal::{Block, BlockState};
 use window::{Before, Fixture, prepare};
 
@@ -46,6 +53,31 @@ impl Fixture {
             self.in_window(cx, |_, _| {});
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Puts the mouse on a row of the terminal, near the left.
+    fn hover_row(&self, row: u16, cx: &mut TestAppContext) {
+        self.in_window(cx, |window, cx| {
+            let terminal = window.find("terminal").bounds();
+            // The text begins 12 pixels below the edge, and a row is between 15 and 25 high.
+            let position = terminal.origin + point(px(60.), px(20. + 20. * f32::from(row)));
+            let moved = MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        });
+        for _ in 0..3 {
+            self.in_window(cx, |_, _| {});
+        }
+    }
+
+    fn acts(&self, action: impl Action, cx: &mut TestAppContext) {
+        self.in_window(cx, |window, cx| {
+            window.dispatch_action(Box::new(action), cx);
+        });
+        self.let_time_pass(cx);
     }
 
     fn text(&self, cx: &mut TestAppContext) -> String {
@@ -196,4 +228,125 @@ async fn marks_can_be_switched_off(cx: &mut TestAppContext) {
     let terminal = window.terminal(cx);
     terminal.update(cx, |terminal, _| terminal.hook_here());
     window.until_so("the marks", cx, |cx| window.knows_commands(cx));
+}
+
+/// Two commands are over, and the shell waits for the next one.
+async fn answered(cx: &mut TestAppContext) -> Fixture {
+    let window = open(cx).await;
+    quiet(cx);
+    window.connect(cx);
+    window.until_so("the marks", cx, |cx| window.knows_commands(cx));
+    for (ix, command) in ["echo one", "fail 3"].into_iter().enumerate() {
+        window.command(command, cx);
+        window.until_so("the block", cx, |cx| {
+            let blocks = window.blocks(cx);
+            blocks.get(ix).is_some_and(|block| block.end.is_some())
+        });
+    }
+    window.until_so("the prompt", cx, |cx| window.text(cx).ends_with("\n$"));
+    window
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+#[gpui_kit::test]
+async fn the_output_is_copied_without_the_prompt(cx: &mut TestAppContext) {
+    let window = answered(cx).await;
+    window.acts(CopyCommand, cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("fail 3"));
+    window.hover_row(0, cx);
+    assert!(window.sees("block buttons", cx));
+    window.click("copy output", cx);
+    assert_eq!(clipboard(cx).as_deref().map(str::trim_end), Some("one"));
+    window.hover_row(0, cx);
+    window.click("copy command", cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("echo one"));
+}
+
+#[gpui_kit::test]
+async fn repeating_types_but_does_not_run(cx: &mut TestAppContext) {
+    let window = answered(cx).await;
+    window.hover_row(0, cx);
+    window.click("repeat command", cx);
+    window.until_so("the command", cx, |cx| {
+        window.text(cx).ends_with("\n$ echo one")
+    });
+    window.rest(cx);
+    assert_eq!(window.blocks(cx).len(), 2);
+    window.keys("enter", cx);
+    window.until_so("the third block", cx, |cx| window.blocks(cx).len() == 3);
+}
+
+#[gpui_kit::test]
+async fn an_output_is_hidden_and_shown_again(cx: &mut TestAppContext) {
+    let window = answered(cx).await;
+    window.hover_row(0, cx);
+    window.click("fold output", cx);
+    assert_eq!(window.text(cx), "$ echo one\n$ fail 3\n$");
+    window.hover_row(0, cx);
+    window.click("fold output", cx);
+    assert_eq!(window.text(cx), "$ echo one\none\n$ fail 3\n$");
+}
+
+#[gpui_kit::test]
+async fn keys_go_from_command_to_command(cx: &mut TestAppContext) {
+    let window = answered(cx).await;
+    for _ in 0..30 {
+        let before = window.blocks(cx).len();
+        window.command("echo more", cx);
+        window.until_so("the block", cx, |cx| {
+            let blocks = window.blocks(cx);
+            blocks.len() > before && blocks.iter().all(|block| block.end.is_some())
+        });
+    }
+    let offset = |cx: &mut TestAppContext| {
+        let terminal = window.terminal(cx);
+        terminal.read_with(cx, |terminal, _| terminal.snapshot().offset)
+    };
+    window.keys("ctrl-shift-up", cx);
+    let one = offset(cx);
+    assert!(one > 0);
+    window.keys("ctrl-shift-up", cx);
+    assert!(offset(cx) > one);
+    assert!(window.rows(cx)[0].starts_with("$ "));
+    window.keys("ctrl-shift-down", cx);
+    assert_eq!(offset(cx), one);
+    for _ in 0..40 {
+        window.keys("ctrl-shift-down", cx);
+    }
+    assert_eq!(offset(cx), 0);
+}
+
+#[gpui_kit::test]
+async fn a_long_command_out_of_sight_is_told_once(cx: &mut TestAppContext) {
+    let window = answered(cx).await;
+    let terminal = window.terminal(cx);
+    let ends = |seconds: u64, code: i32, cx: &mut TestAppContext| {
+        let finished = Finished {
+            command: "make all".to_owned(),
+            code: Some(code),
+            lasted: Duration::from_secs(seconds),
+        };
+        terminal.update(cx, |_, cx| cx.emit(TerminalEvent::Finished(finished)));
+        window.in_window(cx, |_, _| {});
+    };
+    let notes =
+        |cx: &mut TestAppContext| window.in_window(cx, |window, cx| window.notifications(cx).len());
+    // The user has seen it.
+    window.in_window(cx, |window, _| window.activate_window());
+    ends(20, 0, cx);
+    assert_eq!(notes(cx), 0);
+    window.acts(Duplicate, cx);
+    assert_eq!(window.count(cx), 2);
+    // Too short to have gone away for.
+    ends(3, 0, cx);
+    assert_eq!(notes(cx), 0);
+    assert!(!window.sees(("tab news", 0_usize), cx));
+    ends(20, 2, cx);
+    assert_eq!(notes(cx), 1);
+    assert!(window.sees(("tab news", 0_usize), cx));
+    window.keys("ctrl-shift-tab", cx);
+    assert!(!window.sees(("tab news", 0_usize), cx));
 }

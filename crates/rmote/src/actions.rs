@@ -34,6 +34,13 @@ actions!(
         ScrollPageDown,
         Find,
         CloseFind,
+        PreviousCommand,
+        NextCommand,
+        CopyOutput,
+        CopyCommand,
+        RepeatCommand,
+        FoldOutput,
+        HookHere,
         NewTab,
         QuickConnect,
         NewConnection,
@@ -112,6 +119,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", Find, here),
         KeyBinding::new("ctrl-shift-f", Find, Some(FIND)),
         KeyBinding::new("escape", CloseFind, Some(FIND)),
+        KeyBinding::new("ctrl-shift-up", PreviousCommand, here),
+        KeyBinding::new("ctrl-shift-down", NextCommand, here),
         KeyBinding::new("shift-pageup", ScrollPageUp, here),
         KeyBinding::new("shift-pagedown", ScrollPageDown, here),
     ]);
@@ -223,7 +232,7 @@ pub fn set_menus(reach: &Reach, cx: &mut App) {
     cx.set_menus(menus(reach));
 }
 
-pub fn menus(reach: &Reach) -> [Menu; 6] {
+pub fn menus(reach: &Reach) -> [Menu; 7] {
     fn when(is_possible: bool, name: &'static str, action: impl Action) -> MenuItem {
         MenuItem::action(name, action).disabled(!is_possible)
     }
@@ -261,6 +270,17 @@ pub fn menus(reach: &Reach) -> [Menu; 6] {
             line(),
             when(tab, "Next Tab", NextTab),
             when(tab, "Previous Tab", PreviousTab),
+        ]),
+        Menu::new("Terminal").items([
+            when(terminal, "Previous Command", PreviousCommand),
+            when(terminal, "Next Command", NextCommand),
+            line(),
+            when(terminal, "Copy Output of a Command", CopyOutput),
+            when(terminal, "Copy Command", CopyCommand),
+            when(terminal, "Type It Again", RepeatCommand),
+            when(terminal, "Hide or Show Its Output", FoldOutput),
+            line(),
+            when(terminal, "Mark Commands Here", HookHere),
         ]),
         Menu::new("Server").items([
             when(remote && reach.is_over, "Connect", Connect),

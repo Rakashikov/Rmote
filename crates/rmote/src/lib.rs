@@ -2,6 +2,7 @@
 
 pub mod actions;
 mod arrival;
+mod block_view;
 mod boxes;
 pub mod connection;
 mod controls;

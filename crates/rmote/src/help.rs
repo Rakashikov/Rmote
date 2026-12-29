@@ -32,6 +32,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
         &[
             ("Copy and paste", "Ctrl+Shift+C, Ctrl+Shift+V"),
             ("Find text", "Ctrl+Shift+F"),
+            ("Previous or next command", "Ctrl+Shift+Up, Ctrl+Shift+Down"),
             ("Larger or smaller text", "Ctrl+=, Ctrl+-"),
             ("Scroll a page", "Shift+Page Up, Shift+Page Down"),
         ],

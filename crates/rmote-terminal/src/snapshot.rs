@@ -130,6 +130,8 @@ pub struct Snapshot {
     pub modes: Modes,
     /// The commands that are in sight, from top to bottom.
     pub blocks: Vec<Seen>,
+    /// The command that the first row belongs to, when its own row is above.
+    pub above: Option<(u64, String)>,
 }
 
 impl Snapshot {
