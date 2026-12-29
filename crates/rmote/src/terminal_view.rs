@@ -23,6 +23,7 @@ use rmote_terminal::{
 
 use crate::{
     actions::{Copy, Find, Paste, ScrollPageDown, ScrollPageUp, TERMINAL},
+    arrival::Arrival,
     boxes,
     connection::Connection,
     find_bar::{Closed, FindBar},
@@ -47,6 +48,7 @@ pub struct TerminalView {
     /// Parts of a line the wheel has turned.
     turned: f32,
     past: Past,
+    arrival: Arrival,
     find: Option<(Entity<FindBar>, Subscription)>,
     _subscriptions: [Subscription; 4],
 }
@@ -63,10 +65,15 @@ impl TerminalView {
         let focus = cx.focus_handle();
         let subscriptions = [
             cx.observe(&terminal, |_, _, cx| cx.notify()),
-            cx.subscribe(&terminal, |_, _, event, cx| {
-                if let TerminalEvent::Copy(text) = event {
+            cx.subscribe(&terminal, |this, _, event, cx| match event {
+                TerminalEvent::Copy(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 }
+                TerminalEvent::Arrived => {
+                    this.arrival.begin(cx);
+                    cx.notify();
+                }
+                _ => {}
             }),
             cx.on_focus(&focus, window, |this, _, cx| this.tell_focus(true, cx)),
             cx.on_blur(&focus, window, |this, _, cx| this.tell_focus(false, cx)),
@@ -81,6 +88,7 @@ impl TerminalView {
             told: None,
             turned: 0.,
             past: Past::default(),
+            arrival: Arrival::default(),
             find: None,
             _subscriptions: subscriptions,
         }
@@ -865,7 +873,7 @@ impl Focusable for TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
         let row_height = self.row_height(cx);
@@ -918,7 +926,8 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .when(!self.past.is_empty(), |view| view.child(self.past.bar()));
+            .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
+            .children(self.arrival.render(paper, window, cx));
         // The bar stands beside the terminal: what is typed there must not reach the program.
         div()
             .flex()

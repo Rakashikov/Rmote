@@ -5,6 +5,7 @@ mod confirm;
 mod editing;
 mod file_work;
 mod files;
+mod health;
 mod hosts;
 mod known_hosts;
 mod lock;
@@ -28,6 +29,7 @@ pub use address::{Address, AddressError};
 pub use confirm::Confirmed;
 pub use editing::{Editing, Saved};
 pub use files::{FileError, Files, Inside, Item, Kind};
+pub use health::{Disk, Health, Need, Room};
 pub use hosts::{Change, Color, Folder, Host, Hosts, Recent, Way};
 pub use known_hosts::{Known, KnownHosts};
 pub use options::{

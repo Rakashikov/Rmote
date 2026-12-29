@@ -48,6 +48,8 @@ pub struct Rules {
     pub asks_on: bool,
     /// Without them there is no SFTP.
     pub files: Option<sftp::Tree>,
+    /// What the script about the state of the server says.
+    pub health: Option<&'static str>,
     /// Never says whether there are files.
     pub holds_files: bool,
     /// Where it lets others go on to.
@@ -69,6 +71,7 @@ impl Default for Rules {
             hangs_up_on_passwords: false,
             asks_on: false,
             files: None,
+            health: None,
             holds_files: false,
             leads_on: true,
             only_compressed: false,
@@ -468,7 +471,14 @@ impl server::Handler for Guest {
     ) -> Result<(), Self::Error> {
         let ran = self.rules.files.as_ref().and_then(|tree| tree.run(command));
         let command = String::from_utf8_lossy(command).into_owned();
-        self.shared.commands.lock().unwrap().push(command.clone());
+        // RMote asks every server how it is. That is no command of the user.
+        let ran = if command == "sh" {
+            let said = self.rules.health.map(|said| (0, said.as_bytes().to_vec()));
+            said.or_else(|| Some((127, Vec::new())))
+        } else {
+            self.shared.commands.lock().unwrap().push(command.clone());
+            ran
+        };
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
             tokio::spawn(async move {

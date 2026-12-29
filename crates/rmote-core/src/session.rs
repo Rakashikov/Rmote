@@ -29,7 +29,9 @@ use tokio::{
 
 use crate::{
     Address, Credential, Entry, Error, FileError, Files, Hop, Known, KnownHosts, Offer, Proxy,
-    Route, Said, Secret, Shell, TERM, Vault, Way, With, files, remote,
+    Route, Said, Secret, Shell, TERM, Vault, Way, With, files,
+    health::{self, Health},
+    remote,
     route::{self, Line, Refusal},
     secrets::Secrets,
     transfers::{self, Transfers},
@@ -236,6 +238,10 @@ enum Order {
     Files {
         opened: oneshot::Sender<Result<Files, FileError>>,
     },
+    /// The same.
+    Look {
+        seen: oneshot::Sender<Option<Health>>,
+    },
 }
 
 type Opened = (Shell, Receiver<Said>);
@@ -345,6 +351,13 @@ impl Session {
         let (opened, answer) = oneshot::channel();
         let _ = self.orders.send(Order::Files { opened });
         async move { answer.await.unwrap_or(Err(FileError::Lost)) }
+    }
+
+    /// How the server is. Takes a few seconds at most.
+    pub fn health(&self) -> impl Future<Output = Option<Health>> + Send + use<> {
+        let (seen, answer) = oneshot::channel();
+        let _ = self.orders.send(Order::Look { seen });
+        async move { answer.await.unwrap_or(None) }
     }
 
     /// They wait while there is no connection.
@@ -557,7 +570,12 @@ impl Worker {
                             self.tell(Status::Closed);
                         }
                     }
-                    Some(Order::Answer(_) | Order::Shell { .. } | Order::Files { .. }) => {}
+                    Some(
+                        Order::Answer(_)
+                        | Order::Shell { .. }
+                        | Order::Files { .. }
+                        | Order::Look { .. },
+                    ) => {}
                 }
             }
         }
@@ -592,7 +610,12 @@ impl Worker {
                     return Err(Stop::Closed);
                 }
                 Some(Order::Answer(answer)) => return Ok(answer),
-                Some(Order::Reconnect | Order::Shell { .. } | Order::Files { .. }) => {}
+                Some(
+                    Order::Reconnect
+                    | Order::Shell { .. }
+                    | Order::Files { .. }
+                    | Order::Look { .. },
+                ) => {}
             }
         }
     }
@@ -1046,6 +1069,12 @@ impl Worker {
                         let answer = self.settings.times.files;
                         tokio::spawn(async move {
                             let _ = opened.send(files::open(server, wait, answer).await);
+                        });
+                    }
+                    Some(Order::Look { seen }) => {
+                        let server = server.clone();
+                        tokio::spawn(async move {
+                            let _ = seen.send(health::ask(server).await);
                         });
                     }
                     Some(Order::Answer(_) | Order::Reconnect) => {}

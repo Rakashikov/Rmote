@@ -226,3 +226,16 @@ async fn the_light_of_the_start_page_costs_nothing_elsewhere(cx: &mut TestAppCon
     window.until("dark", cx, |cx| lights(&window, cx) == 0);
     assert_eq!(pictures(cx), 0);
 }
+
+#[gpui_kit::test]
+async fn a_terminal_arrives_once(cx: &mut TestAppContext) {
+    for level in [Motion::Smooth, Motion::Vivid] {
+        prepare(cx);
+        let window = moving(level).open(cx).await;
+        window.befriend();
+        window.connect(cx);
+        window.until_seen("arrival", cx);
+        window.until("the end of it", cx, |cx| !window.sees("arrival", cx));
+        window.prompt(cx);
+    }
+}

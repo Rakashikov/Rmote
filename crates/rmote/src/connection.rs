@@ -8,8 +8,8 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Error, FileError, Files, Host, Offer, Question, RemotePath, Route,
-    Said, Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
+    Address, Answer, Direction, Error, FileError, Files, Health, Host, Offer, Question, RemotePath,
+    Route, Said, Session, Settings, Shell, SshOptions, Start, State, Status, Transfer, Transfers,
 };
 use rmote_terminal::Size;
 
@@ -148,16 +148,21 @@ impl Connection {
         self.user = user;
     }
 
-    /// For the greeting of a terminal.
-    pub(crate) fn facts(&self, record: Option<String>) -> Facts<'_> {
+    /// For the greeting of a terminal, before the server has said how it is.
+    pub(crate) fn facts(&self, record: Option<String>) -> Facts {
         Facts {
-            address: &self.address,
-            user: self.user.as_deref(),
-            route: &self.settings.route,
-            compression: self.settings.compression,
-            has_files: self.options.shows_files,
+            name: self.name.to_string(),
+            address: self.address.clone(),
+            user: self.user.clone(),
+            route: self.settings.route.clone(),
             record,
+            health: None,
         }
+    }
+
+    pub(crate) fn health(&self) -> impl Future<Output = Option<Health>> + Send + use<> {
+        let health = self.session.as_ref().map(Session::health);
+        async move { health?.await }
     }
 
     pub fn is_asleep(&self) -> bool {

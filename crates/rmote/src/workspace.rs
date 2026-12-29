@@ -1245,7 +1245,7 @@ impl Workspace {
                 TerminalEvent::Trouble(why) => {
                     window.push_notification(Notification::warning(why.clone()), cx);
                 }
-                TerminalEvent::Copy(_) => {}
+                TerminalEvent::Copy(_) | TerminalEvent::Arrived => {}
             },
         ));
         self.tabs.push(Tab {

@@ -39,7 +39,7 @@ async fn a_server_is_greeted_once(cx: &mut TestAppContext) {
     window.prompt(cx);
     let greetings = |cx: &mut TestAppContext| {
         let rows = window.rows(cx);
-        let is_one = |row: &&String| row.contains("SSH session to me@127.0.0.1");
+        let is_one = |row: &&String| row.contains("me@127.0.0.1, port");
         rows.iter().filter(is_one).count()
     };
     assert_eq!(greetings(cx), 1);

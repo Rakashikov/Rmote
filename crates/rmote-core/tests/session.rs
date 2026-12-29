@@ -1776,3 +1776,25 @@ fn words_are_pressed_together_only_on_wish() {
         .unwrap();
     assert!(all_of(&said).contains(&format!("\r\n{long}\r\n")));
 }
+
+#[test]
+fn it_tells_how_it_is() {
+    let rules = Rules {
+        health: Some("@system\nDebian\n@disks\n/dev/sda1 100 97 3 97% /\n@end\n"),
+        ..Rules::default()
+    };
+    let server = Server::start(rules);
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    let health = futures_lite::future::block_on(talk.session.health()).unwrap();
+    assert_eq!(health.system.as_deref(), Some("Debian"));
+    assert_eq!(health.needs[0].text, "Disk / is 97% full");
+}
+
+#[test]
+fn a_router_does_not_know_how_it_is() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    assert_eq!(futures_lite::future::block_on(talk.session.health()), None);
+}

@@ -82,7 +82,7 @@ pub const COLUMN_GAP: Pixels = px(8.);
 pub const PROPERTIES_WIDTH: Pixels = px(480.);
 pub const RIGHT_COLUMN: Pixels = px(88.);
 pub const FACT_LABEL: Pixels = px(76.);
-pub const CARD_WIDTH: Pixels = px(192.);
+pub const CARD_WIDTH: Pixels = px(201.);
 /// A saved password: its row, and the room for the secret.
 pub const PASSWORD_ROW: Pixels = px(56.);
 pub const SECRET_WIDTH: Pixels = px(112.);

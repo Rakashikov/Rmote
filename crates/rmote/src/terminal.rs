@@ -10,12 +10,12 @@ use futures_lite::future::or;
 use gpui_kit::{
     App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Program, RemotePath, Said, Scheme, Shell, TerminalOptions};
+use rmote_core::{Error, Health, Program, RemotePath, Said, Scheme, Shell, TerminalOptions};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
     connection::{Connection, StatusChanged},
-    greeting::greeting,
+    greeting::{Facts, greeting},
     recording::Recording,
     settings::{self, Held},
     theme,
@@ -47,6 +47,8 @@ pub enum TerminalEvent {
     Title,
     /// It has ended, did not start, or was started again.
     State,
+    /// The server has given it a shell.
+    Arrived,
     Size,
     /// The program wants this in the clipboard.
     Copy(String),
@@ -96,6 +98,8 @@ pub struct Terminal {
     computer: Option<String>,
     /// It has said where one is.
     is_greeted: bool,
+    /// What it is going to say, and what the server still has to tell for it.
+    welcome: Option<(Facts, Task<Option<Health>>)>,
     /// The round of the connection in which it had its last shell.
     round: usize,
     screen: Arc<FairMutex<Screen>>,
@@ -138,6 +142,7 @@ impl Terminal {
             is_marked: false,
             computer: None,
             is_greeted: false,
+            welcome: None,
             round: 0,
             screen: Arc::new(FairMutex::new(screen)),
             size: None,
@@ -231,13 +236,13 @@ impl Terminal {
         if is_time && connection.works() && self.size.is_some() {
             let round = connection.round();
             // After a loss the old words are still above.
-            if !std::mem::replace(&mut self.is_greeted, true) && settings::get(cx).greets {
+            let is_first = !std::mem::replace(&mut self.is_greeted, true);
+            self.welcome = (is_first && settings::get(cx).greets).then(|| {
                 let record = self.options.log.as_ref();
                 let record = record.map(|path| path.display().to_string());
-                let columns = self.size().columns;
-                let words = greeting(&connection.facts(record), columns.into());
-                self.screen.lock().feed(&words);
-            }
+                let looking = cx.background_executor().spawn(connection.health());
+                (connection.facts(record), looking)
+            });
             self.round = round;
             self.begin(cx);
         }
@@ -375,7 +380,9 @@ impl Terminal {
         }
     }
 
-    fn run(&self, size: Size, cx: &mut Context<Self>) -> Task<()> {
+    fn run(&mut self, size: Size, cx: &mut Context<Self>) -> Task<()> {
+        let welcome = self.welcome.take();
+        let is_server = matches!(self.source, Source::Server(_));
         let (screen, log) = (self.screen.clone(), self.options.log.clone());
         // Windows takes its time to start a program, more so with a virus scanner.
         let starting = match self.source.clone() {
@@ -403,6 +410,20 @@ impl Terminal {
                     return;
                 }
             };
+            if let Some((mut facts, looking)) = welcome {
+                // What the shell says meanwhile waits in its line.
+                facts.health = looking.await;
+                let greeted = this.update(cx, |this, _| {
+                    let words = greeting(&facts, this.size());
+                    this.screen.lock().feed(&words);
+                });
+                if greeted.is_err() {
+                    return;
+                }
+            }
+            if is_server {
+                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Arrived));
+            }
             let shell = Arc::new(shell);
             let news = Arc::new(Mutex::new(News::default()));
             let (wake, woken) = async_channel::bounded(1);
