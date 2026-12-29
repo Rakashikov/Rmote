@@ -289,7 +289,18 @@ impl Aim {
             })
             .collect();
         // What nobody has used yet is more likely one of the well-known ones.
-        all.sort_by_key(|(times, choice)| (std::cmp::Reverse(*times), choice.why.is_none()));
+        let place = |choice: &Choice| {
+            let mut known = own.iter().flat_map(|it| &it.words);
+            let place = known.position(|(word, _)| *word == choice.text);
+            place.unwrap_or(usize::MAX)
+        };
+        all.sort_by_cached_key(|(times, choice)| {
+            (
+                std::cmp::Reverse(*times),
+                place(choice),
+                choice.text.clone(),
+            )
+        });
         all.into_iter().map(|(_, choice)| choice).collect()
     }
 
@@ -495,7 +506,7 @@ mod tests {
     #[test]
     fn a_path_goes_on_after_its_last_slash() {
         let server = ["storage/logs/", "storage/framework/"];
-        assert_eq!(pieces("cd storage/", &server, &[]), ["logs/", "framework/"]);
+        assert_eq!(pieces("cd storage/", &server, &[]), ["framework/", "logs/"]);
         assert_eq!(after("cd storage/", "logs/"), "cd storage/logs/");
         assert_eq!(after("cd storage/lo", "logs/"), "cd storage/logs/");
         assert_eq!(after("cat /etc/ho", "hosts"), "cat /etc/hosts ");
@@ -506,7 +517,7 @@ mod tests {
     fn cd_offers_only_folders() {
         let server = ["app/", "a.txt"];
         assert_eq!(pieces("cd ", &server, &["cd /var/www"]), ["app/"]);
-        assert_eq!(pieces("cat ", &server, &[]), ["app/", "a.txt"]);
+        assert_eq!(pieces("cat ", &server, &[]), ["a.txt", "app/"]);
     }
 
     #[test]
@@ -548,7 +559,7 @@ mod tests {
         let text = "systemctl restart| supervisor";
         assert_eq!(
             pieces(text, ACTIONS, &[]),
-            ["cat", "status", "stop", "reload"]
+            ["status", "stop", "reload", "cat"]
         );
         assert_eq!(after(text, "status"), "systemctl status supervisor");
         assert_eq!(

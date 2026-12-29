@@ -165,7 +165,7 @@ async fn a_line_that_is_gone_does_not_stop_the_helper(cx: &mut TestAppContext) {
     window.settles(cx);
     window.begins("systemctl st", true, cx);
     window.passes(600, cx);
-    assert_eq!(window.list(cx).unwrap(), ["status", "stop", "start"]);
+    assert_eq!(window.list(cx).unwrap(), ["status", "start", "stop"]);
 }
 
 async fn open(cx: &mut TestAppContext) -> Fixture {
@@ -198,7 +198,7 @@ async fn the_list_comes_after_a_pause(cx: &mut TestAppContext) {
     // Only the first word of a word is asked about.
     let count = window.server.asked().len();
     window.begins("st", false, cx);
-    assert_eq!(window.list(cx).unwrap(), ["status", "stop", "start"]);
+    assert_eq!(window.list(cx).unwrap(), ["status", "start", "stop"]);
     assert_eq!(window.server.asked().len(), count);
 }
 
@@ -302,7 +302,7 @@ async fn tab_after_tab_walks_down_a_path(cx: &mut TestAppContext) {
     };
     let origin = bounds(cx);
     for (end, rows) in [
-        ("cd app/", vec!["Http/", "Models/", "Jobs/"]),
+        ("cd app/", vec!["Http/", "Jobs/", "Models/"]),
         ("cd app/Http/", vec!["Controllers/", "Middleware/"]),
     ] {
         window.keys("tab", cx);
@@ -356,7 +356,7 @@ async fn a_list_that_fades_keeps_its_rows(cx: &mut TestAppContext) {
     assert_eq!(window.line(cx), "$ systemctl status");
     assert_eq!(window.sight(cx), None);
     window.passes(400, cx);
-    assert_eq!(window.list(cx).unwrap(), ["supervisor", "ssh"]);
+    assert_eq!(window.list(cx).unwrap(), ["ssh", "supervisor"]);
 }
 
 #[gpui_kit::test]
@@ -370,7 +370,7 @@ async fn another_word_waits_for_a_new_pause(cx: &mut TestAppContext) {
     window.passes(400, cx);
     assert_eq!(window.list(cx), None);
     window.passes(200, cx);
-    assert_eq!(window.list(cx).unwrap(), ["supervisor", "ssh"]);
+    assert_eq!(window.list(cx).unwrap(), ["ssh", "supervisor"]);
 }
 
 #[gpui_kit::test]
@@ -378,7 +378,7 @@ async fn tab_opens_it_at_once(cx: &mut TestAppContext) {
     let window = open(cx).await;
     window.begins("systemctl s", true, cx);
     window.keys("tab", cx);
-    assert_eq!(window.list(cx).unwrap(), ["status", "stop", "start"]);
+    assert_eq!(window.list(cx).unwrap(), ["status", "start", "stop"]);
     assert_eq!(window.line(cx), "$ systemctl s");
     window.keys("escape ctrl-space", cx);
     assert!(window.list(cx).is_some());
@@ -523,6 +523,6 @@ async fn a_click_takes_a_row(cx: &mut TestAppContext) {
     window.passes(600, cx);
     window.passes(200, cx);
     window.click(("completion", 1_usize), cx);
-    window.shows("systemctl stop", cx);
+    window.shows("systemctl start", cx);
     assert_eq!(window.list(cx), None);
 }

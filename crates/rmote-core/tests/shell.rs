@@ -28,7 +28,7 @@ struct Reader {
 
 impl Reader {
     fn start(file: &str, args: &[&str]) -> Self {
-        let (shell, said) = Shell::start(&program(file, args), 80, 25).unwrap();
+        let (shell, said) = Shell::start(&program(file, args), 80, 25, None).unwrap();
         Self {
             shell,
             said,
@@ -117,7 +117,7 @@ fn the_program_learns_its_size() {
 
 #[test]
 fn a_program_that_does_not_exist_says_so() {
-    match Shell::start(&program("no-such-shell.exe", &[]), 80, 25) {
+    match Shell::start(&program("no-such-shell.exe", &[]), 80, 25, None) {
         Err(Error::NotStarted { name, reason }) => {
             assert_eq!(name, "no-such-shell.exe");
             assert!(!reason.is_empty());

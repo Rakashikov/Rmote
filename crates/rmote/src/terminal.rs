@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     Done, Error, Health, Helper, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
-    TerminalOptions, may_be_kept, new_word,
+    TerminalOptions, hook_here, may_be_kept, new_word,
 };
 use rmote_terminal::{
     Block, FairMutex, Key, Line, Modes, Screen, ScreenEvent, Size, Snapshot, paste, press,
@@ -139,6 +139,8 @@ pub struct Terminal {
     waiting: Vec<u8>,
     /// What stands on the line of the shell because of the user. Held while anything is written.
     typed: Arc<Mutex<Typed>>,
+    /// By which the marks of this shell are known.
+    word: Option<String>,
     /// To whoever reads what the shell says.
     asks: Option<Sender<Ask>>,
     state: State,
@@ -183,6 +185,7 @@ impl Terminal {
             size: None,
             shell: None,
             waiting: Vec::new(),
+            word: None,
             typed: Arc::default(),
             asks: None,
             state,
@@ -535,7 +538,13 @@ impl Terminal {
 
     /// The user has gone into another shell, whose commands are to be marked, too.
     pub fn hook_here(&self) {
-        if let Some(asks) = &self.asks {
+        if let (Source::Program(_), Some(shell), Some(word)) =
+            (&self.source, &self.shell, &self.word)
+        {
+            // The console of Windows has a picture of its own, in which nothing can be hidden.
+            let line = hook_here(word).trim_end().to_owned() + "; clear\r";
+            write_typed(&self.typed, shell, line.into_bytes());
+        } else if let Some(asks) = &self.asks {
             let _ = asks.try_send(Ask::HookHere);
         }
     }
@@ -568,31 +577,28 @@ impl Terminal {
         }
         let typed = Arc::<Mutex<Typed>>::default();
         self.typed = typed.clone();
+        self.word.clone_from(&word);
         let (asks, asked) = async_channel::bounded(4);
         self.asks = Some(asks.clone());
-        if self.options.marks.unwrap_or(settings::get(cx).marks) {
-            let there = match &self.source {
-                Source::Server(connection) => Ok(connection.read(cx).asks_for_shell()),
-                Source::Program(program) => Err(program.clone()),
-            };
+        let marks = self.options.marks.unwrap_or(settings::get(cx).marks);
+        if let Source::Server(connection) = &self.source
+            && marks
+        {
+            let kind = connection.read(cx).asks_for_shell();
             let telling = async move {
-                let kind = match there {
-                    Ok(kind) => kind.await,
-                    Err(program) if program.has_own_shell() => program
-                        .ask(ShellKind::QUESTION)
-                        .and_then(|said| ShellKind::of(&String::from_utf8_lossy(&said))),
-                    Err(_) => None,
-                };
-                let _ = asks.send(Ask::Kind(kind)).await;
+                let _ = asks.send(Ask::Kind(kind.await)).await;
             };
             cx.background_executor().spawn(telling).detach();
         }
         let (screen, log) = (self.screen.clone(), self.options.log.clone());
         // Windows takes its time to start a program, more so with a virus scanner.
         let starting = match self.source.clone() {
-            Source::Program(program) => cx
-                .background_executor()
-                .spawn(async move { Shell::start(&program, size.columns, size.lines) }),
+            Source::Program(program) => {
+                let word = word.clone().filter(|_| marks);
+                cx.background_executor().spawn(async move {
+                    Shell::start(&program, size.columns, size.lines, word.as_deref())
+                })
+            }
             Source::Server(connection) => cx.background_executor().spawn(
                 connection
                     .read(cx)

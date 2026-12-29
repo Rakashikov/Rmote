@@ -14,7 +14,7 @@ use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 
-use crate::{Helper, Wsl, completion::Pipe, remote::Remote, session::net};
+use crate::{Helper, Wsl, completion::Pipe, hook::hook_from_start, remote::Remote, session::net};
 
 /// So many pieces wait to be read. Then the program has to wait, too.
 pub const PIECES: usize = 16;
@@ -80,13 +80,6 @@ impl Program {
         command.args(["--cd", "~", "-e"]).args(args);
         command.creation_flags(CREATE_NO_WINDOW);
         Some(command)
-    }
-
-    /// Asks a system of Linux something. Takes a moment: not for the thread of the window.
-    pub fn ask(&self, question: &str) -> Option<Vec<u8>> {
-        let mut command = self.beside(&["sh", "-c", question])?;
-        let said = command.stdin(Stdio::null()).output().ok()?;
-        Some(said.stdout)
     }
 
     /// Somebody there who knows what a command line can go on with.
@@ -202,6 +195,8 @@ impl Shell {
         program: &Program,
         columns: u16,
         lines: u16,
+        // With it a bash in a system of Linux marks its commands.
+        word: Option<&str>,
     ) -> Result<(Self, Receiver<Said>), Error> {
         let failed = |reason: String| Error::NotStarted {
             name: program.name.clone(),
@@ -212,7 +207,7 @@ impl Shell {
             .map_err(|error| failed(error.to_string()))?;
         let mut child = pair
             .slave
-            .spawn_command(command(program))
+            .spawn_command(command(program, word))
             .map_err(|error| failed(error.root_cause().to_string()))?;
         drop(pair.slave);
         let mut from = pair
@@ -321,7 +316,7 @@ fn size(columns: u16, lines: u16) -> PtySize {
     }
 }
 
-fn command(program: &Program) -> CommandBuilder {
+fn command(program: &Program, word: Option<&str>) -> CommandBuilder {
     let mut command = CommandBuilder::new(&program.file);
     command.args(&program.args);
     if let Some(home) = env::home_dir() {
@@ -330,11 +325,15 @@ fn command(program: &Program) -> CommandBuilder {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     // Names that Windows passes on to Linux.
-    let shared = env::var("WSLENV").unwrap_or_default();
-    command.env(
-        "WSLENV",
-        format!("COLORTERM:{shared}").trim_end_matches(':'),
-    );
+    let mut names = vec!["COLORTERM".to_owned()];
+    if let Some(word) = word.filter(|_| program.has_own_shell()) {
+        for (name, value) in hook_from_start(word) {
+            command.env(name, value);
+            names.push(name.to_owned());
+        }
+    }
+    names.extend(env::var("WSLENV").ok().filter(|shared| !shared.is_empty()));
+    command.env("WSLENV", names.join(":"));
     command
 }
 
@@ -381,6 +380,7 @@ fn distributions(list: &[u8]) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a failed setup must fail the test")]
 mod tests {
     use super::*;
 
@@ -416,10 +416,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_shell_of_linux_begins_with_marks() {
+        let marks = |program: &Program, word| {
+            let command = command(program, word);
+            let shared = command
+                .get_env("WSLENV")
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let has_hook = command.get_env("__RMOTE_HOOK").is_some();
+            assert_eq!(
+                shared.contains("COLORTERM:PROMPT_COMMAND:__RMOTE_HOOK"),
+                has_hook
+            );
+            has_hook
+        };
+        let linux = Program::wsl(&Wsl::default());
+        assert!(marks(&linux, Some("w0rd")) && !marks(&linux, None));
+        assert!(!marks(&Program::powershell(), Some("w0rd")));
+        let top = Wsl {
+            command: Some("top".to_owned()),
+            ..Wsl::default()
+        };
+        assert!(!marks(&Program::wsl(&top), Some("w0rd")));
+    }
+
+    #[test]
     fn powershell_is_left_alone() {
         let program = Program::powershell();
         assert!(!program.has_own_shell());
-        assert!(program.beside(&["bash"]).is_none() && program.ask("echo").is_none());
+        assert!(program.beside(&["bash"]).is_none());
     }
 
     #[test]

@@ -59,6 +59,20 @@ pub fn hook_here(word: &str) -> String {
     )
 }
 
+/// What a bash begins with, so that nothing has to be typed. The console of Windows keeps a picture of
+/// its own: a line that only RMote hides would come back in it.
+pub(crate) fn hook_from_start(word: &str) -> [(&'static str, String); 2] {
+    const FIRST: &str = r#"eval "$__RMOTE_HOOK""#;
+    let line = hook(ShellKind::Bash, word);
+    // What the user's own files have added to it stays. A bash inside of this one gets none of it.
+    let all = format!(
+        "export -n PROMPT_COMMAND; PROMPT_COMMAND=${{PROMPT_COMMAND/'{FIRST}'/:}}; \
+         unset __RMOTE_HOOK; {}; __rmote_prompt",
+        line.trim()
+    );
+    [("PROMPT_COMMAND", FIRST.to_owned()), ("__RMOTE_HOOK", all)]
+}
+
 /// What to type. Begins with a space, by which most shells keep it out of their history.
 pub fn hook(kind: ShellKind, word: &str) -> String {
     let source = match kind {
@@ -108,6 +122,17 @@ mod tests {
             let signs = line.matches("133;").count();
             assert_eq!(line.matches(";w0rd").count(), signs, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_bash_can_begin_with_its_marks() {
+        let [(first, starts), (name, all)] = hook_from_start("w0rd");
+        assert_eq!(first, "PROMPT_COMMAND");
+        assert!(starts.contains(name) && all.contains(&starts));
+        assert!(all.contains("133;A;w0rd") && !all.contains(char::is_control));
+        // Neither the hook nor the way to it goes on to other shells.
+        assert!(all.starts_with("export -n PROMPT_COMMAND;"));
+        assert!(all.contains("unset __RMOTE_HOOK;"));
     }
 
     #[test]
