@@ -37,7 +37,7 @@ use rmote_core::{
 use crate::{
     actions::{
         CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        Quit, ShowPalette, ShowPasswords, ToggleFiles,
+        Quit, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
     connection::{Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
@@ -49,7 +49,7 @@ use crate::{
     logo::logo,
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
-    questions, session_dialog,
+    questions, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
     terminal::{Source, State, Terminal, TerminalEvent},
@@ -179,6 +179,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let (places, place) = (kept.places.clone(), kept.place.clone());
+        settings::begin(kept.choices.clone(), kept.choices_store.clone(), cx);
         let kept_desktop = kept.desktop.clone();
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
         let keys = settings.as_ref().map(|settings| settings.keys.clone());
@@ -295,7 +296,9 @@ impl Workspace {
             programs: vec![Program::powershell()],
             _subscriptions: subscriptions,
         };
-        this.restore(place, window, cx);
+        if settings::get(cx).reopens {
+            this.restore(place, window, cx);
+        }
         this.focus_active(window, cx);
         this
     }
@@ -447,6 +450,13 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn show_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (keeper, this) = (self.keeper.clone(), cx.entity().downgrade());
+        window.defer(cx, move |window, cx| {
+            settings_window::open(keeper, this, window, cx);
+        });
     }
 
     /// The window of the passwords, while there is one.
@@ -1214,10 +1224,22 @@ impl Workspace {
     }
 
     /// Whether nothing is lost. Otherwise it asks, and does it later.
+    /// Whether the user wants to be asked before this tab goes.
+    fn is_missed(&self, end: &End, cx: &App) -> bool {
+        let End::Tab(terminal) = end else {
+            return false;
+        };
+        let works = |terminal: &Terminal| match terminal.source() {
+            Source::Program(_) => false,
+            Source::Server(connection) => connection.read(cx).works(),
+        };
+        settings::get(cx).asks_before_closing && works(terminal.read(cx))
+    }
+
     fn may_end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let connections = self.ended_by(&end, cx);
         let count = unfinished(&connections, cx);
-        if count == 0 {
+        if count == 0 && !self.is_missed(&end, cx) {
             return true;
         }
         if std::mem::replace(&mut self.is_asking_to_stop, true) {
@@ -1892,6 +1914,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowPasswords, window, cx| {
                 this.show_passwords(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.show_settings(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.add_host(window, cx);

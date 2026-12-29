@@ -280,7 +280,7 @@ impl Sidebar {
         let row = h_flex()
             .id(SharedString::from(format!("folder {label}")))
             .test_support()
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .px_2p5()
             .gap_1p5()
@@ -385,7 +385,7 @@ impl Sidebar {
         let colors = cx.theme();
         h_flex()
             .relative()
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .pl_6()
             .pr_3()

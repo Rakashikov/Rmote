@@ -86,7 +86,9 @@ pub struct TerminalOptions {
     /// In pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u16>,
-    pub colors: Scheme,
+    /// `None` is what the settings of RMote say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Scheme>,
     /// `^H` instead of `DEL`, for old systems.
     pub backspace_is_h: bool,
     pub kind: String,
@@ -105,7 +107,7 @@ impl Default for TerminalOptions {
         Self {
             font: None,
             size: None,
-            colors: Scheme::default(),
+            colors: None,
             backspace_is_h: false,
             kind: TERM.to_owned(),
             log: None,

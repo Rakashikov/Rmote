@@ -71,7 +71,7 @@ async fn the_letters_change_only_their_own_tab(cx: &mut TestAppContext) {
     let usual = size(&window, cx);
     host.options.terminal = TerminalOptions {
         size: Some(26),
-        colors: Scheme::Light,
+        colors: Some(Scheme::Light),
         ..TerminalOptions::default()
     };
     window.change(Change::Put(host), cx);

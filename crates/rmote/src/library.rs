@@ -11,7 +11,7 @@ use async_channel::Sender;
 use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{Address, Change, Entry, Hosts, Store, StoreError, Vault};
 
-use crate::place::Place;
+use crate::{place::Place, settings::Choices};
 
 /// What was read before the window opened.
 pub struct Kept {
@@ -19,6 +19,8 @@ pub struct Kept {
     hosts: Result<Hosts, StoreError>,
     pub(crate) places: Option<Store<Place>>,
     pub place: Place,
+    pub(crate) choices_store: Option<Store<Choices>>,
+    pub choices: Choices,
     /// Where shortcuts go. `None` when nobody knows.
     pub desktop: Option<PathBuf>,
 }
@@ -28,7 +30,10 @@ impl Kept {
     pub fn read(folder: &Path) -> Self {
         let store = Store::new(folder.join("hosts.json"));
         let places = Store::new(folder.join("session.json"));
+        let choices = Store::new(folder.join("settings.json"));
         Self {
+            choices: choices.read().unwrap_or_default(),
+            choices_store: Some(choices),
             // Without it RMote simply begins anew.
             place: places.read().unwrap_or_default(),
             places: Some(places),
@@ -53,6 +58,8 @@ impl Kept {
             hosts: Ok(Hosts::default()),
             places: None,
             place: Place::default(),
+            choices_store: None,
+            choices: Choices::default(),
             desktop: None,
         }
     }

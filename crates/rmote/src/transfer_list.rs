@@ -388,7 +388,7 @@ fn render(transfer: &Transfer, cx: &Context<FilePanel>) -> AnyElement {
             .label(label)
     };
     let row = h_flex()
-        .h(theme::ROW_HEIGHT)
+        .h(theme::row_height())
         .gap_2()
         .child(Icon::new(arrow).flex_none().text_color(color))
         .child(

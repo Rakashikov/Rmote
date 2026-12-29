@@ -335,6 +335,7 @@ pub fn stop(
     cx: &mut App,
 ) {
     let title = match count {
+        0 => "Close this tab?".to_owned(),
         1 => "1 transfer is still running.".to_owned(),
         count => format!("{count} transfers are still running."),
     };
@@ -352,9 +353,10 @@ pub fn stop(
                     .id("still running")
                     .test_support()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Half a file is not kept. Files that would be replaced stay as they are.",
-                    ),
+                    .child(match count {
+                        0 => "The connection works. Programs that run in this tab end with it.",
+                        _ => "Half a file is not kept. Files that would be replaced stay as they are.",
+                    }),
             )
             .footer(
                 DialogFooter::new()
@@ -362,7 +364,7 @@ pub fn stop(
                         Button::new("stop and close")
                             .danger()
                             .outline()
-                            .label("Stop and close")
+                            .label(if count == 0 { "Close" } else { "Stop and close" })
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 yes(true, window, cx);

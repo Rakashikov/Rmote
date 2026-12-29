@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     size,
 };
-use rmote_core::{Scheme, TerminalOptions};
+use rmote_core::Scheme;
 use rmote_terminal::{
     Act, Button, Cursor, CursorShape, Extent, Held, Ink, Key, Mouse, Run, Size, Snapshot, Spot,
     Style, paste, paste_starts_commands, point as mouse, press,
@@ -27,6 +27,7 @@ use crate::{
     connection::Connection,
     find_bar::{Closed, FindBar},
     past::Past,
+    settings,
     terminal::{Source, State, Terminal, TerminalEvent},
     theme,
 };
@@ -87,7 +88,7 @@ impl TerminalView {
 
     fn row_height(&self, cx: &App) -> Pixels {
         let size = self.terminal.read(cx).options().size;
-        theme::terminal_row_height(theme::letter_size(size))
+        theme::terminal_row_height(letter_size(size, cx))
     }
 
     fn tell_focus(&mut self, is_here: bool, cx: &mut Context<Self>) {
@@ -438,7 +439,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Picture {
-        let pen = Pen::new(bounds, self.terminal.read(cx).options(), window, cx);
+        let pen = Pen::new(bounds, self.terminal.read(cx), window, cx);
         let wanted = self.past.wanted();
         let snapshot = self.terminal.update(cx, |terminal, cx| {
             terminal.resize(pen.fitting(bounds), cx);
@@ -520,6 +521,11 @@ impl Picture {
     }
 }
 
+/// Its own, or that of the settings.
+fn letter_size(own: Option<u16>, cx: &App) -> Pixels {
+    theme::letter_size(own.unwrap_or_else(|| settings::get(cx).letters))
+}
+
 /// Knows where the cells are and how letters look.
 struct Pen {
     origin: Point<Pixels>,
@@ -530,8 +536,9 @@ struct Pen {
 }
 
 impl Pen {
-    fn new(bounds: Bounds<Pixels>, options: &TerminalOptions, window: &Window, cx: &App) -> Self {
-        let letter_size = theme::letter_size(options.size);
+    fn new(bounds: Bounds<Pixels>, terminal: &Terminal, window: &Window, cx: &App) -> Self {
+        let options = terminal.options();
+        let letter_size = letter_size(options.size, cx);
         let family = options.font.clone().map(SharedString::from);
         let font = Font {
             family: family.unwrap_or_else(|| cx.theme().mono_font_family.clone()),
@@ -547,7 +554,7 @@ impl Pen {
             cell: size(width, theme::terminal_row_height(letter_size)),
             letter_size,
             font,
-            scheme: options.colors,
+            scheme: terminal.scheme(cx),
         }
     }
 
@@ -855,11 +862,8 @@ impl Render for TerminalView {
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
         let row_height = self.row_height(cx);
-        let paper = theme::ink(
-            Ink::Background,
-            false,
-            self.terminal.read(cx).options().colors,
-        );
+        let scheme = self.terminal.read(cx).scheme(cx);
+        let paper = theme::ink(Ink::Background, false, scheme);
         let terminal = div()
             .id("terminal")
             .test_support()

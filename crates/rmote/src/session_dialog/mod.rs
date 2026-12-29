@@ -9,14 +9,16 @@ mod terminal;
 mod who;
 mod wsl;
 
+use std::rc::Rc;
+
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Selectable as _, WindowExt as _,
-        button::{Button, ButtonGroup, ButtonVariants as _},
+        ActiveTheme as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         dialog::DialogFooter,
         h_flex,
@@ -29,7 +31,12 @@ use gpui_kit::{
 };
 use rmote_core::{Address, Host, ProxyKind, Through, Way, What};
 
-use crate::{controls, theme, workspace::Workspace};
+use crate::{
+    controls::{self, Segment},
+    theme,
+    workspace::Workspace,
+};
+pub(crate) use terminal::FONTS;
 use who::Fresh;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,29 +545,18 @@ impl SessionForm {
         set: impl Fn(&mut Self, T) + 'static,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let all: Vec<(T, &str)> = all.into_iter().collect();
-        let buttons = all.iter().map(|(one, label)| {
-            Button::new(*label)
-                .label(*label)
-                .flex_1()
-                .selected(*one == chosen)
-        });
-        let buttons: Vec<_> = buttons.collect();
-        let form = cx.entity();
-        ButtonGroup::new(id)
-            .w_full()
-            .children(buttons)
-            .on_click(move |clicked: &Vec<usize>, _, cx| {
-                let one = clicked.first().and_then(|ix| all.get(*ix));
-                if let Some((one, _)) = one {
-                    form.update(cx, |form, cx| {
-                        set(form, *one);
-                        form.wrong = None;
-                        cx.notify();
-                    });
-                }
+        let (form, set) = (cx.entity(), Rc::new(set));
+        let choices = all.into_iter().map(|(one, label)| {
+            let (form, set) = (form.clone(), set.clone());
+            Segment::new(label, one == chosen, move |_, cx| {
+                form.update(cx, |form, cx| {
+                    set(form, one);
+                    form.wrong = None;
+                    cx.notify();
+                });
             })
-            .into_any_element()
+        });
+        controls::segments(id, choices).wide().into_any_element()
     }
 
     /// Something to choose from beside a field where everything can be typed.
@@ -616,24 +612,18 @@ impl SessionForm {
     }
 
     fn render_parts(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme();
-        let buttons = self.kind.parts().iter().map(|part| {
-            let (part, is_here) = (*part, self.part == *part);
-            Button::new(SharedString::from(format!("part {}", part.name())))
-                .ghost()
-                .label(part.name())
-                .selected(is_here)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.part = part;
+        let form = cx.entity();
+        let parts = self.kind.parts().iter().map(|part| {
+            let (part, form) = (*part, form.clone());
+            Segment::new(part.name(), self.part == part, move |_, cx| {
+                form.update(cx, |form, cx| {
+                    form.part = part;
                     cx.notify();
-                }))
+                });
+            })
+            .named(format!("part {}", part.name()))
         });
-        h_flex()
-            .gap_1()
-            .pb_2()
-            .border_b_1()
-            .border_color(colors.border)
-            .children(buttons.collect::<Vec<_>>())
+        controls::segments("parts", parts).wide()
     }
 }
 

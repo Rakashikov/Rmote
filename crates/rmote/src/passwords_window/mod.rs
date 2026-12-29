@@ -14,9 +14,8 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, TitleBar,
-        WindowExt as _,
-        button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
+        ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -30,7 +29,12 @@ use rmote_core::{
     Change, Confirmed, Entry, Host, Keeping, Passwords, Policy, Secret, Vault, VaultError,
 };
 
-use crate::{keeper::Keeper, library::Library, theme, unlock};
+use crate::{
+    controls::{self, Segment, Segments},
+    keeper::Keeper,
+    library::Library,
+    theme, unlock,
+};
 use table::Row;
 
 /// So long secrets stay in sight.
@@ -514,19 +518,15 @@ impl PasswordsWindow {
         chosen: T,
         set: fn(&mut Self, T, &mut Window, &mut Context<Self>),
         cx: &Context<Self>,
-    ) -> ButtonGroup {
-        let all: Vec<_> = all.into_iter().collect();
-        let buttons = all
-            .iter()
-            .map(|(one, label)| Button::new(*label).label(*label).selected(*one == chosen));
-        let buttons: Vec<_> = buttons.collect();
-        ButtonGroup::new(id).children(buttons).on_click(cx.listener(
-            move |this, clicked: &Vec<usize>, window, cx| {
-                if let Some((one, _)) = clicked.first().and_then(|ix| all.get(*ix)) {
-                    set(this, *one, window, cx);
-                }
-            },
-        ))
+    ) -> Segments {
+        let view = cx.entity();
+        let choices = all.into_iter().map(|(one, label)| {
+            let view = view.clone();
+            Segment::new(label, one == chosen, move |window, cx| {
+                view.update(cx, |this, cx| set(this, one, window, cx));
+            })
+        });
+        controls::segments(id, choices)
     }
 
     fn line(label: &'static str, cx: &App) -> Div {

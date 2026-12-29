@@ -160,7 +160,7 @@ impl PasswordsWindow {
         h_flex()
             .id(("password row", ix))
             .test_support()
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .px_3()
             .gap_3()
@@ -243,7 +243,7 @@ impl PasswordsWindow {
             .child(
                 h_flex()
                     .flex_none()
-                    .h(theme::ROW_HEIGHT)
+                    .h(theme::row_height())
                     .px_3()
                     .gap_3()
                     .text_size(theme::SMALL_TEXT)

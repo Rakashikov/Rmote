@@ -2,7 +2,7 @@
 //!
 //! This is the only file that may contain raw colours, font names and pixel sizes.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 use gpui_kit::{
     Anchor, App, Bounds, DisplayId, FontFeatures, Hsla, Pixels, Size, WindowBounds,
@@ -12,7 +12,9 @@ use gpui_kit::{
 use rmote_core::{Color, Scheme};
 use rmote_terminal::{Colors, Ink};
 
-use crate::place::WindowPlace;
+use serde::{Deserialize, Serialize};
+
+use crate::{place::WindowPlace, settings::Choices};
 
 const FONT: &str = "Geist";
 const FONT_MONO: &str = "Geist Mono";
@@ -58,8 +60,6 @@ pub const TRANSFER_HEIGHT: Pixels = px(36.);
 /// More of them scroll.
 pub const TRANSFERS_MOST: usize = 5;
 pub const DATE_WIDTH: Pixels = px(56.);
-/// A line of a list.
-pub const ROW_HEIGHT: Pixels = px(28.);
 pub const SMALL_ICON: Pixels = px(12.);
 /// Between the title bar and a terminal on a server.
 pub const WIRE_HEIGHT: Pixels = px(36.);
@@ -73,6 +73,14 @@ pub const LOST_HEIGHT: Pixels = px(46.);
 pub const QUESTION_WIDTH: Pixels = px(520.);
 /// The smallest window is a little wider.
 pub const SESSION_WIDTH: Pixels = px(600.);
+/// The settings: sections on the left, one of them on the right.
+pub const SETTINGS_WIDTH: Pixels = px(760.);
+pub const SETTINGS_HEIGHT: Pixels = px(430.);
+pub const SETTINGS_NAV: Pixels = px(148.);
+pub const SETTING_HEIGHT: Pixels = px(54.);
+pub const NUMBER_WIDTH: Pixels = px(48.);
+/// Of what lies in a field.
+pub const CHIP_RADIUS: Pixels = px(4.);
 pub const START_WIDTH: Pixels = px(440.);
 pub const START_LOGO: Pixels = px(84.);
 pub const RECENT_HEIGHT: Pixels = px(50.);
@@ -94,11 +102,8 @@ pub const PASTE_HEIGHT: Pixels = px(200.);
 /// How much is left of letters that a program wants faint.
 pub const FAINT: f32 = 0.6;
 
-const BACKGROUND: u32 = 0x07080a;
-const RAISED: u32 = 0x14161b;
 /// Somebody waits for the user.
 const AMBER: u32 = 0xf0c274;
-const FIELD: u32 = 0x0e1014;
 const TEXT: u32 = 0xeceff4;
 const TEXT_DIM: u32 = 0x939aa8;
 const LINE: u32 = 0xdfe8ff17;
@@ -107,16 +112,110 @@ const TRANSPARENT: u32 = 0x0000_0000;
 const HOVER: u32 = 0xdfe8ff0f;
 const SELECTED: u32 = 0xdfe8ff24;
 const ACCENT: u32 = 0x6fd6ff;
+const VIOLET: u32 = 0xa897ff;
+const BLUE: u32 = 0x7f9dff;
+const SILVER: u32 = 0xc5cbd6;
 const ROSE: u32 = 0xe39be8;
 const REMOVED: u32 = 0xff8b7d;
 const ADDED: u32 = 0x7ee2a8;
-const CODE_SIZE: Pixels = px(13.);
+
+/// The colour of the main action, of marks and of links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accent {
+    Ice,
+    Amber,
+    Violet,
+    Rose,
+    Blue,
+    Silver,
+}
+
+const ACCENTS: [u32; 6] = [ACCENT, AMBER, VIOLET, ROSE, BLUE, SILVER];
+
+impl Accent {
+    /// In the order of `ACCENTS`.
+    pub const ALL: [Self; 6] = [
+        Self::Ice,
+        Self::Amber,
+        Self::Violet,
+        Self::Rose,
+        Self::Blue,
+        Self::Silver,
+    ];
+
+    pub fn color(self) -> Hsla {
+        rgb(ACCENTS[self as usize]).into()
+    }
+}
+
+/// How dark the background is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tone {
+    Black,
+    Graphite,
+    Midnight,
+}
+
+impl Tone {
+    pub const ALL: [Self; 3] = [Self::Black, Self::Graphite, Self::Midnight];
+
+    /// The background, what lies on it, and fields.
+    const fn colors(self) -> [u32; 3] {
+        match self {
+            Self::Black => [0x07080a, 0x14161b, 0x0e1014],
+            Self::Graphite => [0x131417, 0x212328, 0x1b1c20],
+            Self::Midnight => [0x080d18, 0x151d2e, 0x0f1624],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextSize {
+    Small,
+    Normal,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Normal, Self::Large];
+}
+
+/// The sizes of letters in a terminal that the settings offer.
+pub const LETTERS: std::ops::RangeInclusive<u16> = 10..=18;
+
+/// What is on the screen. Everything is drawn on one thread, and painting asks for a colour or a
+/// height many times a frame.
+#[derive(Clone, Copy)]
+struct Look {
+    accent: Accent,
+    tone: Tone,
+    is_compact: bool,
+}
+
+thread_local! {
+    static LOOK: Cell<Look> = const {
+        Cell::new(Look {
+            accent: Accent::Ice,
+            tone: Tone::Black,
+            is_compact: false,
+        })
+    };
+}
+
+/// A line of a list.
+pub fn row_height() -> Pixels {
+    px(if LOOK.get().is_compact { 24. } else { 28. })
+}
+
+pub fn accent() -> Hsla {
+    LOOK.get().accent.color()
+}
 
 /// The colours of a terminal, in the shades of the design: black, red, green, yellow, blue,
 /// magenta, cyan and white, and the same once more, brighter.
 const INKS: [u32; 16] = [
-    0x6b7280, REMOVED, ADDED, AMBER, 0x7f9dff, ROSE, ACCENT, 0xc5cbd6, 0x8a93a3, 0xffaba0,
-    0xa4f0c4, 0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
+    0x6b7280, REMOVED, ADDED, AMBER, BLUE, ROSE, ACCENT, SILVER, 0x8a93a3, 0xffaba0, 0xa4f0c4,
+    0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
 ];
 
 /// Of a terminal.
@@ -132,10 +231,10 @@ const SOLARIZED: [u32; 16] = [
     0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0xfdf6e3,
 ];
 
-const fn paint(scheme: Scheme) -> Paint {
+fn paint(scheme: Scheme) -> Paint {
     match scheme {
         Scheme::Rmote => Paint {
-            paper: BACKGROUND,
+            paper: LOOK.get().tone.colors()[0],
             text: TEXT,
             inks: INKS,
             is_light: false,
@@ -187,7 +286,7 @@ pub fn ink(ink: Ink, is_on_window: bool, scheme: Scheme) -> Hsla {
         Ink::Background => return rgb(paint.paper).into(),
         Ink::Rgb(red, green, blue) => u32::from_be_bytes([0, red, green, blue]),
         // Black letters are grey on the window, but black paper is black.
-        Ink::Palette(0) if !is_on_window && scheme == Scheme::Rmote => FIELD,
+        Ink::Palette(0) if !is_on_window && scheme == Scheme::Rmote => LOOK.get().tone.colors()[2],
         Ink::Palette(ix @ 0..=15) => paint.inks[usize::from(ix)],
         // A cube of six shades each.
         Ink::Palette(ix @ 16..=231) => {
@@ -216,13 +315,13 @@ pub fn terminal_row_height(letters: Pixels) -> Pixels {
 }
 
 /// Of the letters of a terminal. Very small and very large ones would leave nothing to see.
-pub fn letter_size(wanted: Option<u16>) -> Pixels {
-    wanted.map_or(CODE_SIZE, |size| px(f32::from(size.clamp(6, 72))))
+pub fn letter_size(wanted: u16) -> Pixels {
+    px(f32::from(wanted.clamp(6, 72)))
 }
 
 /// Behind selected text.
 pub fn selection() -> Hsla {
-    Hsla::from(rgb(ACCENT)).opacity(0.3)
+    accent().opacity(0.3)
 }
 
 /// How many whole cells there are.
@@ -243,24 +342,34 @@ pub fn plain_letters() -> FontFeatures {
 /// Tells the servers of a folder from others at a glance. Coral is not among them: it means that
 /// something is lost.
 pub fn folder(color: Option<Color>) -> Hsla {
+    let Some(color) = color else {
+        return accent();
+    };
     rgb(match color {
-        Some(Color::Amber) => AMBER,
-        Some(Color::Violet) => 0xa897ff,
-        Some(Color::Blue) => 0x7f9dff,
-        Some(Color::Green) => ADDED,
-        Some(Color::Rose) => ROSE,
-        Some(Color::Ice) | None => ACCENT,
+        Color::Amber => AMBER,
+        Color::Violet => VIOLET,
+        Color::Blue => BLUE,
+        Color::Green => ADDED,
+        Color::Rose => ROSE,
+        Color::Ice => ACCENT,
     })
     .into()
 }
 
 pub fn this_computer() -> Hsla {
-    rgb(0xc5cbd6).into()
+    rgb(SILVER).into()
 }
 
 /// The two lines of the sign.
 pub fn sign() -> [Hsla; 2] {
-    [rgb(ACCENT).into(), rgb(ROSE).into()]
+    let accent = LOOK.get().accent;
+    // Two colours, also with the accent of the second one.
+    let second = if accent == Accent::Rose {
+        Accent::Ice
+    } else {
+        Accent::Rose
+    };
+    [accent.color(), second.color()]
 }
 
 /// A long history does not survive a very narrow window: its lines become too many.
@@ -312,7 +421,7 @@ pub fn files_width(remembered: Option<f32>) -> Pixels {
     })
 }
 
-/// Loads the fonts and turns the component theme into RMote's.
+/// Loads the fonts. The look comes with the settings: see [`apply`].
 pub fn init(cx: &mut App) {
     let fonts: [&'static [u8]; 6] = [
         include_bytes!("../assets/fonts/Geist-Regular.ttf"),
@@ -328,8 +437,29 @@ pub fn init(cx: &mut App) {
     {
         tracing::warn!(%error, "could not load the bundled fonts");
     }
+    Theme::change(ThemeMode::Dark, None, cx);
+    apply(&Choices::default(), cx);
+}
 
-    let accent: Hsla = rgb(ACCENT).into();
+/// Turns the component theme into RMote's, as the user wants it.
+pub fn apply(choices: &Choices, cx: &mut App) {
+    LOOK.set(Look {
+        accent: choices.accent,
+        tone: choices.tone,
+        is_compact: choices.is_compact,
+    });
+    // One that is gone keeps its place in the settings: it may come back.
+    let font = choices.font.clone().filter(|font| {
+        let installed = cx.text_system().all_font_names();
+        installed.contains(font)
+    });
+    let [background, raised, field] = choices.tone.colors();
+    let text_size = match choices.text {
+        TextSize::Small => px(14.),
+        TextSize::Normal => px(15.),
+        TextSize::Large => px(16.5),
+    };
+    let accent = accent();
     // A little lighter, so that thin letters are as bright as the areas.
     let accent_text = Hsla {
         l: accent.l + (1. - accent.l) * 0.18,
@@ -340,12 +470,11 @@ pub fn init(cx: &mut App) {
         l: 0.06,
         ..accent
     };
-    Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         theme.font_family = FONT.into();
-        theme.mono_font_family = FONT_MONO.into();
-        theme.font_size = px(15.);
-        theme.mono_font_size = CODE_SIZE;
+        theme.mono_font_family = font.map_or_else(|| FONT_MONO.into(), Into::into);
+        theme.font_size = text_size;
+        theme.mono_font_size = letter_size(choices.letters);
         theme.notification.placement = Anchor::BottomRight;
         theme.notification.margins.bottom = STATUS_BAR_HEIGHT + px(16.);
         theme.notification.margins.right = px(20.);
@@ -354,15 +483,15 @@ pub fn init(cx: &mut App) {
         theme.shadow = false;
 
         let colors = &mut theme.colors;
-        colors.background = rgb(BACKGROUND).into();
+        colors.background = rgb(background).into();
         colors.foreground = rgb(TEXT).into();
-        colors.muted = rgb(FIELD).into();
+        colors.muted = rgb(field).into();
         colors.muted_foreground = rgb(TEXT_DIM).into();
-        colors.popover = rgb(RAISED).into();
+        colors.popover = rgb(raised).into();
         colors.popover_foreground = rgb(TEXT).into();
-        colors.title_bar = rgb(BACKGROUND).into();
+        colors.title_bar = rgb(background).into();
         colors.title_bar_border = rgba(LINE).into();
-        colors.status_bar = rgb(BACKGROUND).into();
+        colors.status_bar = rgb(background).into();
         colors.status_bar_border = rgba(LINE).into();
         colors.border = rgba(LINE).into();
         colors.input = rgba(LINE_STRONG).into();
@@ -414,7 +543,7 @@ mod tests {
         assert!(ink(Ink::Palette(0), false, Scheme::Rmote).l < 0.1);
         assert_eq!(
             ink(Ink::Background, true, Scheme::Rmote),
-            rgb(BACKGROUND).into()
+            rgb(Tone::Black.colors()[0]).into()
         );
     }
 }

@@ -21,6 +21,7 @@ use gpui_kit::{
 use rmote::{
     actions,
     library::Kept,
+    motion::Motion,
     terminal::{State, Terminal},
     theme,
     workspace::Workspace,
@@ -100,6 +101,10 @@ impl Before {
             compression: false,
         };
         let mut kept = Kept::read(&self.files());
+        // Tests of animations say so themselves.
+        if !self.files().join("settings.json").exists() {
+            kept.choices.animations = Motion::Off;
+        }
         // Never the one of whoever runs the tests.
         kept.desktop = Some(self.folder.path().join("desktop"));
         let (window, view) = cx

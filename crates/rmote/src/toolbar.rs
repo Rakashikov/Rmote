@@ -104,5 +104,11 @@ impl Workspace {
                     )
                     .child(div().flex_none().child("Ctrl K")),
             )
+            .child(
+                controls::icon("settings")
+                    .icon(IconName::Settings)
+                    .tooltip("Settings (Ctrl+,)")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))),
+            )
     }
 }

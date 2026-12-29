@@ -122,6 +122,15 @@ impl Dimensions for Size {
     }
 }
 
+fn config() -> Config {
+    Config {
+        scrolling_history: HISTORY,
+        // Who reads the clipboard could read passwords.
+        osc52: Osc52::OnlyCopy,
+        ..Config::default()
+    }
+}
+
 pub struct Screen {
     term: Term<Ear>,
     ear: Ear,
@@ -134,14 +143,8 @@ pub struct Screen {
 impl Screen {
     pub fn new(size: Size, colors: Colors) -> Self {
         let ear = Ear::default();
-        let config = Config {
-            scrolling_history: HISTORY,
-            // Who reads the clipboard could read passwords.
-            osc52: Osc52::OnlyCopy,
-            ..Config::default()
-        };
         Self {
-            term: Term::new(config, &size, ear.clone()),
+            term: Term::new(config(), &size, ear.clone()),
             ear,
             parser: Processor::new(),
             commands: Commands::default(),
@@ -172,6 +175,23 @@ impl Screen {
     }
 
     /// The colours that programs hear of from now on.
+    /// Until a program wants another one.
+    pub fn set_cursor(&mut self, shape: CursorShape) {
+        let mut config = config();
+        config.default_cursor_style.shape = match shape {
+            CursorShape::Block => ansi::CursorShape::Block,
+            CursorShape::Beam => ansi::CursorShape::Beam,
+            CursorShape::Underline => ansi::CursorShape::Underline,
+        };
+        self.term.set_options(config);
+        // It repeats the title, which nobody has changed.
+        self.ear
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+    }
+
     pub fn set_colors(&mut self, colors: Colors) {
         self.colors = colors;
     }

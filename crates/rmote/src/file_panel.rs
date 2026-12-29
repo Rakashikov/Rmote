@@ -583,7 +583,7 @@ impl FilePanel {
         let row = h_flex()
             .id(SharedString::from(format!("file {name}")))
             .test_support()
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .px_3()
             .gap_2()

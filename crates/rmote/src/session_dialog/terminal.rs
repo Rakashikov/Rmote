@@ -11,7 +11,7 @@ use super::{Field, Kind, SessionForm};
 use crate::theme;
 
 /// With letters of one width. Those that are not installed are not shown.
-const FONTS: [&str; 12] = [
+pub(crate) const FONTS: [&str; 12] = [
     "Geist Mono",
     "Cascadia Code",
     "Cascadia Mono",
@@ -45,7 +45,8 @@ impl SessionForm {
         let fonts = Self::suggest("fonts", "Fonts", fonts.collect(), &fields.font);
         let terms = TERMS.iter().copied().map(str::to_owned).collect();
         let terms = Self::suggest("kinds of terminals", "Kinds", terms, &fields.term);
-        let schemes = Scheme::ALL.map(|scheme| (scheme, scheme.name()));
+        let schemes = Scheme::ALL.map(|scheme| (Some(scheme), scheme.name()));
+        let schemes = std::iter::once((None, "As in settings")).chain(schemes);
         let colors = |this: &mut Self, scheme| this.draft.options.terminal.colors = scheme;
         let backspace = |this: &mut Self, is_on| this.draft.options.terminal.backspace_is_h = is_on;
         let words = |this: &mut Self, is_on| this.draft.options.terminal.highlights = is_on;

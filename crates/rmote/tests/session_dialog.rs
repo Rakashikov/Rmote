@@ -203,7 +203,7 @@ async fn a_change_brings_everything_back(cx: &mut TestAppContext) {
         terminal: TerminalOptions {
             font: Some("Consolas".to_owned()),
             size: Some(15),
-            colors: Scheme::SolarizedDark,
+            colors: Some(Scheme::SolarizedDark),
             backspace_is_h: true,
             kind: "vt220".to_owned(),
             log: Some("C:/logs/web.txt".into()),

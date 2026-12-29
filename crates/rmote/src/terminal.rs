@@ -8,14 +8,15 @@ use std::{
 use async_channel::{Receiver, Sender};
 use futures_lite::future::or;
 use gpui_kit::{
-    BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
+    App, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rmote_core::{Error, Program, Said, Shell, TerminalOptions};
+use rmote_core::{Error, Program, Said, Scheme, Shell, TerminalOptions};
 use rmote_terminal::{FairMutex, Modes, Screen, ScreenEvent, Size, Snapshot};
 
 use crate::{
     connection::{Connection, StatusChanged},
     recording::Recording,
+    settings::{self, Held},
     theme,
 };
 
@@ -101,7 +102,7 @@ pub struct Terminal {
     state: State,
     title: Option<SharedString>,
     running: Option<Task<()>>,
-    _subscription: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -116,7 +117,14 @@ impl Terminal {
                 (State::Waits, Some(subscription))
             }
         };
-        let screen = Screen::new(FIRST_SIZE, theme::terminal_colors(options.colors));
+        let choices = settings::get(cx);
+        let scheme = options.colors.unwrap_or(choices.scheme);
+        let mut screen = Screen::new(FIRST_SIZE, theme::terminal_colors(scheme));
+        screen.set_cursor(choices.cursor.shape());
+        let dressing = cx.observe_global::<Held>(|this, cx| {
+            this.dress(cx);
+            cx.notify();
+        });
         Self {
             source,
             options,
@@ -131,7 +139,7 @@ impl Terminal {
             state,
             title: None,
             running: None,
-            _subscription: subscription,
+            _subscriptions: subscription.into_iter().chain([dressing]).collect(),
         }
     }
 
@@ -142,11 +150,23 @@ impl Terminal {
     /// The look changes at once. The file and the kind count from the next shell on.
     pub fn set_options(&mut self, options: TerminalOptions, cx: &mut Context<Self>) {
         if self.options != options {
-            let colors = theme::terminal_colors(options.colors);
-            self.screen.lock().set_colors(colors);
             self.options = options;
+            self.dress(cx);
             cx.notify();
         }
+    }
+
+    /// Its own colours, or those of the settings.
+    pub fn scheme(&self, cx: &App) -> Scheme {
+        let own = self.options.colors;
+        own.unwrap_or_else(|| settings::get(cx).scheme)
+    }
+
+    fn dress(&self, cx: &App) {
+        let colors = theme::terminal_colors(self.scheme(cx));
+        let mut screen = self.screen.lock();
+        screen.set_colors(colors);
+        screen.set_cursor(settings::get(cx).cursor.shape());
     }
 
     pub fn state(&self) -> &State {
