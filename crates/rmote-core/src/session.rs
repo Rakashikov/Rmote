@@ -28,7 +28,9 @@ use tokio::{
 
 use crate::{
     Address, Error, FileError, Files, Known, KnownHosts, Said, Secret, Shell, Vault, Way, files,
-    remote, secrets::Secrets,
+    remote,
+    secrets::Secrets,
+    transfers::{self, Transfers},
 };
 
 /// Signs of life that may stay without an answer.
@@ -212,6 +214,7 @@ type Opened = (Shell, Receiver<Said>);
 /// Ends with everything in it when it is dropped.
 pub struct Session {
     orders: mpsc::UnboundedSender<Order>,
+    transfers: Transfers,
 }
 
 impl Session {
@@ -233,6 +236,7 @@ impl Session {
         let (orders, ordered) = mpsc::unbounded_channel();
         let (told, status) = async_channel::unbounded();
         let user = address.user_name();
+        let transfers = Transfers::new(settings.times.connect);
         match net() {
             Some(net) => {
                 let worker = Worker {
@@ -245,6 +249,7 @@ impl Session {
                     late: None,
                     given: None,
                     passed: 0,
+                    transfers: transfers.shared(),
                 };
                 net.spawn(worker.run());
             }
@@ -253,7 +258,7 @@ impl Session {
                 let _ = told.try_send(Status::Refused { reason });
             }
         }
-        (Self { orders }, status)
+        (Self { orders, transfers }, status)
     }
 
     pub fn answer(&self, answer: Answer) {
@@ -285,6 +290,11 @@ impl Session {
         let (opened, answer) = oneshot::channel();
         let _ = self.orders.send(Order::Files { opened });
         async move { answer.await.unwrap_or(Err(FileError::Lost)) }
+    }
+
+    /// They wait while there is no connection.
+    pub fn transfers(&self) -> &Transfers {
+        &self.transfers
     }
 
     pub fn close(&self) {
@@ -337,6 +347,7 @@ pub(crate) struct Worker {
     pub(crate) given: Option<(Question, Answer)>,
     /// How many keys earlier connections have tried. A server takes only a few in each.
     pub(crate) passed: usize,
+    transfers: Arc<transfers::Shared>,
 }
 
 impl Worker {
@@ -349,7 +360,9 @@ impl Worker {
                 Ok((server, lost)) => {
                     has_worked = true;
                     losses = 0;
-                    self.work(server, lost).await
+                    let stop = self.work(server, lost).await;
+                    self.transfers.has_line(None);
+                    stop
                 }
                 Err(stop) => stop,
             };
@@ -601,6 +614,7 @@ impl Worker {
 
     async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<Loss>) -> Stop {
         let server = Arc::new(server);
+        self.transfers.has_line(Some(server.clone()));
         self.tell(Status::Works { answers_in: None });
         let (timed, mut times) = mpsc::unbounded_channel();
         let _pings = Aborted(tokio::spawn(ping(
@@ -618,7 +632,11 @@ impl Worker {
                     self.tell(Status::Works { answers_in: Some(time) });
                 }
                 order = self.orders.recv() => match order {
-                    None | Some(Order::Close) => {
+                    order @ (None | Some(Order::Close)) => {
+                        if order.is_none() {
+                            // Half finished files need the connection once more.
+                            self.transfers.stop().await;
+                        }
                         let bye = server.disconnect(Disconnect::ByApplication, "", "");
                         let _ = timeout(Duration::from_secs(1), bye).await;
                         return Stop::Closed;

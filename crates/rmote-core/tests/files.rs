@@ -7,14 +7,22 @@
 
 mod server;
 
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    os::windows::fs::OpenOptionsExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_channel::Receiver;
 use futures_lite::future::block_on;
 use rmote_core::{
-    Address, Agent, FileError, Files, Inside, Item, Kind, KnownHosts, RemotePath, Said, Secret,
-    Session, Settings, Status, Times, Vault, Way,
+    Address, Agent, Clash, Clashing, FileError, Files, Inside, Item, Kind, KnownHosts, Outcome,
+    Progress, RemotePath, Said, Secret, Session, Settings, Side, Status, Times, Vault, Way,
+    download, upload,
 };
+use rmote_core::{State, Transfer};
 use server::{Rules, Server, sftp::Tree};
 
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -368,4 +376,679 @@ fn the_end_of_the_connection_ends_the_wait() {
     let list = || block_on(files.list(&path("/")));
     until("the end", || list().is_err());
     assert_eq!(list(), Err(FileError::Lost));
+}
+
+// One file on its way.
+
+/// Not the same anywhere, so a lost or doubled piece is noticed.
+fn content(size: usize) -> Vec<u8> {
+    let numbers = (0_u32..).flat_map(|number| number.wrapping_mul(2_654_435_761).to_le_bytes());
+    numbers.take(size).collect()
+}
+
+struct Mover {
+    tree: Tree,
+    guest: Guest,
+    files: Files,
+    here: tempfile::TempDir,
+}
+
+impl Mover {
+    fn with(tree: &Tree) -> Self {
+        let guest = Guest::with(tree);
+        Self {
+            tree: tree.clone(),
+            files: guest.files(),
+            guest,
+            here: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn write(&self, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.here.path().join(name);
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn up(&self, from: &Path, to: &str, clash: Clash) -> Result<Outcome, FileError> {
+        let told = Arc::new(Progress::default());
+        block_on(upload(&self.files, from, &path(to), clash, &told))
+    }
+
+    fn down(&self, from: impl AsRef<[u8]>, clash: Clash) -> Result<Outcome, FileError> {
+        let told = Arc::new(Progress::default());
+        let folder = self.here.path();
+        block_on(download(&self.files, &path(from), folder, clash, &told))
+    }
+
+    fn here(&self) -> Vec<String> {
+        let found = fs::read_dir(self.here.path()).unwrap();
+        let names = found.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.here.path().join(name)).unwrap()
+    }
+}
+
+#[test]
+fn every_byte_arrives() {
+    let mover = Mover::with(&Tree::default());
+    for size in [0, 1, 40_000_000] {
+        let bytes = content(size);
+        let from = mover.write("one", &bytes);
+        let to = format!("/home/me/{size}");
+        assert_eq!(mover.up(&from, &to, Clash::Ask), Ok(Outcome::Done));
+        assert!(mover.tree.read(&to) == Some(bytes.clone()), "{size} up");
+        assert_eq!(mover.down(&to, Clash::Ask), Ok(Outcome::Done));
+        let back = fs::read(mover.here.path().join(size.to_string())).unwrap();
+        assert!(back == bytes, "{size} down");
+    }
+    assert_eq!(mover.tree.paths("/home/me").len(), 3);
+    assert_eq!(mover.here(), ["0", "1", "40000000", "one"]);
+}
+
+#[test]
+fn it_is_told_how_far_it_is() {
+    let tree = Tree::default();
+    tree.file("/srv/big", content(1_000_000));
+    let mover = Mover::with(&tree);
+    let told = Arc::new(Progress::default());
+    let (from, folder) = (path("/srv/big"), mover.here.path());
+    block_on(download(&mover.files, &from, folder, Clash::Ask, &told)).unwrap();
+    assert_eq!((told.done(), told.total()), (1_000_000, 1_000_000));
+}
+
+#[test]
+fn nothing_is_replaced_without_asking() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "old one");
+    let mover = Mover::with(&tree);
+    let from = mover.write("a", "new");
+    let old = Side {
+        size: 7,
+        modified: Some(server::sftp::LONG_AGO),
+    };
+    let Ok(Outcome::Clashes(Clashing { old: there, new })) =
+        mover.up(&from, "/home/me/a", Clash::Ask)
+    else {
+        panic!("it does not clash")
+    };
+    assert_eq!((there, new.size), (old, 3));
+    assert!(new.modified > Some(server::sftp::LONG_AGO));
+    let Ok(Outcome::Clashes(clashing)) = mover.down("/home/me/a", Clash::Ask) else {
+        panic!("it does not clash")
+    };
+    assert_eq!((clashing.old, clashing.new), (new, old));
+    for skipped in [
+        mover.up(&from, "/home/me/a", Clash::Skip),
+        mover.down("/home/me/a", Clash::Skip),
+    ] {
+        assert_eq!(skipped, Ok(Outcome::Skipped));
+    }
+    assert_eq!(tree.read("/home/me/a"), Some(b"old one".to_vec()));
+    assert_eq!(tree.written(), 0);
+    assert_eq!(mover.read("a"), "new");
+}
+
+#[test]
+fn a_replaced_file_keeps_its_permissions() {
+    for no_posix_rename in [false, true] {
+        let tree = Tree::default();
+        tree.quirk(|quirks| quirks.no_posix_rename = no_posix_rename);
+        tree.file("/home/me/run.sh", "old");
+        tree.set_mode("/home/me/run.sh", 0o755);
+        let mover = Mover::with(&tree);
+        let from = mover.write("run.sh", "new");
+        let done = mover.up(&from, "/home/me/run.sh", Clash::Replace);
+        assert_eq!(done, Ok(Outcome::Done));
+        assert_eq!(tree.read("/home/me/run.sh"), Some(b"new".to_vec()));
+        assert_eq!(tree.mode("/home/me/run.sh"), 0o755);
+        assert_eq!(tree.paths("/home/me"), ["/home/me/run.sh"]);
+    }
+}
+
+#[test]
+fn a_replaced_link_stays_a_link() {
+    let tree = Tree::default();
+    tree.file("/etc/real.conf", "old");
+    tree.link("/home/me/conf", "/etc/real.conf");
+    let mover = Mover::with(&tree);
+    let from = mover.write("conf", "new");
+    let done = mover.up(&from, "/home/me/conf", Clash::Replace);
+    assert_eq!(done, Ok(Outcome::Done));
+    assert!(tree.is_link("/home/me/conf"));
+    assert_eq!(tree.read("/etc/real.conf"), Some(b"new".to_vec()));
+    assert_eq!(tree.paths("/etc"), ["/etc/real.conf"]);
+}
+
+#[test]
+fn both_are_kept_with_a_number() {
+    let tree = Tree::default();
+    tree.file("/home/me/a.txt", "there");
+    tree.file("/home/me/.env", "there");
+    let mover = Mover::with(&tree);
+    let from = mover.write("a.txt", "here");
+    for _ in 0..2 {
+        let done = mover.up(&from, "/home/me/a.txt", Clash::KeepBoth);
+        assert_eq!(done, Ok(Outcome::Done));
+        let done = mover.down("/home/me/a.txt", Clash::KeepBoth);
+        assert_eq!(done, Ok(Outcome::Done));
+    }
+    mover.up(&from, "/home/me/.env", Clash::KeepBoth).unwrap();
+    assert_eq!(mover.here(), ["a (2).txt", "a (3).txt", "a.txt"]);
+    let there = [
+        "/home/me/.env",
+        "/home/me/.env (2)",
+        "/home/me/a (2).txt",
+        "/home/me/a (3).txt",
+        "/home/me/a.txt",
+    ];
+    assert_eq!(tree.paths("/home/me"), there);
+    assert_eq!(mover.read("a (3).txt"), "there");
+}
+
+#[test]
+fn the_old_file_comes_back_when_the_new_one_gets_no_place() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.no_posix_rename = true);
+    tree.file("/home/me/a", "old");
+    let mover = Mover::with(&tree);
+    let from = mover.write("a", "new");
+    // Only the old one may have the name again.
+    tree.quirk(|quirks| quirks.refuses_new = Some(b"/home/me/a".to_vec()));
+    let refused = mover.up(&from, "/home/me/a", Clash::Replace);
+    assert!(matches!(refused, Err(FileError::Refused(_))), "{refused:?}");
+    assert_eq!(tree.read("/home/me/a"), Some(b"old".to_vec()));
+    assert_eq!(tree.paths("/home/me"), ["/home/me/a"]);
+}
+
+#[test]
+fn a_full_disk_harms_nothing() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "old");
+    tree.quirk(|quirks| quirks.room = Some(1_000_000));
+    let mover = Mover::with(&tree);
+    let from = mover.write("a", content(5_000_000));
+    let refused = mover.up(&from, "/home/me/a", Clash::Replace);
+    assert!(matches!(refused, Err(FileError::Refused(_))), "{refused:?}");
+    assert_eq!(tree.read("/home/me/a"), Some(b"old".to_vec()));
+    assert_eq!(tree.paths("/home/me"), ["/home/me/a"]);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_says_why() {
+    let tree = Tree::default();
+    tree.file("/home/me/secret", "1");
+    tree.set_mode("/home/me/secret", 0);
+    tree.folder("/home/me/closed");
+    tree.set_mode("/home/me/closed", 0o500);
+    let mover = Mover::with(&tree);
+    let io = |text: &str| Err(FileError::Io(text.to_owned()));
+    let up = |from: &Path| mover.up(from, "/home/me/a", Clash::Ask);
+    let gone = mover.here.path().join("gone");
+    assert_eq!(up(&gone), io("The file is not there any more"));
+    let used = mover.write("used", "1");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&used);
+    assert_eq!(up(&used), io("Another program uses the file"));
+    drop(lock);
+    let denied = Err(FileError::Denied);
+    assert_eq!(mover.down("/home/me/secret", Clash::Ask), denied);
+    assert_eq!(mover.up(&used, "/home/me/closed/a", Clash::Ask), denied);
+    assert_eq!(tree.paths("/home/me").len(), 2);
+    assert_eq!(mover.here(), ["used"]);
+}
+
+#[test]
+fn a_file_does_not_replace_a_folder() {
+    let tree = Tree::default();
+    tree.file("/home/me/a/inside", "1");
+    tree.file("/home/me/b", "1");
+    let mover = Mover::with(&tree);
+    let from = mover.write("a", "1");
+    fs::create_dir(mover.here.path().join("b")).unwrap();
+    for refused in [
+        mover.up(&from, "/home/me/a", Clash::Replace),
+        mover.down("/home/me/b", Clash::Replace),
+    ] {
+        let text = "There is a folder with this name".to_owned();
+        assert_eq!(refused, Err(FileError::Io(text)));
+    }
+    assert!(tree.has("/home/me/a/inside"));
+}
+
+#[test]
+fn a_bad_name_stays_in_the_folder() {
+    let tree = Tree::default();
+    let names = [
+        (r"..\..\x", ".._.._x"),
+        ("C:x", "C_x"),
+        ("CON", "_CON"),
+        ("a:b", "a_b"),
+    ];
+    for (name, _) in names {
+        tree.file(format!("/odd/{name}"), name);
+    }
+    let mover = Mover::with(&tree);
+    for (name, safe) in names {
+        let done = mover.down(format!("/odd/{name}"), Clash::Ask);
+        assert_eq!(done, Ok(Outcome::Done), "{name}");
+        assert_eq!(mover.read(safe), name);
+    }
+    assert_eq!(mover.here(), [".._.._x", "C_x", "_CON", "a_b"]);
+}
+
+#[test]
+fn half_a_file_is_none() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", content(3_000_000));
+    tree.quirk(|quirks| quirks.ends_at = Some(1_000_000));
+    let mover = Mover::with(&tree);
+    mover.write("a", "old");
+    let ended = mover.down("/home/me/a", Clash::Replace);
+    let text = "The file ended too early".to_owned();
+    assert_eq!(ended, Err(FileError::Io(text)));
+    assert_eq!(mover.here(), ["a"]);
+    assert_eq!(mover.read("a"), "old");
+}
+
+#[test]
+fn a_download_replaces_the_old_file() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "new");
+    let mover = Mover::with(&tree);
+    let old = mover.write("a", "a longer old one");
+    assert_eq!(mover.down("/home/me/a", Clash::Replace), Ok(Outcome::Done));
+    assert_eq!(mover.read("a"), "new");
+    // Somebody has it open.
+    let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&old);
+    tree.file("/home/me/a", "newer");
+    let used = mover.down("/home/me/a", Clash::Replace);
+    assert!(matches!(used, Err(FileError::Io(_))), "{used:?}");
+    drop(lock);
+    assert_eq!(mover.read("a"), "new");
+    assert_eq!(mover.here(), ["a"]);
+}
+
+#[test]
+fn without_a_folder_here_nothing_begins() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "1");
+    let mover = Mover::with(&tree);
+    let (from, gone) = (path("/home/me/a"), mover.here.path().join("gone"));
+    let told = Arc::new(Progress::default());
+    let failed = block_on(download(&mover.files, &from, &gone, Clash::Ask, &told));
+    assert!(matches!(failed, Err(FileError::Io(_))), "{failed:?}");
+    assert_eq!(mover.here(), [""; 0]);
+}
+
+#[test]
+fn a_transfer_that_nobody_wants_cleans_up() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(20));
+    tree.file("/home/me/a", content(20_000_000));
+    let mover = Mover::with(&tree);
+    let from = mover.write("b", content(20_000_000));
+    let told = Arc::new(Progress::default());
+    let there = path("/home/me/b");
+    let up = upload(&mover.files, &from, &there, Clash::Ask, &told);
+    let down = path("/home/me/a");
+    let down = download(&mover.files, &down, mover.here.path(), Clash::Ask, &told);
+    let enough = async {
+        while tree.paths("/home/me").len() < 2 || mover.here().len() < 2 {
+            futures_lite::future::yield_now().await;
+        }
+    };
+    let both = futures_lite::future::zip(up, down);
+    block_on(futures_lite::future::or(
+        async {
+            drop(both.await);
+            panic!("it was not stopped")
+        },
+        enough,
+    ));
+    until("the end", || {
+        tree.paths("/home/me") == ["/home/me/a"] && mover.here() == ["b"]
+    });
+    assert_eq!(mover.guest.server.sign_ins(), 1);
+}
+
+// Many of them.
+
+impl Mover {
+    /// Until the queue looks like this.
+    fn queue(&self, what: &str, is_it: impl Fn(&[Transfer]) -> bool) -> Vec<Transfer> {
+        let changes = self.guest.session.transfers().changes();
+        let (start, mut last) = (Instant::now(), Vec::new());
+        while start.elapsed() < PATIENCE {
+            if let Ok(now) = changes.try_recv() {
+                if is_it(&now) {
+                    return now;
+                }
+                last = now;
+            }
+            std::thread::sleep(ms(5));
+        }
+        panic!("{what} did not come: {last:#?}")
+    }
+
+    fn done(&self) -> Vec<u32> {
+        let is_over = |one: &Transfer| one.state.is_over();
+        let queue = self.queue("the end", |queue| {
+            !queue.is_empty() && queue.iter().all(is_over)
+        });
+        let skipped = queue.iter().map(|one| match one.state {
+            State::Done { skipped } => skipped,
+            _ => panic!("{one:#?}"),
+        });
+        skipped.collect()
+    }
+
+    fn put(&self, names: &[&str], folder: &str) {
+        let from = names.iter().map(|name| self.here.path().join(name));
+        let transfers = self.guest.session.transfers();
+        transfers.upload(from.collect(), &path(folder));
+    }
+
+    fn get(&self, from: &[&str]) {
+        let from = from.iter().map(path).collect();
+        let transfers = self.guest.session.transfers();
+        transfers.download(from, self.here.path());
+    }
+
+    fn below(&self) -> Vec<String> {
+        let (mut found, mut folders) = (Vec::new(), vec![self.here.path().to_owned()]);
+        while let Some(folder) = folders.pop() {
+            for item in fs::read_dir(folder).unwrap() {
+                let path = item.unwrap().path();
+                let name = path.strip_prefix(self.here.path()).unwrap();
+                found.push(name.to_str().unwrap().replace('\\', "/"));
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+fn asks(one: &Transfer) -> bool {
+    matches!(one.state, State::Asks { .. })
+}
+
+fn runs(one: &Transfer) -> bool {
+    matches!(one.state, State::Runs { .. })
+}
+
+#[test]
+fn two_run_and_the_others_wait() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(3));
+    let mover = Mover::with(&tree);
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        mover.write(name, content(3_000_000));
+    }
+    mover.put(&names, "/home/me");
+    let most = std::cell::Cell::new(0);
+    mover.queue("the end", |queue| {
+        most.set(most.get().max(queue.iter().filter(|one| runs(one)).count()));
+        queue.iter().all(|one| one.state.is_over())
+    });
+    assert_eq!(most.get(), 2);
+    assert_eq!(tree.paths("/home/me").len(), 5);
+    // One sign-in, one channel to look, and one for all transfers.
+    assert_eq!(mover.guest.server.sign_ins(), 1);
+}
+
+#[test]
+fn a_question_does_not_hold_the_others() {
+    let tree = Tree::default();
+    for name in ["a", "b", "c"] {
+        tree.file(format!("/home/me/{name}"), "old");
+    }
+    let mover = Mover::with(&tree);
+    for name in ["a", "b", "c", "d"] {
+        mover.write(name, "new");
+    }
+    mover.put(&["a", "b", "c", "d"], "/home/me");
+    let queue = mover.queue("three questions", |queue| {
+        queue.iter().filter(|one| asks(one)).count() == 3 && queue[3].state.is_over()
+    });
+    let transfers = mover.guest.session.transfers();
+    transfers.answer(queue[0].id, Clash::Skip, false);
+    mover.queue("one answer", |queue| queue[0].state.is_over());
+    assert_eq!(tree.read("/home/me/b"), Some(b"old".to_vec()));
+    transfers.answer(queue[1].id, Clash::Replace, true);
+    assert_eq!(mover.done(), [1, 0, 0, 0]);
+    let read = |name| tree.read(format!("/home/me/{name}")).unwrap();
+    assert_eq!(
+        ["a", "b", "c", "d"].map(read),
+        [&b"old"[..], b"new", b"new", b"new"]
+    );
+}
+
+#[test]
+fn a_folder_goes_there_completely() {
+    let tree = Tree::default();
+    tree.file("/home/me/site/old", "stays");
+    let mover = Mover::with(&tree);
+    fs::create_dir_all(mover.here.path().join("site/deep/empty")).unwrap();
+    mover.write("site/index.html", "1");
+    mover.write("site/deep/Отчёт 1.txt", "2");
+    mover.put(&["site"], "/home/me");
+    assert_eq!(mover.done(), [0]);
+    let all = [
+        "/home/me/site",
+        "/home/me/site/deep",
+        "/home/me/site/deep/empty",
+        "/home/me/site/deep/Отчёт 1.txt",
+        "/home/me/site/index.html",
+        "/home/me/site/old",
+    ];
+    assert_eq!(tree.paths("/home/me"), all);
+}
+
+#[test]
+fn a_folder_comes_back_completely() {
+    let tree = Tree::default();
+    tree.file("/srv/site/index.html", "1");
+    tree.file("/srv/site/README", "big");
+    tree.file("/srv/site/readme", "small");
+    tree.folder("/srv/site/deep/empty");
+    tree.file("/data/file", "linked");
+    // Around in a circle.
+    tree.link("/srv/site/deep/up", "/srv");
+    tree.link("/srv/site/file", "/data/file");
+    tree.link("/srv/site/gone", "/nowhere");
+    let mover = Mover::with(&tree);
+    mover.get(&["/srv/site"]);
+    assert_eq!(mover.done(), [2]);
+    let all = [
+        "site",
+        "site/README",
+        "site/deep",
+        "site/deep/empty",
+        "site/file",
+        "site/index.html",
+        "site/readme (2)",
+    ];
+    assert_eq!(mover.below(), all);
+    let both = [mover.read("site/README"), mover.read("site/readme (2)")];
+    assert_eq!(both, ["big", "small"]);
+}
+
+#[test]
+fn one_answer_is_enough_for_a_folder() {
+    let tree = Tree::default();
+    for name in ["a", "b", "c"] {
+        tree.file(format!("/srv/site/{name}"), "new");
+    }
+    let mover = Mover::with(&tree);
+    fs::create_dir(mover.here.path().join("site")).unwrap();
+    for name in ["a", "b", "c"] {
+        mover.write(&format!("site/{name}"), "old");
+    }
+    mover.get(&["/srv/site"]);
+    let transfers = mover.guest.session.transfers();
+    let first = mover.queue("a question", |queue| queue.iter().any(asks));
+    transfers.answer(first[0].id, Clash::Skip, false);
+    let State::Asks { name, .. } = &first[0].state else {
+        unreachable!()
+    };
+    let is_next =
+        |one: &Transfer| matches!(&one.state, State::Asks { name: now, .. } if now != name);
+    let next = mover.queue("the next question", |queue| queue.iter().any(is_next));
+    transfers.answer(next[0].id, Clash::Replace, true);
+    assert_eq!(mover.done(), [1]);
+    let read = |name: &str| mover.read(&format!("site/{name}"));
+    let now = ["a", "b", "c"].map(read);
+    assert_eq!(now.iter().filter(|text| *text == "new").count(), 2);
+}
+
+#[test]
+fn a_lost_connection_only_delays() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(5));
+    let bytes = content(12_000_000);
+    tree.file("/srv/down", bytes.clone());
+    let mover = Mover::with(&tree);
+    mover.write("up", &bytes);
+    mover.put(&["up"], "/home/me");
+    mover.get(&["/srv/down"]);
+    let is_half =
+        |one: &Transfer| matches!(one.state, State::Runs { done, .. } if done > 1_000_000);
+    mover.queue("the middle", |queue| {
+        queue.len() == 2 && queue.iter().all(is_half)
+    });
+    mover.guest.server.hang_up();
+    let waits = |one: &Transfer| one.state == State::Waits;
+    mover.queue("the wait", |queue| queue.iter().all(waits));
+    mover.guest.session.reconnect();
+    let password = Secret::from("right".to_owned());
+    until("a question", || {
+        matches!(mover.guest.status.try_recv(), Ok(Status::Asks(_)))
+    });
+    mover.guest.session.answer(rmote_core::Answer::Secret {
+        secret: password,
+        remember: false,
+    });
+    assert_eq!(mover.done(), [0, 0]);
+    assert!(tree.read("/home/me/up") == Some(bytes.clone()));
+    assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
+    until("order", || {
+        tree.paths("/home/me") == ["/home/me/up"] && mover.here() == ["down", "up"]
+    });
+}
+
+#[test]
+fn a_cancelled_one_leaves_nothing_and_can_begin_again() {
+    let tree = Tree::default();
+    tree.quirk(|quirks| quirks.pause = ms(5));
+    let mover = Mover::with(&tree);
+    mover.write("a", content(8_000_000));
+    mover.put(&["a"], "/home/me");
+    let queue = mover.queue("the start", |queue| {
+        queue.iter().any(runs) && !tree.paths("/home/me").is_empty()
+    });
+    let transfers = mover.guest.session.transfers();
+    transfers.cancel(queue[0].id);
+    mover.queue("the end", |queue| queue[0].state == State::Cancelled);
+    until("order", || tree.paths("/home/me").is_empty());
+    transfers.again(queue[0].id);
+    assert_eq!(mover.done(), [0]);
+    transfers.clear_ended();
+    mover.queue("nothing", |queue| queue.is_empty());
+}
+
+#[test]
+fn a_failure_concerns_nobody_else() {
+    let tree = Tree::default();
+    tree.file("/srv/site/open", "1");
+    tree.file("/srv/site/secret", "2");
+    tree.set_mode("/srv/site/secret", 0);
+    tree.file("/srv/other", "3");
+    let mover = Mover::with(&tree);
+    mover.get(&["/srv/site", "/srv/other"]);
+    let queue = mover.queue("both", |queue| {
+        queue.len() == 2 && queue.iter().all(|one| one.state.is_over())
+    });
+    let reason = "secret: The server does not permit it".to_owned();
+    assert_eq!(queue[0].state, State::Failed(reason));
+    assert_eq!(queue[1].state, State::Done { skipped: 0 });
+    // Goes on where it was, and does not ask about its own files.
+    tree.set_mode("/srv/site/secret", 0o644);
+    mover.guest.session.transfers().again(queue[0].id);
+    assert_eq!(mover.done(), [0, 0]);
+    assert_eq!(mover.read("site/secret"), "2");
+}
+
+#[test]
+fn a_file_is_no_folder() {
+    let tree = Tree::default();
+    tree.file("/home/me/site", "a file");
+    let mover = Mover::with(&tree);
+    fs::create_dir(mover.here.path().join("site")).unwrap();
+    mover.write("site/a", "1");
+    mover.put(&["site"], "/home/me");
+    let queue = mover.queue("the end", |queue| {
+        queue.iter().any(|one| one.state.is_over())
+    });
+    let reason = "site: There is a file with the name of a folder".to_owned();
+    assert_eq!(queue[0].state, State::Failed(reason));
+}
+
+#[test]
+fn the_end_of_the_session_leaves_nothing_half_finished() {
+    for is_asked in [true, false] {
+        let tree = Tree::default();
+        tree.quirk(|quirks| quirks.pause = ms(5));
+        tree.file("/srv/b", content(8_000_000));
+        let mover = Mover::with(&tree);
+        mover.write("a", content(8_000_000));
+        mover.put(&["a"], "/home/me");
+        mover.get(&["/srv/b"]);
+        mover.queue("the start", |queue| {
+            queue.iter().filter(|one| runs(one)).count() == 2
+                && !tree.paths("/home/me").is_empty()
+                && mover.here().len() == 2
+        });
+        if is_asked {
+            block_on(mover.guest.session.transfers().stop());
+            assert_eq!(tree.paths("/home/me"), [""; 0]);
+            assert_eq!(mover.here(), ["a"]);
+            continue;
+        }
+        let Mover { guest, here, .. } = mover;
+        drop(guest.session);
+        until("order", || {
+            tree.paths("/home/me").is_empty() && fs::read_dir(here.path()).unwrap().count() == 1
+        });
+    }
+}
+
+#[test]
+fn the_terminal_stays_quick_meanwhile() {
+    let tree = Tree::default();
+    tree.file("/srv/big", vec![7; 200_000_000]);
+    let mover = Mover::with(&tree);
+    let (shell, said) = block_on(mover.guest.session.shell(80, 24)).unwrap();
+    mover.get(&["/srv/big"]);
+    mover.queue("the start", |queue| queue.iter().any(runs));
+    while said.try_recv().is_ok() {}
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        let start = Instant::now();
+        shell.write(b"x".to_vec()).unwrap();
+        block_on(said.recv()).unwrap();
+        times.push(start.elapsed());
+    }
+    let queue = mover.queue("a look", |_| true);
+    assert!(queue.iter().any(runs), "it was over too early");
+    times.sort();
+    assert!(times[7] < ms(100), "{times:?}");
 }

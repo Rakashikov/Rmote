@@ -46,7 +46,7 @@ thiserror = "2.0.21"
 keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
 # The network of SSH: one thread for all servers.
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "fs", "io-util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # How many cells a letter takes. The same version as in alacritty_terminal.

@@ -12,6 +12,8 @@ mod session;
 mod shell;
 mod sign_in;
 mod store;
+mod transfer;
+mod transfers;
 mod vault;
 
 pub use address::{Address, AddressError};
@@ -23,4 +25,6 @@ pub use secret::Secret;
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Status, Times};
 pub use shell::{Error, Program, Said, Shell, programs};
 pub use store::{Store, StoreError, Stored};
+pub use transfer::{Clash, Clashing, Outcome, Progress, Side, download, upload};
+pub use transfers::{Direction, State, Transfer, Transfers};
 pub use vault::{Entry, Vault};

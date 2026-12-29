@@ -43,8 +43,8 @@ struct Node {
 #[derive(Clone, Default)]
 pub struct Quirks {
     pub no_posix_rename: bool,
-    /// Nothing gets this name.
-    pub refuses_name: Option<Vec<u8>>,
+    /// Nothing gets this name that comes from a temporary one with new content.
+    pub refuses_new: Option<Vec<u8>>,
     /// Bytes until the disk is full.
     pub room: Option<usize>,
     /// Files end here, whatever their size says.
@@ -257,8 +257,8 @@ impl Inner {
         self.node(&from)?;
         self.may_change(&from)?;
         self.may_change(&to)?;
-        if self.quirks.refuses_name.as_ref() == Some(&to) || (!over && self.nodes.contains_key(&to))
-        {
+        let is_new = from.ends_with(b"-part") && self.quirks.refuses_new.as_ref() == Some(&to);
+        if is_new || (!over && self.nodes.contains_key(&to)) {
             return Err(StatusCode::Failure);
         }
         let start = below(&from);

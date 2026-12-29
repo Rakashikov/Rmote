@@ -100,7 +100,7 @@ pub struct Inside {
 /// stops the work when it is dropped.
 #[derive(Clone)]
 pub struct Files {
-    sftp: Arc<SftpSession>,
+    pub(crate) sftp: Arc<SftpSession>,
 }
 
 impl Files {
@@ -258,7 +258,7 @@ impl Inside {
 }
 
 /// On the thread of the network, wherever somebody waits for it.
-async fn on_net<T: Send + 'static>(
+pub(crate) async fn on_net<T: Send + 'static>(
     work: impl Future<Output = Result<T, FileError>> + Send + 'static,
 ) -> Result<T, FileError> {
     let mut running = Aborted(net().ok_or(FileError::Lost)?.spawn(work));
@@ -285,7 +285,7 @@ async fn at_once<T: Send + 'static>(
     }
 }
 
-fn kind(item: &FileAttributes) -> Kind {
+pub(crate) fn kind(item: &FileAttributes) -> Kind {
     match item.file_type() {
         FileType::Dir => Kind::Folder,
         FileType::File => Kind::File,
@@ -294,7 +294,7 @@ fn kind(item: &FileAttributes) -> Kind {
     }
 }
 
-async fn is_there(sftp: &SftpSession, path: &RemotePath) -> Result<bool, FileError> {
+pub(crate) async fn is_there(sftp: &SftpSession, path: &RemotePath) -> Result<bool, FileError> {
     match sftp
         .symlink_metadata(path.as_bytes())
         .await
@@ -306,7 +306,7 @@ async fn is_there(sftp: &SftpSession, path: &RemotePath) -> Result<bool, FileErr
     }
 }
 
-async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileError> {
+pub(crate) async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileError> {
     match sftp
         .create_dir(path.as_bytes())
         .await
@@ -319,7 +319,7 @@ async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileEr
 }
 
 /// In the order of the server. A name with `/` would lead somewhere else.
-async fn items(sftp: &SftpSession, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
+pub(crate) async fn items(sftp: &SftpSession, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
     let entries = sftp.read_dir(folder.as_bytes()).await?;
     let items = entries.map(|entry| {
         let about = entry.metadata();
