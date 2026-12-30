@@ -36,6 +36,11 @@ impl Screen {
         u16::try_from(self.term.grid().cursor.point.line.0).unwrap_or(0)
     }
 
+    /// How many rows it has.
+    pub fn lines(&self) -> u16 {
+        self.size.lines
+    }
+
     /// Returns how many lines are new here. A screen that has shown nothing yet has missed nothing.
     pub fn come_back(&mut self, back: &Back) -> usize {
         self.show_held_back();

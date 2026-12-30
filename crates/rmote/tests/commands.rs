@@ -311,7 +311,7 @@ async fn clearing_asks_and_empties_every_file(cx: &mut TestAppContext) {
     window.let_time_pass(cx);
     window.click("Terminal", cx);
     window.let_time_pass(cx);
-    window.scrolls("letters", 260., cx);
+    window.scrolls("letters", 340., cx);
     let count = |cx: &mut TestAppContext| {
         let counted = cx.update(|cx| rmote::remembering::count(cx));
         cx.foreground_executor().block_test(counted)

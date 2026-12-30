@@ -417,6 +417,13 @@ impl SettingsView {
                 controls::segments("completes", completes),
                 cx,
             ),
+            toggle(
+                "Keep my session when the connection breaks",
+                "Needs tmux on the server. Programs go on until you end them",
+                choices.keeps,
+                |choices, is_on| choices.keeps = is_on,
+                cx,
+            ),
             controls::setting(
                 "Open links and paths",
                 "So that a usual click stays with the program",

@@ -61,6 +61,9 @@ pub struct SshOptions {
     pub shows_files: bool,
     /// The files go where the terminal goes.
     pub follows_folder: bool,
+    /// Terminals outlive the connection. `None` is what the settings of RMote say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<bool>,
 }
 
 impl Default for SshOptions {
@@ -71,6 +74,7 @@ impl Default for SshOptions {
             stays_open: false,
             shows_files: true,
             follows_folder: false,
+            keeps: None,
         }
     }
 }

@@ -185,6 +185,10 @@ pub(crate) async fn open(
             if !is_back && hold.comes_back {
                 let _ = output.try_send(Said::Anew);
             }
+            if !is_back && hold.above > 0 {
+                // Its empty rows go over those that are taken, and change nothing in them.
+                let _ = output.try_send(Said::Bytes(b"\x1b[H".to_vec()));
+            }
             let (orders, ordered) = mpsc::unbounded_channel();
             let (is_needed, needed) = watch::channel(());
             let (wants, wanted) = mpsc::unbounded_channel();

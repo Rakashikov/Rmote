@@ -29,6 +29,8 @@ pub struct Place {
     pub tabs: Vec<TabPlace>,
     /// Those tabs that have several, by their place among all.
     pub splits: BTreeMap<usize, SplitPlace>,
+    /// The sessions on servers in which those of `tabs` go on.
+    pub kept: BTreeMap<usize, String>,
     pub active: usize,
 }
 
@@ -52,6 +54,9 @@ pub struct SplitPlace {
     /// A pane is its place in `panes` there.
     pub tree: Tree,
     pub active: usize,
+    /// The same for `panes`.
+    #[serde(default)]
+    pub kept: BTreeMap<usize, String>,
 }
 
 impl SplitPlace {

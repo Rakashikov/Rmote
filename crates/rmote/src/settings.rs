@@ -30,6 +30,8 @@ pub struct Choices {
     pub greets: bool,
     /// Shells tell where their commands begin and how they end.
     pub marks: bool,
+    /// Terminals on servers outlive the connection.
+    pub keeps: bool,
     /// The commands of each server are written down on this computer.
     pub remembers: bool,
     /// What a command line may go on with stands after the cursor.
@@ -63,6 +65,7 @@ impl Default for Choices {
             asks_before_closing: false,
             greets: true,
             marks: true,
+            keeps: false,
             remembers: true,
             suggests: true,
             completes: Completes::AfterPause,

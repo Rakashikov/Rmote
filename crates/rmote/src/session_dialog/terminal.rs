@@ -143,6 +143,25 @@ impl SessionForm {
                 cx,
             ));
         }
+        rows.push(
+            controls::setting(
+                "Keep my session when the connection breaks",
+                "Needs tmux on the server. Programs go on until you end them",
+                Self::choose(
+                    "keeps",
+                    [
+                        (None, "Like Settings"),
+                        (Some(true), "On"),
+                        (Some(false), "Off"),
+                    ],
+                    ssh.keeps,
+                    |this, keeps| this.draft.options.ssh.keeps = keeps,
+                    cx,
+                ),
+                cx,
+            )
+            .into_any_element(),
+        );
         rows.push(Self::switch(
             "shows files",
             "Show the files of the server",

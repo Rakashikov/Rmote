@@ -8,9 +8,9 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Error, FileError, Files, Health, Helper, Host, Offer, Question,
-    RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status,
-    Transfer, Transfers,
+    Address, Answer, Direction, Error, FileError, Files, Health, Helper, Hold, Host, KeptSession,
+    Offer, Question, RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions,
+    Start, State, Status, Transfer, Transfers,
 };
 use rmote_terminal::Size;
 
@@ -184,6 +184,28 @@ impl Connection {
     pub(crate) fn helper(&self) -> impl Future<Output = Option<Helper>> + Send + use<> {
         let helper = self.session.as_ref().map(rmote_core::Session::helper);
         async move { helper?.await }
+    }
+
+    /// What RMote has left there.
+    pub(crate) fn left(&self) -> impl Future<Output = Vec<KeptSession>> + Send + use<> {
+        let left = self.session.as_ref().map(Session::kept);
+        async move {
+            match left {
+                Some(left) => left.await,
+                None => Vec::new(),
+            }
+        }
+    }
+
+    /// Ends one of those, with its programs.
+    pub(crate) fn end_kept(&self, word: &str) -> impl Future<Output = bool> + Send + use<> {
+        let ended = self.session.as_ref().map(|session| session.end_kept(word));
+        async move {
+            match ended {
+                Some(ended) => ended.await,
+                None => false,
+            }
+        }
     }
 
     pub fn is_asleep(&self) -> bool {
@@ -385,6 +407,7 @@ impl Connection {
         size: Size,
         kind: &str,
         folder: Option<&RemotePath>,
+        hold: Option<Hold>,
     ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
     {
         // A command of the server would not belong into another folder.
@@ -393,6 +416,7 @@ impl Connection {
             kind: kind.to_owned(),
             stays_open: go.is_some() || self.options.stays_open,
             command: go.or_else(|| self.options.command.clone()),
+            hold,
             ..Start::new(size.columns, size.lines)
         };
         let shell = self.session.as_ref().map(|it| it.shell(start));

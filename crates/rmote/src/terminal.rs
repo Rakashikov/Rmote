@@ -9,16 +9,16 @@ use std::{
 use async_channel::{Receiver, RecvError, Sender};
 use futures_lite::future::{or, pending};
 use gpui_kit::{
-    App, AppContext as _, BackgroundExecutor, Context, Entity, EventEmitter, SharedString,
-    Subscription, Task,
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter,
+    SharedString, Subscription, Task, WeakEntity,
 };
 use rmote_core::{
-    Done, Error, Health, Helper, Program, RemotePath, Said, Scheme, Seen, Shell, ShellKind,
-    TerminalOptions, hook_here, may_be_kept, new_word,
+    Done, Error, Health, Helper, Hold, Picture, Program, RemotePath, Said, Scheme, Seen, Shell,
+    ShellKind, TerminalOptions, hook_here, may_be_kept, new_word,
 };
 use rmote_terminal::{
-    Block, FairMutex, Key, Line, Link, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot, Spot,
-    paste, press,
+    Back, Block, FairMutex, Key, Line, Link, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot,
+    Spot, paste, press,
 };
 
 use crate::{
@@ -71,6 +71,10 @@ pub enum TerminalEvent {
     Advice(SharedString),
     /// A command of the shell is over.
     Finished(Finished),
+    /// It is again where it was, with so many lines that came meanwhile.
+    Back(usize),
+    /// It was to outlive the connection, but it will not.
+    NotKept(SharedString),
 }
 
 /// A command that is over.
@@ -96,6 +100,11 @@ struct News {
     folder: Option<(String, Vec<u8>)>,
     trouble: Option<String>,
     ended: Option<State>,
+    /// How many lines are new after a return.
+    back: Option<usize>,
+    not_kept: Option<String>,
+    /// Somebody else has its session now, which lives on.
+    is_taken: bool,
     finished: Vec<Finished>,
 }
 
@@ -114,6 +123,31 @@ const CALM: &[u8] =
     b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\
 \x1b[?1l\x1b>\x1b[?25h\x1b7\x1b[?6l\x1b[r\x1b8\x1b[4l\x1b[?7h\x1b(B\x0f\x1b[0m\
 \x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07";
+
+const TAKEN: &str =
+    "\r\n\x1b[2mThis session goes on in another window or on another computer.\x1b[0m\r\n";
+const GONE: &str = "\x1b[2mThe session from before is gone. This is a new one.\x1b[0m";
+
+/// The same for the one who draws.
+fn back(picture: Picture) -> Back {
+    let Picture {
+        lines,
+        rows,
+        full,
+        cursor,
+        modes,
+    } = picture;
+    Back {
+        lines,
+        rows,
+        full,
+        cursor,
+        modes,
+    }
+}
+
+/// A shell that is on its way, and what it says.
+type Starting = Task<Result<(Shell, Receiver<Said>), Error>>;
 
 pub struct Terminal {
     source: Source,
@@ -142,6 +176,10 @@ pub struct Terminal {
     typed: Arc<Mutex<Typed>>,
     /// By which the marks of this shell are known.
     word: Option<String>,
+    /// The word of its session on the server, if that outlives the connection.
+    kept: Option<String>,
+    /// That one ends together with this terminal.
+    ends: bool,
     /// To whoever reads what the shell says.
     asks: Option<Sender<Ask>>,
     state: State,
@@ -187,6 +225,8 @@ impl Terminal {
             shell: None,
             waiting: Vec::new(),
             word: None,
+            kept: None,
+            ends: false,
             typed: Arc::default(),
             asks: None,
             state,
@@ -219,6 +259,56 @@ impl Terminal {
     /// Before it has begun.
     pub fn begin_in(&mut self, folder: RemotePath) {
         self.folder = Some(folder);
+    }
+
+    /// Before it has begun: goes on with a session that is on the server.
+    pub fn come_back_to(&mut self, word: String) {
+        self.kept = Some(word);
+        self.is_greeted = true;
+    }
+
+    /// The session that will stay on the server without this terminal.
+    pub fn kept(&self) -> Option<&str> {
+        self.kept.as_deref().filter(|_| !self.ends)
+    }
+
+    /// Whether the session ends when this terminal is closed.
+    pub(crate) fn set_ends(&mut self, ends: bool) {
+        self.ends = ends;
+    }
+
+    /// The one that ends with it.
+    pub(crate) fn ending(&self) -> Option<&str> {
+        self.kept.as_deref().filter(|_| self.ends)
+    }
+
+    /// Nothing was done here yet.
+    pub(crate) fn is_new(&self) -> bool {
+        let typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shell.is_some() && !typed.is_used() && self.last_block().is_none()
+    }
+
+    /// Leaves its own session for another one, and says which it was.
+    pub(crate) fn switch_to(&mut self, word: String, cx: &mut Context<Self>) -> Option<String> {
+        (self.running, self.shell, self.asks) = (None, None, None);
+        self.stop_pasting();
+        self.waiting.clear();
+        let before = self.kept.replace(word);
+        self.is_greeted = true;
+        self.word = None;
+        self.screen.lock().feed(b"\x1bc\x1b[3J");
+        self.begin(cx);
+        before
+    }
+
+    fn keeps(&self, cx: &App) -> bool {
+        match &self.source {
+            Source::Program(_) => false,
+            Source::Server(connection) => {
+                let own = connection.read(cx).options().keeps;
+                self.kept.is_some() || own.unwrap_or(settings::get(cx).keeps)
+            }
+        }
     }
 
     fn dress(&self, cx: &App) {
@@ -603,10 +693,18 @@ impl Terminal {
     fn run(&mut self, size: Size, cx: &mut Context<Self>) -> Task<()> {
         let welcome = self.welcome.take();
         let is_server = matches!(self.source, Source::Server(_));
-        let word = new_word();
-        if let Some(word) = &word {
+        let comes_back = self.kept.is_some();
+        let word = self.kept.clone().or_else(new_word);
+        // This screen may have heard it before the connection was lost.
+        if let Some(word) = word.as_ref().filter(|_| !comes_back || self.word != word) {
             self.screen.lock().listen_for(word.clone());
         }
+        let hold = word.clone().filter(|_| self.keeps(cx)).map(|word| Hold {
+            word,
+            comes_back,
+            // The line that says so if it is gone.
+            above: 1,
+        });
         let typed = Arc::<Mutex<Typed>>::default();
         self.typed = typed.clone();
         self.word.clone_from(&word);
@@ -627,17 +725,42 @@ impl Terminal {
         let starting = match self.source.clone() {
             Source::Program(program) => {
                 let word = word.clone().filter(|_| marks);
-                cx.background_executor().spawn(async move {
+                Some(cx.background_executor().spawn(async move {
                     Shell::start(&program, size.columns, size.lines, word.as_deref())
-                })
+                }))
             }
-            Source::Server(connection) => cx.background_executor().spawn(
-                connection
-                    .read(cx)
-                    .shell(size, &self.options.kind, self.folder.as_ref()),
-            ),
+            // It has to know what stands above it, so the greeting comes first.
+            Source::Server(_) if hold.is_some() => None,
+            Source::Server(_) => self.ask_for_shell(size, None, cx),
         };
         cx.spawn(async move |this, cx| {
+            let mut seen = None;
+            let mut welcome = welcome;
+            if hold.is_some()
+                && let Some(welcome) = welcome.take()
+            {
+                seen = greet(&this, welcome, cx).await;
+            }
+            let is_kept = hold.is_some();
+            let starting = match starting {
+                Some(starting) => Some(starting),
+                None => this
+                    .update(cx, |this, cx| {
+                        let hold = hold.map(|hold| Hold {
+                            above: match comes_back {
+                                true => hold.above,
+                                false => this.screen.lock().row(),
+                            },
+                            ..hold
+                        });
+                        this.ask_for_shell(size, hold, cx)
+                    })
+                    .ok()
+                    .flatten(),
+            };
+            let Some(starting) = starting else {
+                return;
+            };
             let (shell, said) = match starting.await {
                 Ok(started) => started,
                 Err(Error::Lost) => {
@@ -652,18 +775,9 @@ impl Terminal {
                     return;
                 }
             };
-            let mut seen = None;
-            if let Some((mut facts, looking)) = welcome {
+            if let Some(welcome) = welcome {
                 // What the shell says meanwhile waits in its line.
-                facts.health = looking.await;
-                seen = facts.health.as_ref().map(Health::seen);
-                let greeted = this.update(cx, |this, _| {
-                    let words = greeting(&facts, this.size());
-                    this.screen.lock().feed(&words);
-                });
-                if greeted.is_err() {
-                    return;
-                }
+                seen = greet(&this, welcome, cx).await;
             }
             if is_server {
                 let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Arrived(seen)));
@@ -687,12 +801,20 @@ impl Terminal {
                 news: news.clone(),
                 wake,
                 timers: cx.background_executor().clone(),
-                hooking: Hooking::new(word.unwrap_or_default()),
+                hooking: Hooking::new(word.clone().unwrap_or_default()),
+                word: word.clone(),
+                waits: is_kept && comes_back,
+                kind: None,
+                is_kept,
                 typed,
                 asked,
             };
             let reading = cx.background_executor().spawn(reader.read());
-            if this.update(cx, |this, _| this.adopt(shell, size)).is_err() {
+            let adopted = this.update(cx, |this, _| {
+                this.kept = word.filter(|_| is_kept);
+                this.adopt(shell, size);
+            });
+            if adopted.is_err() {
                 return;
             }
             while woken.recv().await.is_ok() {
@@ -704,6 +826,15 @@ impl Terminal {
             }
             reading.await;
         })
+    }
+
+    fn ask_for_shell(&self, size: Size, hold: Option<Hold>, cx: &App) -> Option<Starting> {
+        let Source::Server(connection) = &self.source else {
+            return None;
+        };
+        let (kind, folder) = (&self.options.kind, self.folder.as_ref());
+        let shell = connection.read(cx).shell(size, kind, folder, hold);
+        Some(cx.background_executor().spawn(shell))
     }
 
     fn adopt(&mut self, shell: Arc<Shell>, started_with: Size) {
@@ -738,7 +869,17 @@ impl Terminal {
         if let Some(why) = news.trouble {
             cx.emit(TerminalEvent::Trouble(why.into()));
         }
+        if let Some(why) = news.not_kept {
+            self.kept = None;
+            cx.emit(TerminalEvent::NotKept(why.into()));
+        }
+        if let Some(lines) = news.back {
+            cx.emit(TerminalEvent::Back(lines));
+        }
         if let Some(state) = news.ended {
+            if state != State::Lost && !news.is_taken {
+                self.kept = None;
+            }
             self.end(state, cx);
         }
         cx.notify();
@@ -750,8 +891,12 @@ impl Terminal {
             let mut screen = self.screen.lock();
             // It may have ended in the middle of a picture. Its last words often say why.
             screen.show_held_back();
-            screen.feed(CALM);
-            if self.state == State::Lost {
+            // One that is kept will be the same again.
+            let stays = self.state == State::Lost && self.kept.is_some();
+            if !stays {
+                screen.feed(CALM);
+            }
+            if self.state == State::Lost && !stays {
                 // The next shell begins below.
                 screen.feed(b"\r\n");
             }
@@ -763,6 +908,20 @@ impl Terminal {
         cx.notify();
         self.go_on(cx);
     }
+}
+
+/// What stands on the screen before the shell, and how the server is.
+async fn greet(
+    this: &WeakEntity<Terminal>,
+    (mut facts, looking): (Facts, Task<Option<Health>>),
+    cx: &mut AsyncApp,
+) -> Option<Seen> {
+    facts.health = looking.await;
+    let _ = this.update(cx, |this, _| {
+        let words = greeting(&facts, this.size());
+        this.screen.lock().feed(&words);
+    });
+    facts.health.as_ref().map(Health::seen)
 }
 
 /// Nobody else writes in between, so what was noted is what the shell gets.
@@ -798,6 +957,14 @@ struct Reader {
     wake: Sender<()>,
     timers: BackgroundExecutor,
     hooking: Hooking,
+    /// By which the marks of the shell are known.
+    word: Option<String>,
+    /// Nobody knows yet whether its session is there still.
+    waits: bool,
+    /// Which shell it is, as soon as the server has told.
+    kind: Option<ShellKind>,
+    /// tmux stands in between, and answers what programs ask of a terminal.
+    is_kept: bool,
     typed: Arc<Mutex<Typed>>,
     asked: Receiver<Ask>,
 }
@@ -854,13 +1021,36 @@ impl Reader {
                 self.news().ended = Some(State::Lost);
                 None
             }
-            // Only a session that is kept says these, and none is kept yet.
-            Next::Said(Ok(Said::Taken | Said::Anew | Said::Back(_) | Said::NotKept(_))) => {
+            Next::Said(Ok(Said::Taken)) => {
+                self.show(CALM);
+                self.show(TAKEN.as_bytes());
+                let mut news = self.news();
+                (news.ended, news.is_taken) = (Some(State::Ended { code: None }), true);
+                None
+            }
+            Next::Said(Ok(Said::Anew)) => {
+                self.waits = false;
+                self.begin_anew();
+                self.hooking.knows(self.kind, Instant::now());
+                Some(Vec::new())
+            }
+            Next::Said(Ok(Said::Back(picture))) => {
+                // Its shell has got its hidden line long ago.
+                self.waits = false;
+                self.hooking.knows(None, Instant::now());
+                let lines = self.screen.lock().come_back(&back(*picture));
+                self.news().back = Some(lines);
+                Some(Vec::new())
+            }
+            Next::Said(Ok(Said::NotKept(why))) => {
+                self.is_kept = false;
+                self.news().not_kept = Some(why);
                 Some(Vec::new())
             }
             Next::Said(Err(_)) => None,
             Next::Asked(asked) => {
                 match asked {
+                    Ok(Ask::Kind(kind)) if self.waits => self.kind = kind,
                     Ok(Ask::Kind(kind)) => self.hooking.knows(kind, Instant::now()),
                     Ok(Ask::HookHere) => self.hooking.here(Instant::now()),
                     Err(_) => {}
@@ -868,6 +1058,18 @@ impl Reader {
                 Some(Vec::new())
             }
             Next::Time => Some(self.look()),
+        }
+    }
+
+    /// What was on the screen goes up, and the first line says why.
+    fn begin_anew(&self) {
+        let mut screen = self.screen.lock();
+        screen.feed(CALM);
+        let lines = screen.lines();
+        let up = "\n".repeat(lines.into());
+        screen.feed(format!("\x1b[{lines};1H{up}\x1b[H{GONE}").as_bytes());
+        if let Some(word) = &self.word {
+            screen.listen_for(word.clone());
         }
     }
 
@@ -923,7 +1125,7 @@ impl Reader {
         for event in events {
             match event {
                 ScreenEvent::Reply(bytes) => {
-                    if let Some(shell) = self.shell.upgrade() {
+                    if let Some(shell) = self.shell.upgrade().filter(|_| !self.is_kept) {
                         let _ = shell.write(bytes);
                     }
                 }

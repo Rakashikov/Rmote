@@ -17,7 +17,7 @@ use gpui_kit::{
     relative,
 };
 
-use super::{End, Pane, Workspace};
+use super::{End, Pane, Workspace, keeping::end_session};
 use crate::{
     actions::{
         ClosePane, PaneDown, PaneLeft, PaneRight, PaneUp, SplitDown, SplitDownWith, SplitRight,
@@ -133,15 +133,28 @@ impl Tab {
 }
 
 /// What opens a tab again: its active pane, and all of them when there are several.
-pub(super) type WholeTab = (TabPlace, Option<SplitPlace>);
+/// The second is the session in which the active one goes on.
+pub(super) type WholeTab = (TabPlace, Option<String>, Option<SplitPlace>);
 
 pub(super) fn whole_tabs(
     tabs: Vec<TabPlace>,
     splits: &BTreeMap<usize, SplitPlace>,
+    kept: &BTreeMap<usize, String>,
 ) -> Vec<WholeTab> {
     let split = |ix: usize| splits.get(&ix).filter(|split| split.is_sound()).cloned();
     let tabs = tabs.into_iter().enumerate();
-    tabs.map(|(ix, tab)| (tab, split(ix))).collect()
+    tabs.map(|(ix, tab)| (tab, kept.get(&ix).cloned(), split(ix)))
+        .collect()
+}
+
+/// In which sessions they go on, by their place among them.
+pub(super) fn kept_by<'a>(
+    panes: impl Iterator<Item = &'a Pane>,
+    cx: &App,
+) -> BTreeMap<usize, String> {
+    let words = panes.map(|pane| pane.terminal.read(cx).kept().map(str::to_owned));
+    let words = words.enumerate();
+    words.filter_map(|(ix, word)| Some((ix, word?))).collect()
 }
 
 impl Pane {
@@ -272,7 +285,8 @@ impl Workspace {
     }
 
     pub(super) fn whole_place_of(&self, tab: &Tab, cx: &App) -> WholeTab {
-        (self.place_of(tab, cx), self.split_of(tab, cx))
+        let kept = tab.terminal.read(cx).kept().map(str::to_owned);
+        (self.place_of(tab, cx), kept, self.split_of(tab, cx))
     }
 
     fn split_of(&self, tab: &Tab, cx: &App) -> Option<SplitPlace> {
@@ -281,6 +295,7 @@ impl Workspace {
             panes: tab.panes.iter().map(|one| self.place_of(one, cx)).collect(),
             tree: tab.tree.renamed(&index),
             active: tab.active,
+            kept: kept_by(tab.panes.iter(), cx),
         })
     }
 
@@ -293,20 +308,24 @@ impl Workspace {
     /// A tab from before. Its servers wait for a click.
     pub(super) fn reopen(
         &mut self,
-        (tab, split): WholeTab,
+        (tab, kept, split): WholeTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(split) = split else {
             if let Some((source, system)) = self.source_of(tab, true, cx) {
                 self.add_tab(source, system, window, cx);
+                if let Some((tab, kept)) = self.tabs.last().zip(kept) {
+                    let terminal = tab.terminal.clone();
+                    terminal.update(cx, |terminal, _| terminal.come_back_to(kept));
+                }
             }
             return;
         };
         // Panes on one server have one connection.
         let mut known: Vec<(TabPlace, Source)> = Vec::new();
         let mut panes = Vec::new();
-        for place in split.panes {
+        for (ix, place) in split.panes.into_iter().enumerate() {
             let one = known.iter().find(|(other, _)| *other == place);
             let source = match one {
                 Some((_, source @ Source::Server(_))) => Some((source.clone(), None)),
@@ -314,7 +333,12 @@ impl Workspace {
             };
             panes.push(source.map(|(source, system)| {
                 known.push((place, source.clone()));
-                self.new_pane(source, system, window, cx)
+                let pane = self.new_pane(source, system, window, cx);
+                if let Some(kept) = split.kept.get(&ix).cloned() {
+                    pane.terminal
+                        .update(cx, |terminal, _| terminal.come_back_to(kept));
+                }
+                pane
             }));
         }
         // A server that is no longer in the list has none. Its number is one that no pane has.
@@ -362,7 +386,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.may_end(End::Pane(terminal.clone()), window, cx) {
+        let end = End::Pane(terminal.clone());
+        if self.may_leave(&end, window, cx) && self.may_end(end, window, cx) {
             self.close_pane_now(&terminal, window, cx);
         }
     }
@@ -393,7 +418,8 @@ impl Workspace {
             Some(active)
         };
         tab.active = 0;
-        tab.panes.remove(gone);
+        let pane = tab.panes.remove(gone);
+        end_session(&pane, cx);
         tab.active = next.and_then(|id| tab.index(id)).unwrap_or_default();
         tab.is_whole = false;
         self.follow_together(window, cx);

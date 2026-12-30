@@ -69,12 +69,13 @@ use crate::{
 };
 
 mod commands;
+mod keeping;
 mod panes;
 mod together;
 
 use together::Together;
 
-use panes::{Tab, WholeTab, whole_tabs};
+use panes::{Tab, WholeTab, kept_by, whole_tabs};
 
 pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
@@ -138,6 +139,7 @@ pub struct Workspace {
     active: usize,
     next_pane: u64,
     together: Together,
+    keeping: keeping::Keeping,
     effects: Entity<Effects>,
     intro: Entity<Intro>,
     /// The start page comes into sight.
@@ -409,6 +411,7 @@ impl Workspace {
             active: 0,
             next_pane: 0,
             together: Together::default(),
+            keeping: keeping::Keeping::default(),
             effects: Effects::install(cx),
             intro: cx.new(|_| Intro::new()),
             arriving: Entrance::default(),
@@ -424,7 +427,7 @@ impl Workspace {
         if settings::get(cx).reopens {
             this.restore(place, window, cx);
         } else {
-            this.closed = whole_tabs(place.tabs, &place.splits);
+            this.closed = whole_tabs(place.tabs, &place.splits, &place.kept);
         }
         motion::touch(cx);
         this.focus_active(window, cx);
@@ -434,7 +437,7 @@ impl Workspace {
     /// Servers wait for a click: nothing goes out by itself.
     fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let mut active = 0;
-        let tabs = whole_tabs(place.tabs, &place.splits);
+        let tabs = whole_tabs(place.tabs, &place.splits, &place.kept);
         for (ix, tab) in tabs.into_iter().enumerate() {
             let before = self.tabs.len();
             self.reopen(tab, window, cx);
@@ -504,6 +507,7 @@ impl Workspace {
             closed_folders: self.sidebar.read(cx).closed().clone(),
             tabs: self.tabs.iter().map(|tab| self.place_of(tab, cx)).collect(),
             splits: self.splits(cx),
+            kept: kept_by(self.tabs.iter().map(|tab| &**tab), cx),
             active: self.active,
         }
     }
@@ -885,7 +889,8 @@ impl Workspace {
         if !one.is_lost() || !self.lost.insert(id) {
             return;
         }
-        let host = one.host().and_then(|id| self.host(id, cx));
+        let broken = one.host();
+        let host = broken.and_then(|id| self.host(id, cx));
         let wants = host.is_some_and(|host| host.options.bookmark.tells_of_loss);
         let tab = self.tabs.get(self.active).filter(|_| !self.is_start);
         let in_sight = tab.is_some_and(|tab| {
@@ -896,6 +901,7 @@ impl Workspace {
             let text = format!("{}: connection lost", one.name());
             window.push_notification(Notification::warning(text).autohide(false), cx);
         }
+        self.keeping.broken.extend(broken);
         effects::play(Cue::Lost, cx);
     }
 
@@ -1389,6 +1395,7 @@ impl Workspace {
                         this.greet(connection, cx);
                         this.withdraw(connection, window, cx);
                         this.tell_of_loss(connection, window, cx);
+                        this.look_for_sessions(connection, window, cx);
                         this.ask(window, cx);
                         this.share_the_vault(cx);
                     },
@@ -1504,6 +1511,8 @@ impl Workspace {
                 TerminalEvent::Finished(finished) => {
                     this.tell_of_end(terminal, finished, window, cx);
                 }
+                TerminalEvent::Back(lines) => this.say_back(terminal, *lines, cx),
+                TerminalEvent::NotKept(why) => this.say_not_kept(terminal, why, window, cx),
                 TerminalEvent::Copy(_) | TerminalEvent::Arrived(None) => {}
             },
         ));
@@ -1679,7 +1688,8 @@ impl Workspace {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
-        if self.may_end(End::Tab(tab.terminal.clone()), window, cx) {
+        let end = End::Tab(tab.terminal.clone());
+        if self.may_leave(&end, window, cx) && self.may_end(end, window, cx) {
             self.close_now(ix, window, cx);
         }
     }
@@ -1745,6 +1755,8 @@ impl Workspace {
         }
         let works = |terminal: &Terminal| match terminal.source() {
             Source::Program(_) => false,
+            // It has just been asked about, or lives on.
+            Source::Server(_) if terminal.kept().or(terminal.ending()).is_some() => false,
             Source::Server(connection) => connection.read(cx).works(),
         };
         let mut ended = self.panes().filter(|pane| self.is_ended(end, pane, cx));
@@ -1770,7 +1782,7 @@ impl Workspace {
                 match stop {
                     Stop::Now => this.end(end.clone(), window, cx),
                     Stop::WhenDone => this.end_when_done(end.clone(), window, cx),
-                    Stop::Not => {}
+                    Stop::Not => this.stay(&end, cx),
                 }
             });
         };
@@ -1807,11 +1819,13 @@ impl Workspace {
                             && !before.contains(&one.id)
                     });
                     if held.unsent > 0 {
+                        this.stay(&end, cx);
                         let why =
                             "What you have edited is not on the server yet, so nothing was closed.";
                         window.push_notification(Notification::warning(why), cx);
                     } else if let Some(one) = failed.next() {
                         let why = format!("{} did not arrive, so nothing was closed.", one.name);
+                        this.stay(&end, cx);
                         window.push_notification(Notification::warning(why), cx);
                     } else {
                         this.end(end.clone(), window, cx);
@@ -1862,7 +1876,9 @@ impl Workspace {
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = self.tabs.get(ix).map(|tab| self.whole_place_of(tab, cx));
-        self.tabs.remove(ix);
+        for pane in self.tabs.remove(ix).panes {
+            keeping::end_session(&pane, cx);
+        }
         self.follow_together(window, cx);
         if let Some(closed) = closed {
             self.keep_closed(closed);
@@ -2162,7 +2178,11 @@ impl Workspace {
             Status::Lost { reason, next } => {
                 let seconds = seconds_until(*next);
                 let said = format!("{reason}. Trying again in {seconds} s.");
-                ("connection lost", "Connection lost", said, "Reconnect now")
+                let title = match tab.terminal.read(cx).kept() {
+                    Some(_) => "Connection lost. Your programs go on",
+                    None => "Connection lost",
+                };
+                ("connection lost", title, said, "Reconnect now")
             }
             Status::Refused { reason } => {
                 let said = format!("{reason}.");
@@ -2386,6 +2406,8 @@ impl Workspace {
             ))
             .children(self.render_lost(tab, cx))
             .children(self.render_offer(connection.read(cx), cx))
+            .children(self.render_back(&tab.terminal, cx))
+            .children(self.render_wish_to_keep(tab, cx))
             .child(
                 div()
                     .flex_1()

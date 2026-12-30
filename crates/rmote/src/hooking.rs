@@ -41,6 +41,11 @@ impl Typed {
         }
     }
 
+    /// The user has begun to do something.
+    pub fn is_used(&self) -> bool {
+        self.is_begun || self.has_run
+    }
+
     pub fn hears(&mut self) {
         self.waits = false;
     }

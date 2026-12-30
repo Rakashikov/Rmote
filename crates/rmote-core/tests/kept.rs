@@ -237,7 +237,7 @@ fn the_rows_above_are_told() {
     let server = Server::start(Rules::default());
     let talk = connect(&server);
     let (_shell, said) = talk.open_with(false, |start| start.hold.as_mut().unwrap().above = 3);
-    assert_eq!(reads(&said, "$ "), "\r\n\r\n\r\n$ ");
+    assert_eq!(reads(&said, "$ "), "\x1b[H\r\n\r\n\r\n$ ");
 }
 
 #[test]

@@ -11,8 +11,8 @@ use crate::{
         DownloadFiles, EditServer, FileRefresh, Find, FoldOutput, HookHere, LargerText,
         MakeShortcut, NewConnection, NewFile, NewFolder, NextCommand, OpenFiles,
         OpenSettingsFolder, Paste, PreviousCommand, Reach, Reconnect, RepeatCommand, SaveCommand,
-        SelectAll, ShowHistory, ShowShortcuts, ShowSnippets, SmallerText, ToggleFullScreen,
-        ToggleHidden, ToggleServers, ToggleSides, UploadFiles, UploadFolder,
+        SelectAll, ShowHistory, ShowSessions, ShowShortcuts, ShowSnippets, SmallerText,
+        ToggleFullScreen, ToggleHidden, ToggleServers, ToggleSides, UploadFiles, UploadFolder,
     },
     file_panel::FilePanel,
     help,
@@ -146,6 +146,9 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &Disconnect, window, cx| this.disconnect(window, cx)))
         .on_action(cx.listener(|this, _: &OpenFiles, window, cx| this.open_files(window, cx)))
+        .on_action(cx.listener(|this, _: &ShowSessions, window, cx| {
+            this.show_sessions(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &EditServer, window, cx| {
             if let Some(host) = this.host_of_tab(cx) {
                 session_dialog::edit(host, &cx.entity(), window, cx);

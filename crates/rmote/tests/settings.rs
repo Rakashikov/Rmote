@@ -201,7 +201,7 @@ async fn the_terminal_page_says_what_commands_do(cx: &mut TestAppContext) {
     window.let_time_pass(cx);
     window.scrolls("letters", 260., cx);
     window.click("With Tab", cx);
-    window.scrolls("With Tab", 100., cx);
+    window.scrolls("With Tab", 180., cx);
     window.click("1 min", cx);
     cx.run_until_parked();
     let kept = written(&before);
