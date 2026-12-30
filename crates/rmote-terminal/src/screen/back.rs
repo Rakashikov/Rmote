@@ -124,12 +124,12 @@ impl Screen {
 
     /// The row in which a line begins that goes over several.
     fn first_of(&self, line: i32) -> i32 {
-        let places = self.long_line(line).1;
+        let places = self.line_within(line, i32::MAX).1;
         places.first().map_or(line, |place| place.0)
     }
 
     fn text_from(&self, line: i32) -> String {
-        let letters: String = self.long_line(line).0.into_iter().collect();
+        let letters: String = self.line_within(line, i32::MAX).0.into_iter().collect();
         letters.trim_end().to_owned()
     }
 
@@ -151,13 +151,14 @@ fn place_of(mine: &[String], theirs: &[Vec<u8>]) -> Option<usize> {
     if mine.is_empty() {
         return Some(0);
     }
-    let theirs: Vec<_> = theirs.iter().map(|line| plain(line)).collect();
+    let mine: Vec<_> = mine.iter().map(|line| bare(line)).collect();
+    let theirs: Vec<_> = theirs.iter().map(|line| bare(&plain(line))).collect();
     // Something else stood in the rows above the first line of the shell, and only here.
     let above = theirs.iter().take_while(|line| line.is_empty()).count();
     let mut best = None;
     for after in 1..=theirs.len() {
         let mut has_text = false;
-        let pairs = theirs[..after].iter().enumerate().rev().zip(mine);
+        let pairs = theirs[..after].iter().enumerate().rev().zip(&mine);
         let same = pairs.take_while(|((ix, their), mine)| {
             let is_same = their == mine;
             has_text |= is_same && !mine.is_empty() || *ix < above;
@@ -170,6 +171,11 @@ fn place_of(mine: &[String], theirs: &[Vec<u8>]) -> Option<usize> {
         }
     }
     best.map(|(_, after)| after)
+}
+
+/// Without what lies between the words: tmux has spaces where a program wrote a tab.
+fn bare(line: &str) -> String {
+    line.split_whitespace().collect()
 }
 
 /// Only the letters, without colours, links and the empty end.
@@ -240,7 +246,7 @@ mod tests {
         let mut line = first;
         while line <= last {
             lines.push(there.text_from(line).into_bytes());
-            line = there.long_line(line).1.last().unwrap().0 + 1;
+            line = there.line_within(line, i32::MAX).1.last().unwrap().0 + 1;
         }
         let row = |line| {
             let text = there.text_of(there.blocks.top(&there.term) + i64::from(line));
@@ -461,5 +467,27 @@ mod tests {
         let start = std::time::Instant::now();
         here.come_back(&there);
         assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+    }
+    #[test]
+    fn tabs_do_not_make_a_line_another_one() {
+        // tmux has spaces where a program wrote a tab.
+        let text = "$ ls\r\na\tb\tc\r\n$ ";
+        let mut there = back(text);
+        for line in there.lines.iter_mut().chain(&mut there.rows) {
+            if line.starts_with(b"a") {
+                *line = b"a       b       c".to_vec();
+            }
+        }
+        let mut here = screen(text);
+        assert_eq!(here.come_back(&there), 0);
+        assert_eq!(rows(&here), ["$ ls", "a       b       c", "$", "", ""]);
+    }
+
+    #[test]
+    fn a_very_long_line_is_found_again() {
+        let long = "x".repeat(20 * 30);
+        let text = format!("a\r\nb\r\n$ curl\r\n{long}\r\n$ ");
+        assert_eq!(agrees(&text, ""), 0);
+        assert_eq!(agrees(&text, "more\r\n$ "), 1);
     }
 }

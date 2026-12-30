@@ -716,7 +716,9 @@ fn told(why: &Obstacle) -> String {
             format!("The server does not open port {port}. Below 1024 only root may")
         }
         Obstacle::Forbidden(port) => {
-            format!("The server does not open port {port}. It is taken, or not allowed")
+            format!(
+                "The server does not open port {port}. It is taken, or not allowed. RMote asks again"
+            )
         }
         Obstacle::Refused => "The server allows no tunnels (AllowTcpForwarding)".to_owned(),
         Obstacle::Other(why) => why.clone(),

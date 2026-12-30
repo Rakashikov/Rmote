@@ -777,7 +777,11 @@ impl Screen {
     /// The letters of a line that may go over several rows, and where each of them stands.
     fn long_line(&self, line: i32) -> (Vec<char>, Vec<(i32, Range<u16>)>) {
         // More is no text that a person reads.
-        const ROWS: i32 = 20;
+        self.line_within(line, 20)
+    }
+
+    /// The same with so many rows above and below at most.
+    fn line_within(&self, line: i32, rows: i32) -> (Vec<char>, Vec<(i32, Range<u16>)>) {
         let grid = self.term.grid();
         let goes_on = |line: i32| {
             let last = &grid[GridLine(line)][self.term.last_column()];
@@ -785,10 +789,10 @@ impl Screen {
         };
         let (oldest, newest) = (self.term.topmost_line().0, self.term.bottommost_line().0);
         let (mut first, mut last) = (line, line);
-        while first > oldest.max(line - ROWS) && goes_on(first - 1) {
+        while first > oldest.max(line.saturating_sub(rows)) && goes_on(first - 1) {
             first -= 1;
         }
-        while last < newest.min(line + ROWS) && goes_on(last) {
+        while last < newest.min(line.saturating_add(rows)) && goes_on(last) {
             last += 1;
         }
         let (mut letters, mut places) = (Vec::new(), Vec::new());

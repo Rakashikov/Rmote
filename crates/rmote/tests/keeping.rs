@@ -174,7 +174,8 @@ async fn sessions_that_wait_are_offered(cx: &mut TestAppContext) {
     // The fresh one makes room for it.
     window.until("the fresh one", cx, |_| window.names().len() == 2);
     window.shells(1, cx);
-    window.click(("come back", 0_usize), cx);
+    // The key goes back, and never to the bin.
+    window.presses("enter", cx);
     window.let_time_pass(cx);
     window.until("the old text", cx, |cx| window.texts(cx).contains("before"));
     window.until("the fresh one to end", cx, |_| {
@@ -365,4 +366,89 @@ fn an_old_place_is_read() {
     let split = r#"{"panes":[],"tree":{"pane":0},"active":0}"#;
     let split: SplitPlace = serde_json::from_str(split).unwrap();
     assert!(split.kept.is_empty());
+}
+
+/// Two sessions wait on the server, and nobody looks at them.
+async fn two_wait(window: &Fixture, host: &Host, cx: &mut TestAppContext) -> Vec<String> {
+    window.command("echo one", cx);
+    window.until("one", cx, |cx| window.texts(cx).ends_with("one\n$"));
+    window.closes(cx);
+    window.click("leave session", cx);
+    window.let_time_pass(cx);
+    window.connect_to(host, cx);
+    window.until_seen("sessions waiting", cx);
+    window.click("new shell", cx);
+    window.let_time_pass(cx);
+    window.shells(1, cx);
+    window.command("echo two", cx);
+    window.until("two", cx, |cx| window.texts(cx).ends_with("two\n$"));
+    let names = window.names();
+    assert_eq!(names.len(), 2);
+    names
+}
+
+fn goes_back_to_the_first_of_the_list(window: &Fixture, cx: &mut TestAppContext) {
+    window.click(("come back", 0_usize), cx);
+    window.until("a second tab", cx, |cx| window.count(cx) == 2);
+    for _ in 0..30 {
+        window.let_time_pass(cx);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[gpui_kit::test]
+async fn going_back_to_a_second_one_leaves_the_first_alone(cx: &mut TestAppContext) {
+    let (_before, host, window) = open(true, cx).await;
+    let both = two_wait(&window, &host, cx).await;
+    window.closes(cx);
+    window.click("leave session", cx);
+    window.let_time_pass(cx);
+    window.connect_to(&host, cx);
+    window.until_seen("sessions waiting", cx);
+    window.until("the fresh one", cx, |_| window.names().len() == 3);
+    window.shells(1, cx);
+    window.click(("come back", 0_usize), cx);
+    window.until("the fresh one to end", cx, |_| window.names() == both);
+    window.until_seen("back again", cx);
+    window.in_window(cx, |window, cx| {
+        window.dispatch_action(Box::new(ShowSessions), cx);
+    });
+    window.until_seen("sessions waiting", cx);
+    goes_back_to_the_first_of_the_list(&window, cx);
+    assert_eq!(window.names(), both);
+}
+
+#[gpui_kit::test]
+async fn one_from_the_last_start_is_no_fresh_one(cx: &mut TestAppContext) {
+    let (before, host, window) = open(true, cx).await;
+    let both = two_wait(&window, &host, cx).await;
+    window.in_window(cx, |window, _| window.remove_window());
+    drop(window);
+    cx.update(|_| {});
+    cx.run_until_parked();
+    let window = before.open(cx).await;
+    window.until_seen("not connected", cx);
+    window.click("again", cx);
+    window.until_seen("sessions waiting", cx);
+    window.until("the old text", cx, |cx| window.texts(cx).contains("two"));
+    goes_back_to_the_first_of_the_list(&window, cx);
+    assert_eq!(window.names(), both);
+}
+
+#[gpui_kit::test]
+async fn one_that_tmux_let_go_of_comes_back_by_itself(cx: &mut TestAppContext) {
+    let (_before, _host, window) = open(true, cx).await;
+    window.command("echo first", cx);
+    window.until("the answer", cx, |cx| {
+        window.texts(cx).ends_with("first\n$")
+    });
+    let name = window.name();
+    window.server.tmux(|tmux| {
+        tmux.leave(&name, "%exit too far behind\n");
+        tmux.write(&name, "one\r\n$ ");
+    });
+    window.until_seen("back again", cx);
+    let text = window.texts(cx);
+    assert!(text.ends_with("first\n$ one\n$"), "{text}");
+    assert_eq!(window.name(), name);
 }

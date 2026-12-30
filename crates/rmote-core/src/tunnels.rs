@@ -35,6 +35,9 @@ const MOST: usize = 512;
 const PAUSE: Duration = Duration::from_millis(200);
 /// How far to look for a port that nobody has.
 const NEAR: u16 = 200;
+/// Until the server is asked once more for a port that it did not open. Then twice as long, and so on.
+const AGAIN: Duration = Duration::from_secs(2);
+const LONGEST: Duration = Duration::from_secs(60);
 /// To take back what the server was asked for.
 const TIDYING: Duration = Duration::from_secs(2);
 
@@ -467,20 +470,30 @@ impl Way {
         let mut visits = JoinSet::new();
         let mut open: Option<Arc<Server>> = None;
         let work = async {
+            let mut rest = AGAIN;
+            let mut is_again = false;
             loop {
                 let server = line.borrow_and_update().clone();
                 self.is_ready(false);
-                self.fails(None);
+                if !is_again {
+                    self.fails(None);
+                    rest = AGAIN;
+                }
                 open = None;
+                let mut again = None;
                 if let Some(server) = server {
                     let asked = server.tcpip_forward(address, port);
                     match timeout(self.shared.wait, asked).await {
                         Ok(Ok(_)) => {
                             open = Some(server);
+                            self.fails(None);
                             self.is_ready(true);
                         }
                         Ok(Err(russh::Error::RequestDenied)) => {
                             self.fails(Some(Obstacle::Forbidden(self.tunnel.there.port)));
+                            // Our own lost connection may have it, until the server sees that.
+                            again = Some(rest);
+                            rest = (rest * 2).min(LONGEST);
                         }
                         // The connection is lost, and the next one is asked again.
                         Ok(Err(_)) => {}
@@ -490,12 +503,24 @@ impl Way {
                         }
                     }
                 }
+                let time = async {
+                    match again {
+                        Some(rest) => sleep(rest).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::pin!(time);
                 loop {
                     tokio::select! {
                         changed = line.changed() => {
                             if changed.is_err() {
                                 return;
                             }
+                            is_again = false;
+                            break;
+                        }
+                        () = &mut time => {
+                            is_again = true;
                             break;
                         }
                         Some(_) = visits.join_next(), if !visits.is_empty() => {}
@@ -579,7 +604,12 @@ impl Visit {
                 ChannelOpenFailure::AdministrativelyProhibited,
             ))) => {
                 // For a proxy it can be about this one address.
-                if !is_proxy {
+                if is_proxy {
+                    way.trouble(Some(format!(
+                        "The server refused the way to {end}. If all fail, it allows no tunnels \
+                         (AllowTcpForwarding)"
+                    )));
+                } else {
                     way.fails(Some(Obstacle::Refused));
                 }
                 (socks::Reply::Forbidden, None)

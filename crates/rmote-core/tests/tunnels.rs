@@ -503,3 +503,49 @@ fn an_old_file_is_read() {
     let text = serde_json::to_string(&new).unwrap();
     assert_eq!(serde_json::from_str::<Options>(&text).unwrap(), new);
 }
+
+#[test]
+fn a_port_that_the_old_connection_still_holds_is_asked_for_again() {
+    let server = Server::start(Rules::default());
+    let talk = connect(&server);
+    let (here, there) = (echo(), free());
+    talk.opens(&tunnel(Course::Remote, here, there));
+    server.stay_away(true);
+    server.hang_up();
+    // A server often needs minutes to see that a connection is lost.
+    let start = Instant::now();
+    let old = loop {
+        if let Ok(old) = TcpListener::bind((Ipv4Addr::LOCALHOST, there)) {
+            break old;
+        }
+        assert!(start.elapsed() < PATIENCE);
+    };
+    server.stay_away(false);
+    talk.comes_back();
+    talk.until(|state| *state == TunnelState::Failed(Obstacle::Forbidden(there)));
+    drop(old);
+    talk.until(|state| matches!(state, TunnelState::Works { .. }));
+}
+
+#[test]
+fn a_proxy_says_that_the_server_forbids_it() {
+    let server = Server::start(Rules {
+        tunnels: false,
+        ..Rules::default()
+    });
+    let talk = connect(&server);
+    let here = free();
+    talk.opens(&tunnel(Course::Dynamic, here, 0));
+    let name = [&[3, 8][..], b"wiki.lan", &80_u16.to_be_bytes()].concat();
+    assert_eq!(through_socks(here, &name).1, 2);
+    let state = talk.until(|state| {
+        matches!(
+            state,
+            TunnelState::Works {
+                trouble: Some(_),
+                ..
+            }
+        )
+    });
+    assert!(format!("{state:?}").contains("AllowTcpForwarding"));
+}

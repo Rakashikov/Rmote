@@ -346,3 +346,18 @@ fn a_shell_that_ends_is_over() {
         assert!(start.elapsed() < PATIENCE);
     }
 }
+
+#[test]
+fn one_that_was_too_slow_has_not_ended() {
+    let server = Server::start(Rules::default());
+    let talk = connect(&server);
+    let (_shell, said) = talk.open(false);
+    reads(&said, "$ ");
+    server.tmux(|tmux| tmux.leave(NAME, "%exit too far behind\n"));
+    assert_eq!(next(&said), Said::Behind);
+    let (_shell, said) = talk.open(true);
+    back(&said);
+    // Nobody knows why, and the session may be there.
+    server.tmux(|tmux| tmux.leave(NAME, "%exit lost tty\n"));
+    assert_eq!(next(&said), Said::Taken);
+}

@@ -105,6 +105,8 @@ struct News {
     not_kept: Option<String>,
     /// Somebody else has its session now, which lives on.
     is_taken: bool,
+    /// tmux did not wait for it. The session is there.
+    is_behind: bool,
     finished: Vec<Finished>,
 }
 
@@ -180,6 +182,8 @@ pub struct Terminal {
     kept: Option<String>,
     /// That one ends together with this terminal.
     ends: bool,
+    /// How many shells it has had. One that was there before it counts, too.
+    shells: usize,
     /// To whoever reads what the shell says.
     asks: Option<Sender<Ask>>,
     state: State,
@@ -227,6 +231,7 @@ impl Terminal {
             word: None,
             kept: None,
             ends: false,
+            shells: 0,
             typed: Arc::default(),
             asks: None,
             state,
@@ -265,6 +270,7 @@ impl Terminal {
     pub fn come_back_to(&mut self, word: String) {
         self.kept = Some(word);
         self.is_greeted = true;
+        self.shells = 1;
     }
 
     /// The session that will stay on the server without this terminal.
@@ -282,8 +288,16 @@ impl Terminal {
         self.kept.as_deref().filter(|_| self.ends)
     }
 
-    /// Nothing was done here yet.
-    pub(crate) fn is_new(&self) -> bool {
+    /// Its first shell has just begun, and nothing was done there yet. Never one that somebody came
+    /// back to: programs may run in it.
+    pub(crate) fn is_new(&self, cx: &App) -> bool {
+        let has_command = match &self.source {
+            Source::Program(_) => true,
+            Source::Server(connection) => connection.read(cx).has_command(),
+        };
+        if self.shells != 1 || has_command {
+            return false;
+        }
         let typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
         self.shell.is_some() && !typed.is_used() && self.last_block().is_none()
     }
@@ -694,6 +708,7 @@ impl Terminal {
         let welcome = self.welcome.take();
         let is_server = matches!(self.source, Source::Server(_));
         let comes_back = self.kept.is_some();
+        self.shells += 1;
         let word = self.kept.clone().or_else(new_word);
         // This screen may have heard it before the connection was lost.
         if let Some(word) = word.as_ref().filter(|_| !comes_back || self.word != word) {
@@ -880,6 +895,10 @@ impl Terminal {
             if state != State::Lost && !news.is_taken {
                 self.kept = None;
             }
+            if news.is_behind {
+                // The connection still works, so nothing else would tell when to go on.
+                self.round = 0;
+            }
             self.end(state, cx);
         }
         cx.notify();
@@ -1019,6 +1038,11 @@ impl Reader {
                 let held = self.hooking.give_up();
                 self.show(&held);
                 self.news().ended = Some(State::Lost);
+                None
+            }
+            Next::Said(Ok(Said::Behind)) => {
+                let mut news = self.news();
+                (news.ended, news.is_behind) = (Some(State::Lost), true);
                 None
             }
             Next::Said(Ok(Said::Taken)) => {

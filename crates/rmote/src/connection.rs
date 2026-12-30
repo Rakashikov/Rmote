@@ -473,6 +473,11 @@ impl Connection {
         }
     }
 
+    /// The server runs a command of the user as soon as somebody is there.
+    pub(crate) fn has_command(&self) -> bool {
+        self.options.command.is_some()
+    }
+
     pub fn shell(
         &self,
         size: Size,

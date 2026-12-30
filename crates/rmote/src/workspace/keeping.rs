@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, StyledExt as _, WindowExt as _,
@@ -264,11 +264,14 @@ impl Workspace {
                 }
                 let title = format!("Sessions waiting on {name}");
                 let view = cx.weak_entity();
+                let main = cx.focus_handle();
+                let first = main.clone();
                 let list = cx.new(|_| Waiting {
                     workspace: view,
                     connection,
                     left,
                     sure: None,
+                    main,
                 });
                 window.open_dialog(cx, move |dialog, _, _| {
                     dialog
@@ -277,6 +280,7 @@ impl Workspace {
                         .child(list.clone())
                         .on_ok(|_, _, _| false)
                 });
+                window.defer(cx, move |window, cx| window.focus(&first, cx));
             });
         })
         .detach();
@@ -293,7 +297,7 @@ impl Workspace {
         let fresh = self.panes().find(|pane| {
             pane.local.is_none()
                 && pane.connection(cx) == Some(connection)
-                && pane.terminal.read(cx).is_new()
+                && pane.terminal.read(cx).is_new(cx)
         });
         if let Some(terminal) = fresh.map(|pane| pane.terminal.clone()) {
             let before = terminal.update(cx, |terminal, cx| terminal.switch_to(word, cx));
@@ -449,6 +453,8 @@ struct Waiting {
     left: Vec<KeptSession>,
     /// The one that ends with the next click.
     sure: Option<String>,
+    /// The way back to the first one has the keys, and not the bin.
+    main: FocusHandle,
 }
 
 impl Waiting {
@@ -523,7 +529,7 @@ impl Waiting {
                 .child(button(
                     Button::new(("come back", ix))
                         .label("Come back to it")
-                        .when(ix == 0, Button::primary),
+                        .when(ix == 0, |button| button.primary().track_focus(&self.main)),
                     Self::come_back,
                 ))
         };

@@ -50,7 +50,8 @@ impl Tmux {
         self.windows.remove(name);
     }
 
-    fn leave(&mut self, name: &str, word: &str) {
+    /// Lets go of whoever looks, with this word. The programs stay.
+    pub fn leave(&mut self, name: &str, word: &str) {
         let looks = self.windows.get_mut(name).and_then(|it| it.looks.take());
         if let Some(looks) = looks {
             let _ = looks.send(word.as_bytes().to_vec());

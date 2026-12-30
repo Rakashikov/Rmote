@@ -296,6 +296,19 @@ enum Want {
     },
 }
 
+/// What it means when tmux lets go of us.
+fn end(why: &str) -> Said {
+    let ends = ["exited", "server exited"];
+    if why.is_empty() || ends.iter().any(|end| why.starts_with(end)) {
+        Said::Ended { code: None }
+    } else if why.starts_with("too far behind") {
+        Said::Behind
+    } else {
+        // Not even an unknown reason may give up programs that may still run.
+        Said::Taken
+    }
+}
+
 struct Ear {
     output: Sender<Said>,
     wants: mpsc::UnboundedSender<Want>,
@@ -373,11 +386,7 @@ impl Ear {
                 }
                 Heard::Exit(why) => {
                     self.pass(bytes).await?;
-                    return Some(Some(if why.starts_with("detached") {
-                        Said::Taken
-                    } else {
-                        Said::Ended { code: None }
-                    }));
+                    return Some(Some(end(&why)));
                 }
                 Heard::Script(_) => {}
             }

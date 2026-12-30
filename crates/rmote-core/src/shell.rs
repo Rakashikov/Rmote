@@ -165,6 +165,9 @@ pub enum Said {
     Lost,
     /// Comes instead of the end as well: somebody else goes on with this session.
     Taken,
+    /// Comes instead of the end, too: tmux did not want to wait for us. The session goes on, and we
+    /// can go back at once.
+    Behind,
     /// The session that was meant is gone. What follows is a new one.
     Anew,
     /// It is as it was left. What follows comes after this.
