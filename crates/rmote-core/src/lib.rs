@@ -25,10 +25,12 @@ mod shell;
 mod shortcut;
 mod sign_in;
 mod snippets;
+mod socks;
 mod store;
 mod tmux;
 mod transfer;
 mod transfers;
+mod tunnels;
 mod vault;
 
 pub use address::{Address, AddressError};
@@ -58,4 +60,5 @@ pub use store::{Store, StoreError, Stored};
 pub use tmux::KeptSession;
 pub use transfer::{Clash, Clashing, Outcome, Progress, Side, download, upload};
 pub use transfers::{Direction, State, Transfer, Transfers};
+pub use tunnels::{Course, End, Obstacle, Tunnel, TunnelList, TunnelState, Tunnels, free_port};
 pub use vault::{Entry, Vault, VaultError};

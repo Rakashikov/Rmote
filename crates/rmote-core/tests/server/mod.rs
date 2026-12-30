@@ -69,6 +69,8 @@ pub struct Rules {
     pub holds_files: bool,
     /// Where it lets others go on to.
     pub leads_on: bool,
+    /// Allows tunnels.
+    pub tunnels: bool,
     /// Speaks to nobody who does not press his words together.
     pub only_compressed: bool,
     /// Says this instead of being a tmux.
@@ -98,6 +100,7 @@ impl Default for Rules {
             ignores_hooks: false,
             holds_files: false,
             leads_on: true,
+            tunnels: true,
             only_compressed: false,
             no_tmux: None,
         }
@@ -134,6 +137,8 @@ struct Shared {
     open_helpers: AtomicUsize,
     /// Where others went through here.
     ways: Mutex<Vec<String>>,
+    /// The last client, to knock at its door.
+    client: Mutex<Option<server::Handle>>,
     /// What the shells were told about their windows.
     sizes: Mutex<Vec<String>>,
     line: Mutex<watch::Sender<Line>>,
@@ -164,6 +169,7 @@ impl Server {
             sizes: Mutex::default(),
             commands: Mutex::default(),
             ways: Mutex::default(),
+            client: Mutex::default(),
             questions: AtomicUsize::new(0),
             hooks: AtomicUsize::new(0),
             asked: Mutex::default(),
@@ -277,6 +283,19 @@ impl Server {
         self.shared.ways.lock().unwrap().clone()
     }
 
+    /// Somebody wants to go to the client by this port. Whether he is let in.
+    pub fn knocks(&self, port: u32) -> bool {
+        let client = self.shared.client.lock().unwrap().clone().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let door = client.channel_open_forwarded_tcpip("localhost", port, "127.0.0.1", 9);
+            door.await.is_ok()
+        })
+    }
+
     /// Its sessions, whether somebody looks at them or not.
     pub fn tmux<T>(&self, act: impl FnOnce(&mut tmux::Tmux) -> T) -> T {
         act(&mut self.shared.tmux.lock().unwrap())
@@ -333,6 +352,7 @@ async fn serve(stream: TcpStream, mut line: watch::Receiver<Line>, shared: Arc<S
         rules,
         shared,
         channels: HashMap::new(),
+        forwards: HashMap::new(),
     };
     tokio::spawn(async move {
         if let Ok(running) = server::run_stream(Arc::new(config), far, guest).await {
@@ -359,6 +379,16 @@ struct Guest {
     rules: Rules,
     shared: Arc<Shared>,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    /// The ports that lead to the client.
+    forwards: HashMap<u32, tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        for forward in self.forwards.values() {
+            forward.abort();
+        }
+    }
 }
 
 impl Guest {
@@ -586,6 +616,55 @@ impl server::Handler for Guest {
         Ok(())
     }
 
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let client = session.handle();
+        *self.shared.client.lock().unwrap() = Some(client.clone());
+        self.shared
+            .ways
+            .lock()
+            .unwrap()
+            .push(format!("open {address}:{port}"));
+        let number = u16::try_from(*port).unwrap();
+        if !self.rules.tunnels {
+            return Ok(false);
+        }
+        let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, number)).await else {
+            return Ok(false);
+        };
+        let (address, port) = (address.to_owned(), *port);
+        let forward = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let door = client.channel_open_forwarded_tcpip(&*address, port, "127.0.0.1", 9);
+                if let Ok(channel) = door.await {
+                    tokio::spawn(async move {
+                        let mut channel = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
+                    });
+                }
+            }
+        });
+        self.forwards.insert(port, forward);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _: &str,
+        port: u32,
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let forward = self.forwards.remove(&port);
+        if let Some(forward) = &forward {
+            forward.abort();
+        }
+        Ok(forward.is_some())
+    }
+
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<Msg>,
@@ -601,18 +680,23 @@ impl server::Handler for Guest {
             .lock()
             .unwrap()
             .push(format!("{host}:{port}"));
-        let port = u16::try_from(port).unwrap();
-        // Every name leads to this computer.
-        let there = match self.rules.leads_on {
-            true => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok(),
-            false => None,
-        };
-        let Some(mut there) = there else {
-            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+        if !self.rules.tunnels {
             return Ok(());
-        };
-        reply.accept().await;
+        }
+        let port = u16::try_from(port).unwrap();
+        let leads_on = self.rules.leads_on;
+        // Windows takes its time to say that nobody is there.
         tokio::spawn(async move {
+            // Every name leads to this computer.
+            let there = match leads_on {
+                true => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok(),
+                false => None,
+            };
+            let Some(mut there) = there else {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                return;
+            };
+            reply.accept().await;
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut there).await;
         });

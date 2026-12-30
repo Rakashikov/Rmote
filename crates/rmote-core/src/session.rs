@@ -38,6 +38,7 @@ use crate::{
     secrets::Secrets,
     tmux,
     transfers::{self, Transfers},
+    tunnels::{self, Guests, Tunnels},
 };
 
 /// Signs of life that may stay without an answer.
@@ -296,6 +297,7 @@ pub struct Session {
     wanted: Arc<Mutex<Settings>>,
     offers: Receiver<Offer>,
     transfers: Transfers,
+    tunnels: Tunnels,
 }
 
 impl Session {
@@ -306,6 +308,7 @@ impl Session {
         let (told, status) = async_channel::unbounded();
         let (offering, offers) = async_channel::unbounded();
         let transfers = Transfers::new(settings.times.connect, settings.times.files);
+        let (tunnels, leads) = Tunnels::new(settings.times.connect);
         match net() {
             Some(net) => {
                 let worker = Worker {
@@ -319,6 +322,7 @@ impl Session {
                     orders: ordered,
                     told,
                     transfers: transfers.shared(),
+                    tunnels: leads,
                 };
                 net.spawn(worker.run());
             }
@@ -332,6 +336,7 @@ impl Session {
             wanted,
             offers,
             transfers,
+            tunnels,
         };
         (this, status)
     }
@@ -415,6 +420,11 @@ impl Session {
     /// They wait while there is no connection.
     pub fn transfers(&self) -> &Transfers {
         &self.transfers
+    }
+
+    /// They wait as well, and come back with it.
+    pub fn tunnels(&self) -> &Tunnels {
+        &self.tunnels
     }
 
     pub fn close(&self) {
@@ -529,6 +539,7 @@ pub(crate) struct Worker {
     orders: mpsc::UnboundedReceiver<Order>,
     told: Sender<Status>,
     transfers: Arc<transfers::Shared>,
+    tunnels: Arc<tunnels::Shared>,
 }
 
 impl Worker {
@@ -543,6 +554,7 @@ impl Worker {
                     losses = 0;
                     let stop = self.work(server, lost).await;
                     self.transfers.has_line(None);
+                    self.tunnels.has_line(None);
                     stop
                 }
                 Err(stop) => stop,
@@ -916,6 +928,8 @@ impl Worker {
             known_hosts,
             shown: shown.clone(),
             lost: Some(lost),
+            // One on the way has nothing to bring.
+            guests: self.by.is_none().then(|| self.tunnels.guests()),
         };
         let way: Option<Box<dyn Line>> = match (before, self.gate.take()) {
             (Some((name, before)), gate) => {
@@ -1084,6 +1098,7 @@ impl Worker {
     async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<Loss>) -> Stop {
         let server = Arc::new(server);
         self.transfers.has_line(Some(server.clone()));
+        self.tunnels.has_line(Some(server.clone()));
         self.tell(Status::Works { answers_in: None });
         let (timed, mut times) = mpsc::unbounded_channel();
         let _pings = Aborted(tokio::spawn(ping(
@@ -1279,6 +1294,7 @@ pub(crate) struct Ears {
     known_hosts: KnownHosts,
     shown: Arc<Mutex<Option<Shown>>>,
     lost: Option<oneshot::Sender<Loss>>,
+    guests: Option<Arc<Guests>>,
 }
 
 impl client::Handler for Ears {
@@ -1303,6 +1319,23 @@ impl client::Handler for Ears {
             known: known.map_err(|error| unreadable(&error)),
         });
         Ok(false)
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // Whatever is dropped here is refused.
+        if let Some(guests) = &self.guests {
+            guests.receive(port, (channel, reply)).await;
+        }
+        Ok(())
     }
 
     async fn disconnected(

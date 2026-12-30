@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, Color, Way};
+use crate::{Address, Color, TunnelList, Way};
 
 pub(crate) fn is_usual<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
@@ -47,6 +47,8 @@ pub struct Options {
     pub network: Network,
     #[serde(skip_serializing_if = "is_usual")]
     pub bookmark: Bookmark,
+    #[serde(skip_serializing_if = "is_usual")]
+    pub tunnels: TunnelList,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
