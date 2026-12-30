@@ -854,6 +854,10 @@ impl Reader {
                 self.news().ended = Some(State::Lost);
                 None
             }
+            // Only a session that is kept says these, and none is kept yet.
+            Next::Said(Ok(Said::Taken | Said::Anew | Said::Back(_) | Said::NotKept(_))) => {
+                Some(Vec::new())
+            }
             Next::Said(Err(_)) => None,
             Next::Asked(asked) => {
                 match asked {

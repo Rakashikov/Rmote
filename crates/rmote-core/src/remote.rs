@@ -12,7 +12,7 @@ use crate::{
     shell::{PIECE, PIECES},
 };
 
-enum Order {
+pub(crate) enum Order {
     Write(Vec<u8>),
     Resize(u16, u16),
 }
@@ -24,6 +24,13 @@ pub struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn new(orders: mpsc::UnboundedSender<Order>, is_needed: watch::Sender<()>) -> Self {
+        Self {
+            orders,
+            _is_needed: is_needed,
+        }
+    }
+
     pub fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
         self.orders
             .send(Order::Write(bytes))
@@ -80,11 +87,7 @@ pub async fn open(
     let (from, to) = channel.split();
     tokio::spawn(listen(from, early, output, needed.clone()));
     tokio::spawn(speak(to, ordered, needed));
-    let remote = Remote {
-        orders,
-        _is_needed: is_needed,
-    };
-    Ok((remote, said))
+    Ok((Remote::new(orders, is_needed), said))
 }
 
 /// What came before the shell, or `None` when there will be none.

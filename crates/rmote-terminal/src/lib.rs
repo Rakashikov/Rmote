@@ -16,5 +16,5 @@ pub use blocks::{Block, BlockState, Seen};
 pub use keys::{Act, Button, Held, Key, paste, paste_starts_commands, point, press};
 pub use line::{Line, Word, is_only_data, words};
 pub use links::{Link, Target};
-pub use screen::{Colors, Extent, Screen, ScreenEvent, Spot, Way};
+pub use screen::{Back, Colors, Extent, Screen, ScreenEvent, Spot, Way};
 pub use snapshot::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};

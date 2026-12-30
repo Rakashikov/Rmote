@@ -6,6 +6,7 @@
 )]
 
 pub mod sftp;
+pub mod tmux;
 
 use std::{
     collections::HashMap,
@@ -70,6 +71,8 @@ pub struct Rules {
     pub leads_on: bool,
     /// Speaks to nobody who does not press his words together.
     pub only_compressed: bool,
+    /// Says this instead of being a tmux.
+    pub no_tmux: Option<&'static str>,
 }
 
 impl Default for Rules {
@@ -96,6 +99,7 @@ impl Default for Rules {
             holds_files: false,
             leads_on: true,
             only_compressed: false,
+            no_tmux: None,
         }
     }
 }
@@ -134,6 +138,7 @@ struct Shared {
     sizes: Mutex<Vec<String>>,
     line: Mutex<watch::Sender<Line>>,
     open_shells: AtomicUsize,
+    tmux: tmux::Tmuxes,
 }
 
 pub struct Server {
@@ -166,6 +171,7 @@ impl Server {
             open_helpers: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
             open_shells: AtomicUsize::new(0),
+            tmux: tmux::Tmuxes::default(),
         });
         let (port_in, port_out) = std::sync::mpsc::channel();
         let (end, ended) = tokio::sync::oneshot::channel::<()>();
@@ -269,6 +275,11 @@ impl Server {
 
     pub fn ways(&self) -> Vec<String> {
         self.shared.ways.lock().unwrap().clone()
+    }
+
+    /// Its sessions, whether somebody looks at them or not.
+    pub fn tmux<T>(&self, act: impl FnOnce(&mut tmux::Tmux) -> T) -> T {
+        act(&mut self.shared.tmux.lock().unwrap())
     }
 
     pub fn open_shells(&self) -> usize {
@@ -541,6 +552,14 @@ impl server::Handler for Guest {
                     let _ = channel.close().await;
                 }
             }
+            return Ok(());
+        }
+        if command.contains("tmux -L rmote") {
+            session.channel_success(channel)?;
+            let channel = self.channels.remove(&channel).unwrap();
+            let (tmux, says) = (self.shared.tmux.clone(), self.rules.no_tmux);
+            let prompt = self.rules.prompt;
+            tokio::spawn(async move { tmux::run(channel, &command, tmux, says, prompt).await });
             return Ok(());
         }
         // RMote asks every server how it is. That is no command of the user.

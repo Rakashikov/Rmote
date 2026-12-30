@@ -28,14 +28,15 @@ use tokio::{
 };
 
 use crate::{
-    Address, Credential, Entry, Error, FileError, Files, Hop, Known, KnownHosts, Offer, Proxy,
-    Route, Said, Secret, Shell, TERM, Vault, Way, With,
+    Address, Credential, Entry, Error, FileError, Files, Hold, Hop, KeptSession, Known, KnownHosts,
+    Offer, Proxy, Route, Said, Secret, Shell, TERM, Vault, Way, With,
     completion::{self, Helper},
     file_work, files,
     health::{self, Health},
-    remote,
+    kept, remote,
     route::{self, Line, Refusal},
     secrets::Secrets,
+    tmux,
     transfers::{self, Transfers},
 };
 
@@ -272,6 +273,8 @@ pub struct Start {
     pub command: Option<String>,
     /// A shell follows the command.
     pub stays_open: bool,
+    /// It outlives the connection, if the server can do that.
+    pub hold: Option<Hold>,
 }
 
 impl Start {
@@ -282,6 +285,7 @@ impl Start {
             kind: TERM.to_owned(),
             command: None,
             stays_open: false,
+            hold: None,
         }
     }
 }
@@ -381,6 +385,24 @@ impl Session {
         let command = command.to_owned();
         let _ = self.orders.send(Order::Ask { command, answer });
         async move { said.await.unwrap_or(None) }
+    }
+
+    /// What RMote has left there, the one that wrote last first. Empty also without an answer.
+    pub fn kept(&self) -> impl Future<Output = Vec<KeptSession>> + Send + use<> {
+        let said = self.ask(&kept::list());
+        async move { tmux::read_list(&said.await.unwrap_or_default()) }
+    }
+
+    /// Ends one of them, with all that runs in it. Whether it is done.
+    pub fn end_kept(&self, word: &str) -> impl Future<Output = bool> + Send + use<> {
+        let said = kept::ending(word).map(|command| self.ask(&command));
+        async move {
+            let said = match said {
+                Some(said) => said.await,
+                None => None,
+            };
+            said.is_some_and(|said| said.starts_with(b"done"))
+        }
     }
 
     /// Somebody there who knows what a command line can go on with. `None` when there is no bash.
@@ -1093,7 +1115,10 @@ impl Worker {
                         let (server, name) = (server.clone(), self.me.address.host.clone());
                         // The server may take its time. The session goes on meanwhile.
                         tokio::spawn(async move {
-                            let open = remote::open(server, name, start).await;
+                            let open = match start.hold.clone() {
+                                Some(hold) => kept::open(server, name, start, hold).await,
+                                None => remote::open(server, name, start).await,
+                            };
                             let open = open.map(|(remote, said)| (Shell::from(remote), said));
                             let _ = opened.send(open);
                         });

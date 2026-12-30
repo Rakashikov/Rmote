@@ -14,7 +14,9 @@ use async_channel::{Receiver, Sender};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 
-use crate::{Helper, Wsl, completion::Pipe, hook::hook_from_start, remote::Remote, session::net};
+use crate::{
+    Helper, Picture, Wsl, completion::Pipe, hook::hook_from_start, remote::Remote, session::net,
+};
 
 /// So many pieces wait to be read. Then the program has to wait, too.
 pub const PIECES: usize = 16;
@@ -161,6 +163,14 @@ pub enum Said {
     },
     /// The connection broke. Comes instead of the end, which nobody knows.
     Lost,
+    /// Comes instead of the end as well: somebody else goes on with this session.
+    Taken,
+    /// The session that was meant is gone. What follows is a new one.
+    Anew,
+    /// It is as it was left. What follows comes after this.
+    Back(Box<Picture>),
+    /// It will end together with the connection, and why.
+    NotKept(String),
 }
 
 #[derive(Debug, thiserror::Error)]

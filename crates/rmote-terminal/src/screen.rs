@@ -1,5 +1,9 @@
 //! Bytes become a screen.
 
+mod back;
+
+pub use back::Back;
+
 use std::{
     ops::Range,
     sync::{Arc, Mutex, PoisonError},

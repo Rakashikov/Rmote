@@ -129,6 +129,11 @@ impl Blocks {
         }
     }
 
+    /// Nobody types there any more, and the shell has not said yet where its next prompt is.
+    pub fn forget_line(&mut self) {
+        (self.prompt, self.typing) = (None, None);
+    }
+
     pub fn all(&self) -> &[Block] {
         &self.all
     }
