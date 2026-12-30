@@ -50,6 +50,7 @@ impl Kept {
     #[must_use]
     pub fn for_a_visit(mut self) -> Self {
         self.place.tabs.clear();
+        self.place.splits.clear();
         self.places = None;
         self
     }

@@ -1,6 +1,6 @@
 //! A tab with several terminals: which one has the keys, and how they are drawn.
 
-use std::ops::Deref;
+use std::{collections::BTreeMap, ops::Deref};
 
 use gpui_kit::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -20,12 +20,14 @@ use gpui_kit::{
 use super::{End, Pane, Workspace};
 use crate::{
     actions::{
-        ClosePane, PaneDown, PaneLeft, PaneRight, PaneUp, SplitDown, SplitRight, ToggleWholeTab,
+        ClosePane, PaneDown, PaneLeft, PaneRight, PaneUp, SplitDown, SplitDownWith, SplitRight,
+        SplitRightWith, ToggleWholeTab,
     },
     connection::Connection,
     controls::{self, Dot, dot},
     panes::{Edge, MOST, Tree, Way},
-    terminal::{State, Terminal},
+    place::{SplitPlace, TabPlace},
+    terminal::{Source, State, Terminal},
     theme,
 };
 
@@ -64,6 +66,20 @@ impl Tab {
             news: None,
             held: None,
         }
+    }
+
+    fn of(panes: Vec<Pane>, tree: Tree, active: Option<u64>) -> Option<Self> {
+        let first = panes.first()?.id;
+        let mut tab = Self {
+            tree,
+            active: 0,
+            panes,
+            is_whole: false,
+            news: None,
+            held: None,
+        };
+        tab.active = tab.index(active.unwrap_or(first)).unwrap_or_default();
+        Some(tab)
     }
 
     /// Whether this pane is in sight together with the tab.
@@ -114,6 +130,18 @@ impl Tab {
         // Each has edges and a head of its own.
         (now < f32::from(least * 2 + theme::PANE_SPARE)).then_some(NO_ROOM)
     }
+}
+
+/// What opens a tab again: its active pane, and all of them when there are several.
+pub(super) type WholeTab = (TabPlace, Option<SplitPlace>);
+
+pub(super) fn whole_tabs(
+    tabs: Vec<TabPlace>,
+    splits: &BTreeMap<usize, SplitPlace>,
+) -> Vec<WholeTab> {
+    let split = |ix: usize| splits.get(&ix).filter(|split| split.is_sound()).cloned();
+    let tabs = tabs.into_iter().enumerate();
+    tabs.map(|(ix, tab)| (tab, split(ix))).collect()
 }
 
 impl Pane {
@@ -172,14 +200,22 @@ impl Workspace {
     /// Another terminal of the same kind beside or below the active one. A server needs no second
     /// sign-in for it.
     pub(crate) fn split(&mut self, is_beside: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.is_start) else {
-            return;
-        };
-        if let Some(why) = tab.refusal(is_beside, cx) {
-            window.push_notification(why, cx);
+        if !self.may_split(is_beside, window, cx) {
             return;
         }
+        let tab = &self.tabs[self.active];
         let (source, system) = (tab.terminal.read(cx).source().clone(), tab.system);
+        self.put_beside(source, system, is_beside, window, cx);
+    }
+
+    fn put_beside(
+        &mut self,
+        source: Source,
+        system: Option<u64>,
+        is_beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane = self.new_pane(source, system, window, cx);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.tree.split(tab.id, pane.id, is_beside);
@@ -188,6 +224,117 @@ impl Workspace {
             tab.is_whole = false;
         }
         self.activate(self.active, window, cx);
+    }
+
+    /// The same with a shell of this computer.
+    pub(crate) fn split_with_program(
+        &mut self,
+        program: rmote_core::Program,
+        is_beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.may_split(is_beside, window, cx) {
+            self.put_beside(Source::Program(program), None, is_beside, window, cx);
+        }
+    }
+
+    /// The same with a server of the list. One that is connected needs no second sign-in.
+    pub(crate) fn split_with_host(
+        &mut self,
+        id: u64,
+        is_beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.may_split(is_beside, window, cx) {
+            return;
+        }
+        let open = self.connection_of(id, cx).cloned();
+        let source = match open.filter(|connection| !connection.read(cx).is_over()) {
+            Some(connection) => Some((Source::Server(connection), None)),
+            None => self.source_of(TabPlace::Host(id), false, cx),
+        };
+        if let Some((source, system)) = source {
+            self.put_beside(source, system, is_beside, window, cx);
+        }
+    }
+
+    fn may_split(&self, is_beside: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.is_start) else {
+            return false;
+        };
+        let refusal = tab.refusal(is_beside, cx);
+        if let Some(why) = refusal {
+            window.push_notification(why, cx);
+        }
+        refusal.is_none()
+    }
+
+    pub(super) fn whole_place_of(&self, tab: &Tab, cx: &App) -> WholeTab {
+        (self.place_of(tab, cx), self.split_of(tab, cx))
+    }
+
+    fn split_of(&self, tab: &Tab, cx: &App) -> Option<SplitPlace> {
+        let index = |id: u64| tab.index(id).unwrap_or_default() as u64;
+        (tab.panes.len() > 1).then(|| SplitPlace {
+            panes: tab.panes.iter().map(|one| self.place_of(one, cx)).collect(),
+            tree: tab.tree.renamed(&index),
+            active: tab.active,
+        })
+    }
+
+    pub(super) fn splits(&self, cx: &App) -> BTreeMap<usize, SplitPlace> {
+        let tabs = self.tabs.iter().enumerate();
+        tabs.filter_map(|(ix, tab)| Some((ix, self.split_of(tab, cx)?)))
+            .collect()
+    }
+
+    /// A tab from before. Its servers wait for a click.
+    pub(super) fn reopen(
+        &mut self,
+        (tab, split): WholeTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(split) = split else {
+            if let Some((source, system)) = self.source_of(tab, true, cx) {
+                self.add_tab(source, system, window, cx);
+            }
+            return;
+        };
+        // Panes on one server have one connection.
+        let mut known: Vec<(TabPlace, Source)> = Vec::new();
+        let mut panes = Vec::new();
+        for place in split.panes {
+            let one = known.iter().find(|(other, _)| *other == place);
+            let source = match one {
+                Some((_, source @ Source::Server(_))) => Some((source.clone(), None)),
+                _ => self.source_of(place.clone(), true, cx),
+            };
+            panes.push(source.map(|(source, system)| {
+                known.push((place, source.clone()));
+                self.new_pane(source, system, window, cx)
+            }));
+        }
+        // A server that is no longer in the list has none. Its number is one that no pane has.
+        let ids: Vec<u64> = panes
+            .iter()
+            .map(|one| one.as_ref().map_or(0, |one| one.id))
+            .collect();
+        let mut tree = split
+            .tree
+            .renamed(&|ix| match usize::try_from(ix).map(|ix| ids.get(ix)) {
+                Ok(Some(id)) => *id,
+                _ => 0,
+            });
+        while tree.remove(0) {}
+        let active = ids.get(split.active).copied();
+        let panes: Vec<_> = panes.into_iter().flatten().collect();
+        // With nobody left there is nothing to come back to.
+        if let Some(tab) = Tab::of(panes, tree, active) {
+            self.tabs.push(tab);
+        }
     }
 
     fn go(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,6 +408,12 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
             this.split(false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SplitRightWith, window, cx| {
+            this.choose_pane(true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SplitDownWith, window, cx| {
+            this.choose_pane(false, window, cx);
         }))
         .on_action(cx.listener(|this, _: &PaneLeft, window, cx| this.go(Way::Left, window, cx)))
         .on_action(cx.listener(|this, _: &PaneRight, window, cx| this.go(Way::Right, window, cx)))
@@ -537,6 +690,8 @@ impl Workspace {
                 let is_whole = view.read(cx).reach().is_whole;
                 menu.menu("Split Right", Box::new(SplitRight))
                     .menu("Split Down", Box::new(SplitDown))
+                    .menu("Split Right With…", Box::new(SplitRightWith))
+                    .menu("Split Down With…", Box::new(SplitDownWith))
                     .separator()
                     .menu_with_check(
                         "One Pane in the Whole Tab",

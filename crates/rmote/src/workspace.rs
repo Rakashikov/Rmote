@@ -69,7 +69,7 @@ use crate::{
 mod commands;
 mod panes;
 
-use panes::Tab;
+use panes::{Tab, WholeTab, whole_tabs};
 
 pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
@@ -77,7 +77,7 @@ pub struct Workspace {
     /// Where RMote keeps its files.
     folder: Option<PathBuf>,
     /// The last tabs that were closed.
-    closed: Vec<TabPlace>,
+    closed: Vec<WholeTab>,
     servers_hidden: bool,
     /// Has the keys beside the field of the start page.
     focus: FocusHandle,
@@ -416,7 +416,7 @@ impl Workspace {
         if settings::get(cx).reopens {
             this.restore(place, window, cx);
         } else {
-            this.closed = place.tabs;
+            this.closed = whole_tabs(place.tabs, &place.splits);
         }
         motion::touch(cx);
         this.focus_active(window, cx);
@@ -426,12 +426,12 @@ impl Workspace {
     /// Servers wait for a click: nothing goes out by itself.
     fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let mut active = 0;
-        for (ix, tab) in place.tabs.into_iter().enumerate() {
-            if let Some((source, system)) = self.source_of(tab, cx) {
-                if ix <= place.active {
-                    active = self.tabs.len();
-                }
-                self.add_tab(source, system, window, cx);
+        let tabs = whole_tabs(place.tabs, &place.splits);
+        for (ix, tab) in tabs.into_iter().enumerate() {
+            let before = self.tabs.len();
+            self.reopen(tab, window, cx);
+            if self.tabs.len() > before && ix <= place.active {
+                active = before;
             }
         }
         if !self.tabs.is_empty() {
@@ -440,7 +440,12 @@ impl Workspace {
     }
 
     /// Also its number, when it is a system on this computer.
-    fn source_of(&self, tab: TabPlace, cx: &mut Context<Self>) -> Option<(Source, Option<u64>)> {
+    fn source_of(
+        &self,
+        tab: TabPlace,
+        is_asleep: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(Source, Option<u64>)> {
         let (address, host) = match tab {
             TabPlace::Shell(program) => return Some((Source::Program(program), None)),
             TabPlace::Host(id) => {
@@ -452,7 +457,7 @@ impl Workspace {
             }
             TabPlace::Address(address) => (address, None),
         };
-        let connection = self.connection_to(address, host, true, cx)?;
+        let connection = self.connection_to(address, host, is_asleep, cx)?;
         Some((Source::Server(connection), None))
     }
 
@@ -490,6 +495,7 @@ impl Workspace {
             files_width: files.map(f32::from).or(self.place.files_width),
             closed_folders: self.sidebar.read(cx).closed().clone(),
             tabs: self.tabs.iter().map(|tab| self.place_of(tab, cx)).collect(),
+            splits: self.splits(cx),
             active: self.active,
         }
     }
@@ -1780,7 +1786,7 @@ impl Workspace {
     }
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let closed = self.tabs.get(ix).map(|tab| self.place_of(tab, cx));
+        let closed = self.tabs.get(ix).map(|tab| self.whole_place_of(tab, cx));
         self.tabs.remove(ix);
         if let Some(closed) = closed {
             self.keep_closed(closed);

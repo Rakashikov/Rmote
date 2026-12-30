@@ -58,6 +58,22 @@ const WHOLE: Rect = Rect {
 };
 
 impl Tree {
+    /// The same with other names for the panes.
+    #[must_use]
+    pub fn renamed(&self, name: &impl Fn(u64) -> u64) -> Self {
+        match self {
+            Self::Pane(id) => Self::Pane(name(*id)),
+            Self::Split { is_beside, parts } => {
+                let parts = parts.iter();
+                let parts = parts.map(|(share, part)| (*share, part.renamed(name)));
+                Self::Split {
+                    is_beside: *is_beside,
+                    parts: parts.collect(),
+                }
+            }
+        }
+    }
+
     /// In the order in which one reads.
     pub fn ids(&self) -> Vec<u64> {
         self.places().into_iter().map(|(id, _)| id).collect()

@@ -20,6 +20,10 @@ use crate::{actions::Find, session_dialog, theme, workspace::Workspace};
 enum Act {
     Host(u64),
     Shell(Program),
+    /// The same in a pane to the right, or below.
+    HostBeside(u64, bool),
+    ShellBeside(Program, bool),
+    Split(bool),
     QuickConnect,
     NewConnection,
     Passwords,
@@ -39,6 +43,23 @@ struct Entry {
 
 impl Workspace {
     pub(crate) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search(None, window, cx);
+    }
+
+    /// Asks what shall be in the new pane.
+    pub(crate) fn choose_pane(
+        &mut self,
+        is_beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reach().can_split {
+            self.search(Some(is_beside), window, cx);
+        }
+    }
+
+    /// `pane` is where something is wanted, when not everything is.
+    fn search(&mut self, pane: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -46,13 +67,20 @@ impl Workspace {
         let (shown, view) = (state.clone(), cx.entity());
         let query = Rc::new(RefCell::new(String::new()));
         window.open_dialog(cx, move |dialog, _, cx| {
-            let entries = view.read(cx).entries(&query.borrow(), cx);
+            let entries = match pane {
+                Some(is_beside) => view.read(cx).fit_for_a_pane(is_beside, &query.borrow(), cx),
+                None => view.read(cx).entries(&query.borrow(), cx),
+            };
             let acts: Vec<Vec<Act>> = entries
                 .iter()
                 .map(|(_, entries)| entries.iter().map(|one| one.act.clone()).collect())
                 .collect();
             let command = Command::new(&shown)
-                .placeholder("Host, address or command")
+                .placeholder(match pane {
+                    Some(true) => "What to open to the right",
+                    Some(false) => "What to open below",
+                    None => "Host, address or command",
+                })
                 .bordered(false)
                 // The same search as in the list of servers.
                 .filterable(false)
@@ -105,6 +133,35 @@ impl Workspace {
         state.update(cx, |state, cx| state.focus(window, cx));
     }
 
+    fn fit_for_a_pane(
+        &self,
+        is_beside: bool,
+        query: &str,
+        cx: &gpui_kit::App,
+    ) -> Vec<(&'static str, Vec<Entry>)> {
+        let mut groups = self.entries(query, cx);
+        let hosts = self.library().read(cx).hosts();
+        let has_terminal = |id: u64| {
+            hosts
+                .host(id)
+                .is_some_and(|host| host.what != rmote_core::What::Sftp)
+        };
+        for (_, entries) in &mut groups {
+            let found = std::mem::take(entries).into_iter();
+            let fitting = found.filter_map(|entry| {
+                let act = match entry.act {
+                    Act::Host(id) if has_terminal(id) => Act::HostBeside(id, is_beside),
+                    Act::Shell(program) => Act::ShellBeside(program, is_beside),
+                    _ => return None,
+                };
+                Some(Entry { act, ..entry })
+            });
+            *entries = fitting.collect();
+        }
+        groups.retain(|(_, entries)| !entries.is_empty());
+        groups
+    }
+
     /// Only what is possible now.
     fn entries(&self, query: &str, cx: &gpui_kit::App) -> Vec<(&'static str, Vec<Entry>)> {
         let hosts = self.library().read(cx).hosts().find(query).into_iter();
@@ -124,6 +181,8 @@ impl Workspace {
             ("New connection", Act::NewConnection, true),
             ("Passwords", Act::Passwords, true),
             ("Duplicate tab", Act::Duplicate, has_tab),
+            ("Split right", Act::Split(true), self.reach().can_split),
+            ("Split down", Act::Split(false), self.reach().can_split),
             ("Reconnect", Act::Reconnect, is_remote),
             ("Show or hide files", Act::Files, is_remote),
             ("Find in the terminal", Act::Find, has_tab),
@@ -162,6 +221,11 @@ fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpu
         match act {
             Act::Host(id) => this.open_host(id, window, cx),
             Act::Shell(program) => this.open(program, window, cx),
+            Act::HostBeside(id, is_beside) => this.split_with_host(id, is_beside, window, cx),
+            Act::ShellBeside(program, is_beside) => {
+                this.split_with_program(program, is_beside, window, cx);
+            }
+            Act::Split(is_beside) => this.split(is_beside, window, cx),
             Act::QuickConnect => this.show_start(window, cx),
             Act::Passwords => this.show_passwords(window, cx),
             Act::Duplicate => this.duplicate_active(window, cx),

@@ -1,10 +1,15 @@
 //! Where the user was, so that the next start goes on there. Nothing that was on a screen is kept.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use gpui_kit::{App, Window, WindowBounds};
 use rmote_core::{Address, Program, Stored};
 use serde::{Deserialize, Serialize};
+
+use crate::panes::Tree;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,7 +24,11 @@ pub struct Place {
     /// Where downloads go.
     pub downloads: Option<PathBuf>,
     pub closed_folders: BTreeSet<String>,
+    /// Of a tab with several terminals this is the active one, which is all that an older RMote
+    /// knows of it.
     pub tabs: Vec<TabPlace>,
+    /// Those tabs that have several, by their place among all.
+    pub splits: BTreeMap<usize, SplitPlace>,
     pub active: usize,
 }
 
@@ -35,6 +44,21 @@ pub enum TabPlace {
     Host(u64),
     /// Not in the list.
     Address(Address),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitPlace {
+    pub panes: Vec<TabPlace>,
+    /// A pane is its place in `panes` there.
+    pub tree: Tree,
+    pub active: usize,
+}
+
+impl SplitPlace {
+    /// Whether RMote has written it.
+    pub fn is_sound(&self) -> bool {
+        self.active < self.panes.len() && self.tree.is_sound(self.panes.len())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

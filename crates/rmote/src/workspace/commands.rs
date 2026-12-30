@@ -4,7 +4,7 @@ use gpui_kit::{ClipboardItem, Context, InteractiveElement, Window};
 use rmote_core::{Host, What};
 use rmote_terminal::Way;
 
-use super::{End, Workspace};
+use super::{End, Workspace, panes::WholeTab};
 use crate::{
     actions::{
         self, About, Connect, Copy, CopyAddress, CopyCommand, CopyOutput, Disconnect,
@@ -16,7 +16,6 @@ use crate::{
     },
     file_panel::FilePanel,
     help,
-    place::TabPlace,
     session_dialog::{self, Kind},
     settings,
     terminal_view::BlockAct,
@@ -308,7 +307,7 @@ impl Workspace {
         session_dialog::add_as(kind, &cx.entity(), window, cx);
     }
 
-    pub(super) fn keep_closed(&mut self, tab: TabPlace) {
+    pub(super) fn keep_closed(&mut self, tab: WholeTab) {
         self.closed.push(tab);
         let too_many = self.closed.len().saturating_sub(CLOSED_TABS);
         self.closed.drain(..too_many);
@@ -322,9 +321,7 @@ impl Workspace {
     pub(crate) fn reopen_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.tabs.len();
         for tab in std::mem::take(&mut self.closed) {
-            if let Some((source, system)) = self.source_of(tab, cx) {
-                self.add_tab(source, system, window, cx);
-            }
+            self.reopen(tab, window, cx);
         }
         if first < self.tabs.len() {
             self.activate(first, window, cx);

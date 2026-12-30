@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, component::WindowExt as _, px, size};
 use rmote::{
-    actions::{CloseTab, OpenFiles, SplitDown, SplitRight},
+    actions::{CloseTab, OpenFiles, SplitDown, SplitRight, SplitRightWith},
+    place::{Place, TabPlace},
     terminal::{Finished, State, Terminal, TerminalEvent},
 };
+use rmote_core::{Change, Store};
 use rmote_terminal::Row;
 use window::{Before, Fixture, prepare};
 
@@ -308,4 +310,179 @@ async fn an_sftp_tab_has_no_panes(cx: &mut TestAppContext) {
     window.acts(SplitRight, cx);
     window.keys("alt-shift--", cx);
     assert_eq!(window.panes(cx).len(), 1);
+}
+
+fn place(before: &Before) -> Place {
+    let store = Store::<Place>::new(before.files().join("session.json"));
+    store.read().unwrap()
+}
+
+impl Fixture {
+    fn close(self, cx: &mut TestAppContext) {
+        self.in_window(cx, |window, _| window.remove_window());
+        drop(self);
+        // What nobody holds any more is let go after an update.
+        cx.update(|_| {});
+        cx.run_until_parked();
+    }
+
+    fn id_of(&self, name: &str, cx: &mut TestAppContext) -> u64 {
+        let hosts = self.hosts(cx);
+        let host = hosts.hosts().iter().find(|host| host.name == name);
+        host.unwrap().id
+    }
+
+    fn columns(&self, cx: &mut TestAppContext) -> Vec<u16> {
+        self.in_window(cx, |_, _| {});
+        let panes = self.panes(cx);
+        let size = |one: &Entity<Terminal>| one.read_with(cx, |one, _| one.size().columns);
+        panes.iter().map(size).collect()
+    }
+}
+
+/// Two servers of the list beside each other, the second one with the keys.
+async fn two(cx: &mut TestAppContext) -> (Before, Fixture) {
+    prepare(cx);
+    let before = Before::new();
+    let web = before.host("web-01", None);
+    before.host("db-main", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    cx.update(|cx| rmote::settings::change(cx, |choices| choices.greets = false));
+    window.resize(1600., 1000., cx);
+    window.view.update(cx, |_, _| ());
+    window.in_window(cx, |inside, cx| {
+        window
+            .view
+            .update(cx, |view, cx| view.open_host(web.id, inside, cx));
+    });
+    window.shells(1, cx);
+    window.acts(SplitRightWith, cx);
+    window.types("db-main", cx);
+    window.let_time_pass(cx);
+    window.keys("enter", cx);
+    window.shells(2, cx);
+    (before, window)
+}
+
+#[gpui_kit::test]
+async fn another_server_opens_in_a_pane(cx: &mut TestAppContext) {
+    let (_before, window) = two(cx).await;
+    assert_eq!((window.count(cx), window.pane(cx)), (1, 1));
+    assert_eq!(window.server.sign_ins(), 2, "it is another connection");
+    let name = |cx: &mut TestAppContext| window.view.read_with(cx, |view, cx| view.name(cx));
+    assert_eq!(name(cx).unwrap(), "db-main");
+    window.keys("ctrl-alt-left", cx);
+    assert_eq!(name(cx).unwrap(), "web-01");
+}
+
+#[gpui_kit::test]
+async fn the_files_follow_the_active_pane(cx: &mut TestAppContext) {
+    let (_before, window) = two(cx).await;
+    let files = |cx: &mut TestAppContext| {
+        let panel = window
+            .view
+            .read_with(cx, |view, cx| view.file_panel(cx).cloned());
+        panel.unwrap().entity_id()
+    };
+    let second = files(cx);
+    window.keys("ctrl-alt-left", cx);
+    let first = files(cx);
+    assert_ne!(first, second);
+    window.keys("ctrl-alt-right", cx);
+    assert_eq!(files(cx), second);
+    // On one connection they share them.
+    window.acts(SplitDown, cx);
+    assert_eq!(files(cx), second);
+}
+
+#[gpui_kit::test]
+async fn a_server_in_a_pane_is_found_in_the_list(cx: &mut TestAppContext) {
+    let (_before, window) = two(cx).await;
+    for (name, pane) in [("web-01", 0), ("db-main", 1), ("web-01", 0)] {
+        let id = window.id_of(name, cx);
+        window.in_window(cx, |inside, cx| {
+            let open = |view: &mut rmote::workspace::Workspace, cx: &mut gpui_kit::Context<_>| {
+                view.open_host(id, inside, cx);
+            };
+            window.view.update(cx, open);
+        });
+        assert_eq!((window.count(cx), window.pane(cx)), (1, pane), "{name}");
+    }
+}
+
+#[gpui_kit::test]
+async fn panes_come_back_after_a_start(cx: &mut TestAppContext) {
+    let (before, window) = two(cx).await;
+    window.acts(SplitDown, cx);
+    window.shells(3, cx);
+    window.keys("ctrl-alt-up", cx);
+    window.keys("ctrl-shift-t", cx);
+    window.keys("ctrl-shift-tab", cx);
+    let sizes = window.columns(cx);
+    window.close(cx);
+    let kept = place(&before);
+    assert_eq!(kept.tabs.len(), 2);
+    assert_eq!(kept.splits.len(), 1);
+
+    let connections = before.server.connections();
+    let window = before.open(cx).await;
+    window.resize(1600., 1000., cx);
+    assert_eq!(window.count(cx), 2);
+    assert_eq!((window.panes(cx).len(), window.pane(cx)), (3, 1));
+    assert_eq!(window.columns(cx), sizes);
+    window.let_time_pass(cx);
+    assert_eq!(before.server.connections(), connections, "servers wait");
+    // The two panes of this server come back together.
+    window.keys("enter", cx);
+    window.until("both", cx, |_| window.server.open_shells() == 2);
+    assert_eq!(before.server.connections(), connections + 1);
+}
+
+#[gpui_kit::test]
+async fn an_older_rmote_finds_the_active_pane(cx: &mut TestAppContext) {
+    let (before, window) = two(cx).await;
+    window.keys("ctrl-alt-left", cx);
+    let web = window.id_of("web-01", cx);
+    window.close(cx);
+    assert_eq!(place(&before).tabs, [TabPlace::Host(web)]);
+}
+
+#[gpui_kit::test]
+async fn a_broken_split_opens_as_a_tab(cx: &mut TestAppContext) {
+    let (before, window) = two(cx).await;
+    window.close(cx);
+    let store = Store::<Place>::new(before.files().join("session.json"));
+    let mut place = place(&before);
+    for split in place.splits.values_mut() {
+        split.panes.pop();
+    }
+    store.replace(&place).unwrap();
+    let window = before.open(cx).await;
+    assert_eq!((window.count(cx), window.panes(cx).len()), (1, 1));
+}
+
+#[gpui_kit::test]
+async fn a_removed_server_leaves_the_others(cx: &mut TestAppContext) {
+    let (before, window) = two(cx).await;
+    window.acts(SplitDown, cx);
+    let db = window.id_of("db-main", cx);
+    window.close(cx);
+    before
+        .hosts()
+        .change(|hosts| hosts.apply(Change::Remove(db)))
+        .unwrap();
+    let window = before.open(cx).await;
+    assert_eq!((window.count(cx), window.panes(cx).len()), (1, 1));
+    let name = window.view.read_with(cx, |view, cx| view.name(cx));
+    assert_eq!(name.unwrap(), "web-01");
+}
+
+#[gpui_kit::test]
+async fn a_closed_tab_comes_back_with_its_panes(cx: &mut TestAppContext) {
+    let (_before, window) = two(cx).await;
+    window.acts(CloseTab, cx);
+    assert_eq!(window.count(cx), 0);
+    window.click("reopen tabs", cx);
+    assert_eq!((window.count(cx), window.panes(cx).len()), (1, 2));
 }

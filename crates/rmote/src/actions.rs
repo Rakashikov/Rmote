@@ -48,6 +48,8 @@ actions!(
         CloseStart,
         SplitRight,
         SplitDown,
+        SplitRightWith,
+        SplitDownWith,
         PaneLeft,
         PaneRight,
         PaneUp,
@@ -300,6 +302,8 @@ pub fn menus(reach: &Reach) -> [Menu; 7] {
             line(),
             when(reach.can_split, "Split Right", SplitRight),
             when(reach.can_split, "Split Down", SplitDown),
+            when(reach.can_split, "Split Right With…", SplitRightWith),
+            when(reach.can_split, "Split Down With…", SplitDownWith),
             when(reach.has_panes, "One Pane in the Whole Tab", ToggleWholeTab)
                 .checked(reach.is_whole),
             line(),
