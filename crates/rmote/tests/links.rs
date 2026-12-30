@@ -257,6 +257,33 @@ async fn without_control_nothing_is_underlined_or_asked(cx: &mut TestAppContext)
     window.until_link(cx);
 }
 
+/// The key may have gone down while another window had the keyboard.
+#[gpui_kit::test]
+async fn a_click_itself_tells_that_control_is_held(cx: &mut TestAppContext) {
+    let window = printed("/srv/app/a.txt", &tree(), cx).await;
+    window.mouse((0, 3), Modifiers::default(), &[], cx);
+    let place = |cx: &mut TestAppContext| {
+        window
+            .view
+            .read_with(cx, |view, cx| view.cell(0, 3, cx).unwrap())
+    };
+    let position = place(cx);
+    for _ in 0..2 {
+        window.in_window(cx, |window, cx| {
+            let down = MouseDownEvent {
+                position,
+                button: MouseButton::Right,
+                modifiers: CONTROL,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        });
+        window.settle(cx);
+    }
+    window.click_label("Copy Full Path", cx);
+}
+
 #[gpui_kit::test]
 async fn a_site_goes_to_the_browser(cx: &mut TestAppContext) {
     let window = printed("see https://a.io/x.", &tree(), cx).await;

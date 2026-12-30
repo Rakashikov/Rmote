@@ -1035,6 +1035,7 @@ impl TerminalView {
             MouseButton::Right => Pushed::Right,
             MouseButton::Navigate(_) => return,
         };
+        self.hold_control(event.modifiers.control, cx);
         // Also where a program wants the mouse: it would not know what to do with a link.
         let is_for_link = event.modifiers.control && button != Pushed::Middle;
         if is_for_link && self.press_link(spot, cx) {
