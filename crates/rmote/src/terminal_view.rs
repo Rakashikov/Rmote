@@ -176,6 +176,15 @@ impl TerminalView {
         theme::terminal_row_height(letter_size(size, cx))
     }
 
+    /// What a pane needs for so many letters.
+    pub(crate) fn room_for(&self, columns: u16, lines: u16) -> gpui_kit::Size<Pixels> {
+        let cell = self.pen.as_ref().map(|pen| pen.cell).unwrap_or_default();
+        size(
+            cell.width * f32::from(columns) + theme::TERMINAL_EDGE * 2. + theme::PANE_GAP * 2.,
+            cell.height * f32::from(lines) + theme::TERMINAL_TOP * 2. + theme::PANE_HEAD,
+        )
+    }
+
     fn tell_focus(&mut self, is_here: bool, cx: &mut Context<Self>) {
         cx.notify();
         self.terminal.update(cx, |terminal, cx| {

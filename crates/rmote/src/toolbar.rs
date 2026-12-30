@@ -188,6 +188,9 @@ impl Workspace {
                 .tooltip("The same in another tab (Ctrl+Shift+D)")
                 .on_click(cx.listener(|this, _, window, cx| this.duplicate_active(window, cx))),
         ];
+        if reach.has_terminal {
+            tools.extend(self.tools_of_panes(cx));
+        }
         if reach.is_remote {
             tools.push(
                 tool("reconnect", "Reconnect", IconName::RefreshCw)

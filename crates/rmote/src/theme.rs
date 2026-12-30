@@ -161,6 +161,16 @@ pub const COMPLETION_MARK: f32 = 0.18;
 /// Between the text of a terminal and the edges beside it.
 pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);
+/// The bar above one of several terminals, and the air around it.
+pub const PANE_HEAD: Pixels = px(28.);
+pub const PANE_GAP: Pixels = px(3.);
+/// What the mouse can take hold of between two of them.
+pub const PANE_EDGE: Pixels = px(8.);
+/// The least room for one of them, in letters.
+pub const PANE_COLUMNS: u16 = 20;
+pub const PANE_LINES: u16 = 4;
+/// What the edges and heads of two of them take together, in letters.
+pub const PANE_SPARE: u16 = 6;
 /// The stripe beside a command, and how far it stands from the edge.
 pub const BLOCK_STRIPE: Pixels = px(3.);
 pub const BLOCK_EDGE: Pixels = px(6.);

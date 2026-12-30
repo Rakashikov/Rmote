@@ -37,8 +37,8 @@ use rmote_core::{
 
 use crate::{
     actions::{
-        CONTEXT, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab, QuickConnect,
-        Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
+        CONTEXT, ClosePane, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab,
+        QuickConnect, Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
     block_view::{ended_with, lasts},
     completion_list::Sight,
@@ -67,6 +67,9 @@ use crate::{
 };
 
 mod commands;
+mod panes;
+
+use panes::Tab;
 
 pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
@@ -128,6 +131,7 @@ pub struct Workspace {
     asking: Option<(Entity<Connection>, DialogId)>,
     tabs: Vec<Tab>,
     active: usize,
+    next_pane: u64,
     effects: Entity<Effects>,
     intro: Entity<Intro>,
     /// The start page comes into sight.
@@ -149,6 +153,8 @@ const WAIT_FOR_FILES: Duration = Duration::from_millis(300);
 /// What the user wants to be rid of.
 #[derive(Clone)]
 enum End {
+    /// The last one ends with its tab.
+    Pane(Entity<Terminal>),
     Tab(Entity<Terminal>),
     /// The tabs on it stay.
     Connection(Entity<Connection>),
@@ -168,8 +174,8 @@ pub(crate) struct AtStake {
 }
 
 impl AtStake {
-    fn of(tab: &Tab, cx: &App) -> Self {
-        let Some(files) = &tab.files else {
+    fn of(pane: &Pane, cx: &App) -> Self {
+        let Some(files) = &pane.files else {
             return Self::default();
         };
         let files = files.read(cx);
@@ -181,7 +187,10 @@ impl AtStake {
     }
 }
 
-struct Tab {
+/// One terminal of a tab, or the files that are all there is in it.
+struct Pane {
+    /// By which its tab knows where it is.
+    id: u64,
     /// Of a program. A server has its own.
     name: SharedString,
     /// Its number in the list, when it is a system on this computer.
@@ -193,12 +202,10 @@ struct Tab {
     /// Those of this computer. Only a tab without a terminal has them: it is never drawn, so no
     /// shell begins.
     local: Option<Entity<LocalFiles>>,
-    /// How a long command ended while nobody looked: well or not.
-    news: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl Tab {
+impl Pane {
     /// Its number in the list.
     fn host(&self, cx: &App) -> Option<u64> {
         let connection = self.connection(cx);
@@ -393,6 +400,7 @@ impl Workspace {
             asking: None,
             tabs: Vec::new(),
             active: 0,
+            next_pane: 0,
             effects: Effects::install(cx),
             intro: cx.new(|_| Intro::new()),
             arriving: Entrance::default(),
@@ -449,7 +457,7 @@ impl Workspace {
     }
 
     /// What opens it again.
-    fn place_of(&self, tab: &Tab, cx: &App) -> TabPlace {
+    fn place_of(&self, tab: &Pane, cx: &App) -> TabPlace {
         match tab.terminal.read(cx).source() {
             Source::Program(program) => {
                 let hosts = self.library.read(cx).hosts();
@@ -653,7 +661,7 @@ impl Workspace {
 
     /// Nobody asks a server for files that nobody sees.
     fn show_files(&self, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
+        for tab in self.panes() {
             let connection = tab.connection(cx);
             let wants = connection.is_some_and(|one| one.read(cx).options().shows_files);
             if let Some(panel) = tab.files.clone() {
@@ -761,11 +769,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self.tabs.iter().position(|tab| tab.terminal == *terminal) else {
+        let Some((ix, pane)) = self.find_pane(terminal) else {
             return;
         };
         let is_active = window.is_window_active();
-        let in_sight = !self.is_start && ix == self.active;
+        let in_sight = !self.is_start && ix == self.active && self.tabs[ix].shows(pane);
         let long = settings::get(cx).tells_after;
         let is_long = long.is_some_and(|long| finished.lasted.as_secs() >= long.into());
         if !is_long || in_sight && is_active {
@@ -775,8 +783,7 @@ impl Workspace {
         let tab = &mut self.tabs[ix];
         // The one in sight is seen as soon as the user comes back.
         tab.news = (!in_sight).then_some(is_well);
-        let connection = tab.connection(cx);
-        let name = connection.map_or_else(|| tab.name.clone(), |one| one.read(cx).name());
+        let name = tab.panes[pane].title(cx);
         let took = lasts(finished.lasted).unwrap_or_default();
         let command = finished.command.lines().next().unwrap_or_default();
         let command: String = command.chars().take(60).collect();
@@ -792,9 +799,8 @@ impl Workspace {
         };
         let note = note.on_click(move |_, window, cx| {
             view.update(cx, |this, cx| {
-                let ix = this.tabs.iter().position(|tab| tab.terminal == terminal);
-                if let Some(ix) = ix {
-                    this.activate(ix, window, cx);
+                if let Some((ix, pane)) = this.find_pane(&terminal) {
+                    this.go_to(ix, pane, window, cx);
                 }
             });
         });
@@ -820,7 +826,11 @@ impl Workspace {
         }
         let host = one.host().and_then(|id| self.host(id, cx));
         let wants = host.is_some_and(|host| host.options.bookmark.tells_of_loss);
-        let in_sight = self.is_in_sight(connection, cx);
+        let tab = self.tabs.get(self.active).filter(|_| !self.is_start);
+        let in_sight = tab.is_some_and(|tab| {
+            let mut panes = tab.panes.iter().enumerate();
+            panes.any(|(ix, pane)| tab.shows(ix) && pane.connection(cx) == Some(connection))
+        });
         if wants && !(in_sight && window.is_window_active()) {
             let text = format!("{}: connection lost", one.name());
             window.push_notification(Notification::warning(text).autohide(false), cx);
@@ -880,14 +890,14 @@ impl Workspace {
 
     /// How far the files of a tab are, from 0 to 1. `None` when nothing is on its way.
     pub fn progress(&self, ix: usize, cx: &App) -> Option<f32> {
-        let transfers = self.tabs.get(ix)?.connection(cx)?.read(cx).transfers();
-        progress(transfers)
+        let mut panes = self.tabs.get(ix)?.panes.iter();
+        panes.find_map(|pane| progress(pane.connection(cx)?.read(cx).transfers()))
     }
 
     /// Of a tab of this server, best the one in sight.
     pub(crate) fn connection_of<'a>(&self, id: u64, cx: &'a App) -> Option<&'a Entity<Connection>> {
-        let ix = self.tab_of(id, cx)?;
-        self.tabs.get(ix)?.connection(cx)
+        let (ix, pane) = self.tab_of(id, cx)?;
+        self.tabs.get(ix)?.panes.get(pane)?.connection(cx)
     }
 
     /// The one to this address that belongs to no server of the list.
@@ -896,7 +906,7 @@ impl Workspace {
         address: &Address,
         cx: &'a App,
     ) -> Option<&'a Entity<Connection>> {
-        let connections = self.tabs.iter().filter_map(|tab| tab.connection(cx));
+        let connections = self.panes().filter_map(|tab| tab.connection(cx));
         let mut there = connections.filter(|one| {
             let one = one.read(cx);
             one.host().is_none() && one.address() == address
@@ -904,13 +914,14 @@ impl Workspace {
         there.next()
     }
 
-    fn tab_of(&self, id: u64, cx: &App) -> Option<usize> {
-        let host = |tab: &Tab| tab.host(cx);
-        let is_it = |tab: &Tab| host(tab) == Some(id);
-        match self.tabs.get(self.active).filter(|tab| is_it(tab)) {
-            Some(_) => Some(self.active),
-            None => self.tabs.iter().position(is_it),
+    /// Also which of its panes.
+    fn tab_of(&self, id: u64, cx: &App) -> Option<(usize, usize)> {
+        let active = self.tabs.get(self.active);
+        if active.is_some_and(|tab| tab.host(cx) == Some(id)) {
+            return Some((self.active, active?.active));
         }
+        let pane = self.panes().find(|pane| pane.host(cx) == Some(id))?;
+        self.find_pane(&pane.terminal)
     }
 
     pub(crate) fn host_in_sight(&self, cx: &App) -> Option<u64> {
@@ -922,7 +933,7 @@ impl Workspace {
 
     /// Whether a shell of this computer with this name is open.
     pub(crate) fn runs(&self, name: &str, cx: &App) -> bool {
-        self.tabs.iter().any(|tab| {
+        self.panes().any(|tab| {
             let is_open = *tab.terminal.read(cx).state() == State::Runs;
             let is_plain = tab.connection(cx).is_none() && tab.system.is_none();
             is_open && is_plain && tab.name == name
@@ -948,6 +959,13 @@ impl Workspace {
         // On the start page no tab is in sight.
         if self.is_start {
             self.leave_start(window, cx);
+        } else if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.panes.len() > 1)
+        {
+            let terminal = self.tabs[self.active].terminal.clone();
+            self.close_pane(terminal, window, cx);
         } else {
             self.close(self.active, window, cx);
         }
@@ -982,12 +1000,11 @@ impl Workspace {
     ) {
         // Several tabs may share a connection, and any of them may hold a file of it.
         let held: Vec<_> = self
-            .tabs
-            .iter()
+            .panes()
             .filter(|tab| AtStake::of(tab, cx) != AtStake::default())
             .filter_map(|tab| tab.connection(cx).cloned())
             .collect();
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
             let hosts = library.read(cx).hosts();
             let Some(host) = tab.host(cx).and_then(|id| hosts.host(id)).cloned() else {
                 continue;
@@ -1116,11 +1133,11 @@ impl Workspace {
 
     /// To its tab, or in a new one when there is none.
     pub fn open_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.tab_of(id, cx) else {
+        let Some((ix, pane)) = self.tab_of(id, cx) else {
             self.connect_host(id, window, cx);
             return;
         };
-        self.activate(ix, window, cx);
+        self.go_to(ix, pane, window, cx);
         if let Some(tab) = self.tabs.get(ix).filter(|tab| tab.system.is_some()) {
             // Nothing happens to one that runs.
             tab.terminal.clone().update(cx, Terminal::restart);
@@ -1260,6 +1277,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pane = self.new_pane(source, system, window, cx);
+        self.tabs.push(Tab::new(pane));
+    }
+
+    fn new_pane(
+        &mut self,
+        source: Source,
+        system: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
         let begin_in = self.begin_in.take();
         let id = match &source {
             Source::Program(_) => system,
@@ -1304,7 +1332,7 @@ impl Workspace {
                         this.share_the_vault(cx);
                     },
                 ));
-                let mut others = self.tabs.iter();
+                let mut others = self.panes();
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
                 // Another tab on this server stays what it is, also when the list says something new.
                 let is_sftp = other.map_or(is_sftp, |tab| tab.local.is_some());
@@ -1365,7 +1393,11 @@ impl Workspace {
             window,
             |this, terminal, event, window, cx| match event {
                 TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
-                TerminalEvent::Folder(path) => this.follow_shell(terminal, path, window, cx),
+                TerminalEvent::Folder(path) => {
+                    this.follow_shell(terminal, path, window, cx);
+                    // It stands above a pane.
+                    cx.notify();
+                }
                 TerminalEvent::Advice(what) => {
                     // Once for every server is enough.
                     let host = match terminal.read(cx).source() {
@@ -1394,16 +1426,17 @@ impl Workspace {
                 TerminalEvent::Copy(_) | TerminalEvent::Arrived(None) => {}
             },
         ));
-        self.tabs.push(Tab {
+        self.next_pane += 1;
+        Pane {
+            id: self.next_pane,
             name,
             system,
             terminal,
             view,
             files,
             local,
-            news: None,
             _subscriptions: subscriptions,
-        });
+        }
     }
 
     /// The question that waits in the tab in sight. Those of other tabs wait until they are.
@@ -1443,7 +1476,7 @@ impl Workspace {
             let question = connection.read(cx).question();
             matches!(question, Some(Question::Unlock { .. }))
         };
-        let connections = self.tabs.iter().filter_map(|tab| tab.connection(cx));
+        let connections = self.panes().filter_map(|tab| tab.connection(cx));
         let waiting = connections.filter(|connection| waits(connection, cx));
         let waiting: Vec<_> = waiting.cloned().collect();
         if waiting.is_empty() {
@@ -1523,10 +1556,11 @@ impl Workspace {
     }
 
     pub fn waits_for_the_user(&self, ix: usize, cx: &App) -> bool {
-        self.tabs
-            .get(ix)
-            .and_then(|tab| tab.connection(cx))
-            .is_some_and(|connection| connection.read(cx).question().is_some())
+        let mut panes = self.tabs.get(ix).into_iter().flat_map(|tab| &tab.panes);
+        panes.any(|pane| {
+            let connection = pane.connection(cx);
+            connection.is_some_and(|one| one.read(cx).question().is_some())
+        })
     }
 
     pub fn connection<'a>(&self, cx: &'a App) -> Option<&'a Entity<Connection>> {
@@ -1569,15 +1603,34 @@ impl Workspace {
         }
     }
 
-    /// What of its files would end with it.
-    fn held_by(&self, end: &End, cx: &App) -> AtStake {
-        let ended = self.tabs.iter().filter(|tab| match end {
-            End::Tab(terminal) => tab.terminal == *terminal,
-            End::Connection(connection) => tab.connection(cx) == Some(connection),
+    /// Whether this one goes with it.
+    fn is_ended(&self, end: &End, pane: &Pane, cx: &App) -> bool {
+        match end {
+            End::Pane(terminal) => pane.terminal == *terminal,
+            End::Tab(terminal) => {
+                let tab = self
+                    .find_pane(terminal)
+                    .and_then(|(ix, _)| self.tabs.get(ix));
+                tab.is_some_and(|tab| tab.panes.iter().any(|one| one.id == pane.id))
+            }
+            End::Connection(connection) => pane.connection(cx) == Some(connection),
             End::Window | End::Program => true,
+        }
+    }
+
+    /// What of its files would end with it. Panes that stay keep those of their server.
+    fn held_by(&self, end: &End, cx: &App) -> AtStake {
+        let connections = self.ended_by(end, cx);
+        let ended = self.panes().filter(|pane| match end {
+            End::Pane(_) => {
+                let connection = pane.connection(cx);
+                self.is_ended(end, pane, cx)
+                    && connection.is_some_and(|one| connections.contains(one))
+            }
+            _ => self.is_ended(end, pane, cx),
         });
-        ended.fold(AtStake::default(), |all, tab| {
-            let one = AtStake::of(tab, cx);
+        ended.fold(AtStake::default(), |all, pane| {
+            let one = AtStake::of(pane, cx);
             AtStake {
                 open: all.open + one.open,
                 unsent: all.unsent + one.unsent,
@@ -1588,23 +1641,16 @@ impl Workspace {
 
     /// Whose transfers would stop.
     fn ended_by(&self, end: &End, cx: &App) -> Vec<Entity<Connection>> {
-        let is_ended = |tab: &&Tab| match end {
-            End::Tab(terminal) => tab.terminal == *terminal,
-            End::Connection(connection) => tab.connection(cx) == Some(connection),
-            End::Window | End::Program => true,
-        };
-        let connections = self.tabs.iter().filter(is_ended);
-        let connections = connections.filter_map(|tab| tab.connection(cx).cloned());
+        let ended = self.panes().filter(|pane| self.is_ended(end, pane, cx));
+        let connections = ended.filter_map(|pane| pane.connection(cx).cloned());
         let mut connections: Vec<_> = connections.collect();
         connections.sort_unstable_by_key(Entity::entity_id);
         connections.dedup();
-        if let End::Tab(terminal) = end {
-            // It goes on in another tab.
+        if let End::Tab(_) | End::Pane(_) = end {
+            // It goes on in another one.
             connections.retain(|connection| {
-                let others = self.tabs.iter().filter(|tab| tab.terminal != *terminal);
-                !others
-                    .into_iter()
-                    .any(|tab| tab.connection(cx) == Some(connection))
+                let mut others = self.panes().filter(|pane| !self.is_ended(end, pane, cx));
+                !others.any(|pane| pane.connection(cx) == Some(connection))
             });
         }
         connections
@@ -1613,14 +1659,15 @@ impl Workspace {
     /// Whether nothing is lost. Otherwise it asks, and does it later.
     /// Whether the user wants to be asked before this tab goes.
     fn is_missed(&self, end: &End, cx: &App) -> bool {
-        let End::Tab(terminal) = end else {
+        if !matches!(end, End::Tab(_) | End::Pane(_)) {
             return false;
-        };
+        }
         let works = |terminal: &Terminal| match terminal.source() {
             Source::Program(_) => false,
             Source::Server(connection) => connection.read(cx).works(),
         };
-        settings::get(cx).asks_before_closing && works(terminal.read(cx))
+        let mut ended = self.panes().filter(|pane| self.is_ended(end, pane, cx));
+        settings::get(cx).asks_before_closing && ended.any(|pane| works(pane.terminal.read(cx)))
     }
 
     fn may_end(&mut self, end: End, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1705,9 +1752,12 @@ impl Workspace {
         });
         let stopping: Vec<_> = stopping.collect();
         if let End::Tab(terminal) = &end
-            && let Some(ix) = self.tabs.iter().position(|tab| tab.terminal == *terminal)
+            && let Some((ix, _)) = self.find_pane(terminal)
         {
             self.close_now(ix, window, cx);
+        }
+        if let End::Pane(terminal) = &end {
+            self.close_pane_now(terminal, window, cx);
         }
         cx.spawn_in(window, async move |_, cx| {
             for one in stopping {
@@ -1717,7 +1767,7 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 drop(connections);
                 match end {
-                    End::Tab(_) => {}
+                    End::Tab(_) | End::Pane(_) => {}
                     End::Connection(connection) => {
                         connection.update(cx, Connection::disconnect);
                     }
@@ -1787,27 +1837,13 @@ impl Workspace {
     fn render_tab(&self, ix: usize, tab: &Tab, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let is_active = ix == self.active && !self.is_on_start();
-        let terminal = tab.terminal.read(cx);
         let connection = tab.connection(cx).map(|connection| connection.read(cx));
-        let is_running = tab.local.is_some() || *terminal.state() == State::Runs;
-        let is_full = is_running && connection.is_none_or(Connection::works);
         let host = tab.host(cx).and_then(|id| self.host(id, cx));
         let own = host.and_then(|host| host.options.bookmark.color);
-        let shape = match connection {
-            _ if is_full => Dot::Full,
-            Some(connection) if !connection.works() => connection.dot(),
-            _ => Dot::Hollow,
-        };
-        let dot_color = match connection {
-            // White belongs to no folder.
-            Some(connection) if connection.question().is_some() => colors.foreground,
-            Some(connection) if connection.is_lost() => colors.danger,
-            Some(connection) => self.color_of(connection, cx),
-            None => own.map_or_else(theme::this_computer, |own| theme::folder(Some(own))),
-        };
-        let name = connection.map_or_else(|| tab.name.clone(), Connection::name);
+        let (dot_color, shape) = self.dot_of(tab, cx);
+        let name = tab.title(cx);
         let progress = self.progress(ix, cx);
-        let waits = connection.is_some_and(|one| one.question().is_some());
+        let waits = self.waits_for_the_user(ix, cx);
         let icon = if tab.local.is_some() {
             Some(IconName::FolderOpen)
         } else if connection.is_none() {
@@ -1877,6 +1913,15 @@ impl Workspace {
                     .text_color(colors.muted_foreground)
             }))
             .child(div().flex_1().min_w_0().truncate().child(name))
+            .children((tab.panes.len() > 1).then(|| {
+                div()
+                    .id(("panes of tab", ix))
+                    .test_support()
+                    .flex_none()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(colors.muted_foreground)
+                    .child(tab.panes.len().to_string())
+            }))
             .children(tab.news.map(|is_well| {
                 let color = if is_well {
                     theme::succeeded()
@@ -2236,7 +2281,7 @@ impl Workspace {
 
     fn render_active(&self, tab: &Tab, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(connection) = tab.connection(cx) else {
-            return tab.view.clone().into_any_element();
+            return self.render_panes(tab, cx);
         };
         v_flex()
             .size_full()
@@ -2257,7 +2302,7 @@ impl Workspace {
                         (Some(local), Some(files)) => {
                             middle.child(self.render_both(local, files, cx))
                         }
-                        _ => middle.child(tab.view.clone()),
+                        _ => middle.child(self.render_panes(tab, cx)),
                     }),
             )
             .into_any_element()
@@ -2466,8 +2511,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
                 this.duplicate_active(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
                 this.close_active(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.has_tab() {
+                    this.close(this.active, window, cx);
+                } else {
+                    this.leave_start(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {

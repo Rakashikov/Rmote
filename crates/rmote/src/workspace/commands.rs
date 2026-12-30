@@ -46,6 +46,13 @@ impl Workspace {
             is_over,
             is_listed: id.is_some_and(|id| self.library.read(cx).hosts().host(id).is_some()),
             has_files: files.is_some(),
+            has_panes: tab.is_some_and(|tab| tab.panes.len() > 1),
+            can_split: tab.is_some_and(|tab| {
+                [true, false]
+                    .iter()
+                    .any(|way| tab.refusal(*way, cx).is_none())
+            }),
+            is_whole: tab.is_some_and(|tab| tab.is_whole),
             has_picked: files.is_some_and(|panel| !panel.picked().is_empty()),
             shows_servers: !self.servers_hidden,
             can_hide_files: self.can_hide_files(cx),
@@ -69,6 +76,7 @@ impl Workspace {
     }
 
     pub(super) fn listen<E: InteractiveElement>(&self, root: E, cx: &Context<Self>) -> E {
+        let root = self.listen_for_panes(root, cx);
         root.on_action(cx.listener(|this, _: &NewConnection, window, cx| {
             this.add_host(window, cx);
         }))

@@ -901,6 +901,31 @@ async fn closing_the_last_tab_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_last_pane_of_a_server_asks_first(cx: &mut TestAppContext) {
+    let tree = home();
+    slow(&tree);
+    let (_before, window) = open(&tree, cx).await;
+    window.keys("alt-shift--", cx);
+    window.prompt(cx);
+    let big = window.here("big", &vec![7; BIG]);
+    window.drop_on("file list", &[&big], cx);
+    window.until_transfer("a start", cx, |state| matches!(state, State::Runs { .. }));
+    let panes = |cx: &mut TestAppContext| {
+        let terminals = window.view.read_with(cx, |view, _| view.terminals());
+        terminals.len()
+    };
+    // The other pane keeps the connection, and with it the files.
+    window.keys("ctrl-shift-w", cx);
+    assert_eq!(panes(cx), 1);
+    assert!(!window.sees("still running", cx));
+    window.keys("ctrl-shift-w", cx);
+    window.until_seen("still running", cx);
+    assert_eq!(window.count(cx), 1);
+    window.click("stop and close", cx);
+    window.until("no tab", cx, |cx| window.count(cx) == 0);
+}
+
+#[gpui_kit::test]
 async fn closing_the_window_asks_first(cx: &mut TestAppContext) {
     let tree = home();
     slow(&tree);
