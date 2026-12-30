@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
     ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _,
@@ -57,7 +57,24 @@ enum Kept {
     Letters(String),
 }
 
+/// Something for the program, before it has become bytes: they are not the same for every one.
+#[derive(Clone, Debug)]
+pub(crate) enum Typed {
+    Key(Keystroke),
+    Letters(String),
+    Pasted(String),
+    /// For the line of the shell, and whether it shall run.
+    Command(String, bool),
+}
+
+/// The window has to say who gets it.
+pub(crate) struct Handed(pub Typed);
+
+impl EventEmitter<Handed> for TerminalView {}
+
 pub struct TerminalView {
+    /// What is typed here goes to others, too.
+    is_together: bool,
     terminal: Entity<Terminal>,
     focus: FocusHandle,
     /// What an input method has not finished yet.
@@ -149,6 +166,7 @@ impl TerminalView {
             }),
         ];
         Self {
+            is_together: false,
             terminal,
             focus,
             unfinished: None,
@@ -229,6 +247,12 @@ impl TerminalView {
             held: held(keystroke.modifiers),
         };
         let bytes = press(&key, self.terminal.read(cx).modes());
+        if self.is_together {
+            if bytes.is_some() {
+                cx.emit(Handed(Typed::Key(keystroke.clone())));
+            }
+            return bytes.is_some();
+        }
         if self.list.read(cx).is_waiting() {
             if keystroke.modifiers.control && keystroke.key == "c" {
                 self.finish_waiting(cx);
@@ -255,6 +279,10 @@ impl TerminalView {
     }
 
     fn type_letters(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.is_together {
+            cx.emit(Handed(Typed::Letters(text.to_owned())));
+            return;
+        }
         self.ghost.type_letters(text);
         self.list.update(cx, |list, _| list.press());
         let bytes = text.as_bytes().to_vec();
@@ -280,6 +308,45 @@ impl TerminalView {
         }
     }
 
+    /// From now on the window says who gets what is typed here.
+    pub(crate) fn set_together(&mut self, is_together: bool, cx: &mut Context<Self>) {
+        self.finish_waiting(cx);
+        self.is_together = is_together;
+        self.ghost.press();
+        self.ghost.hide();
+        self.list.update(cx, CompletionList::hide);
+        cx.notify();
+    }
+
+    /// Something that was typed here or elsewhere, in the words of the program in this one.
+    pub(crate) fn receive(&mut self, typed: &Typed, window: &mut Window, cx: &mut Context<Self>) {
+        match typed {
+            Typed::Key(keystroke) => {
+                if keystroke.modifiers.control && keystroke.key == "c" {
+                    self.terminal
+                        .update(cx, |terminal, _| terminal.stop_pasting());
+                }
+                let key = Key {
+                    name: &keystroke.key,
+                    text: keystroke.key_char.as_deref(),
+                    held: held(keystroke.modifiers),
+                };
+                self.terminal.update(cx, |terminal, cx| {
+                    if let Some(bytes) = press(&key, terminal.modes()) {
+                        terminal.send(bytes, cx);
+                    }
+                });
+            }
+            Typed::Letters(letters) => {
+                let bytes = letters.as_bytes().to_vec();
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.send(bytes, cx));
+            }
+            Typed::Pasted(text) => self.paste_text(text, cx),
+            Typed::Command(command, runs) => self.insert_alone(command, *runs, window, cx),
+        }
+    }
+
     /// Something comes that is no key. It must not overtake them.
     fn finish_waiting(&mut self, cx: &mut Context<Self>) {
         while self.list.read(cx).is_waiting() {
@@ -294,7 +361,7 @@ impl TerminalView {
         let line = terminal.line();
         let is_other = self.ghost.see(line.as_ref());
         // While an input method is at work, or a paste, nobody chooses anything.
-        let is_busy = self.unfinished.is_some() || terminal.is_pasting();
+        let is_busy = self.is_together || self.unfinished.is_some() || terminal.is_pasting();
         let (has_line, is_settled) = (line.is_some(), self.ghost.is_settled());
         let line = line.filter(|_| !is_busy);
         let is_moved = self
@@ -318,6 +385,10 @@ impl TerminalView {
 
     fn after_the_pause(&mut self, cx: &mut Context<Self>) {
         self.pausing = None;
+        // The others would not get what is chosen.
+        if self.is_together {
+            return;
+        }
         self.ghost.settle();
         if self.unfinished.is_none() && self.terminal.read(cx).is_at_end() {
             self.list.update(cx, CompletionList::rest);
@@ -410,6 +481,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_together {
+            cx.emit(Handed(Typed::Command(command.to_owned(), runs)));
+        } else {
+            self.insert_alone(command, runs, window, cx);
+        }
+    }
+
+    fn insert_alone(
+        &mut self,
+        command: &str,
+        runs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_waiting(cx);
         let (is_free, knows, modes) = {
             let terminal = self.terminal.read(cx);
@@ -424,7 +509,8 @@ impl TerminalView {
         self.press_other(cx);
         self.terminal.update(cx, Terminal::clear_line);
         let has_lines = command.contains(['\n', '\r']);
-        if has_lines && (runs || !modes.bracketed_paste) {
+        // The window has asked for all of them.
+        if has_lines && !self.is_together && (runs || !modes.bracketed_paste) {
             self.ask_to_paste(command.to_owned(), runs, window, cx);
             return;
         }
@@ -749,7 +835,9 @@ impl TerminalView {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return;
         };
-        if paste_starts_commands(&text, self.terminal.read(cx).modes()) {
+        if self.is_together {
+            cx.emit(Handed(Typed::Pasted(text)));
+        } else if paste_starts_commands(&text, self.terminal.read(cx).modes()) {
             self.ask_to_paste(text, false, window, cx);
         } else {
             self.paste_text(&text, cx);

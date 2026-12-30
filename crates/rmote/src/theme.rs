@@ -163,6 +163,8 @@ pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);
 /// The bar above one of several terminals, and the air around it.
 pub const PANE_HEAD: Pixels = px(28.);
+/// Names the servers that hear what is typed.
+pub const TOGETHER_HEIGHT: Pixels = px(42.);
 pub const PANE_GAP: Pixels = px(3.);
 /// What the mouse can take hold of between two of them.
 pub const PANE_EDGE: Pixels = px(8.);
@@ -217,6 +219,11 @@ pub fn succeeded() -> Hsla {
 
 pub fn failed() -> Hsla {
     rgb(REMOVED).into()
+}
+
+/// Letters on the amber of a warning.
+pub fn on_warning() -> Hsla {
+    rgb(0x0020_1503).into()
 }
 
 /// The colour of the main action, of marks and of links.

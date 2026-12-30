@@ -46,6 +46,7 @@ actions!(
         QuickConnect,
         NewConnection,
         CloseStart,
+        TypeTogether,
         SplitRight,
         SplitDown,
         SplitRightWith,
@@ -123,6 +124,8 @@ pub fn init(cx: &mut App) {
     let here = Some(TERMINAL);
     // Ctrl with a letter belongs to the program.
     cx.bind_keys([
+        // Also below, for the whole window. A build for tests has a key of the library in between.
+        KeyBinding::new("ctrl-shift-i", TypeTogether, here),
         KeyBinding::new("ctrl-shift-c", Copy, here),
         KeyBinding::new("ctrl-insert", Copy, here),
         KeyBinding::new("ctrl-shift-v", Paste, here),
@@ -166,6 +169,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-alt-right", PaneRight, window),
         KeyBinding::new("ctrl-alt-up", PaneUp, window),
         KeyBinding::new("ctrl-alt-down", PaneDown, window),
+        KeyBinding::new("ctrl-shift-i", TypeTogether, window),
         KeyBinding::new("ctrl-shift-enter", ToggleWholeTab, window),
         KeyBinding::new("ctrl-tab", NextTab, window),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
@@ -224,6 +228,7 @@ pub struct Reach {
     pub has_picked: bool,
     /// There is another pane beside it.
     pub has_panes: bool,
+    pub is_together: bool,
     pub can_split: bool,
     pub is_whole: bool,
     pub shows_servers: bool,
@@ -245,6 +250,7 @@ impl Default for Reach {
             has_files: false,
             has_picked: false,
             has_panes: false,
+            is_together: false,
             can_split: false,
             is_whole: false,
             shows_servers: true,
@@ -321,6 +327,7 @@ pub fn menus(reach: &Reach) -> [Menu; 7] {
             when(terminal, "Type It Again", RepeatCommand),
             when(terminal, "Hide or Show Its Output", FoldOutput),
             line(),
+            when(terminal, "Type into Several Servers…", TypeTogether).checked(reach.is_together),
             when(terminal, "Mark Commands Here", HookHere),
         ]),
         Menu::new("Server").items([

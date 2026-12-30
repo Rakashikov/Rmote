@@ -51,6 +51,7 @@ impl Workspace {
                     .iter()
                     .any(|way| tab.refusal(*way, cx).is_none())
             }),
+            is_together: self.is_typing_together(),
             is_whole: tab.is_some_and(|tab| tab.is_whole),
             has_picked: files.is_some_and(|panel| !panel.picked().is_empty()),
             shows_servers: !self.servers_hidden,

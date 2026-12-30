@@ -59,7 +59,7 @@ use crate::{
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
-    terminal_view::TerminalView,
+    terminal_view::{Handed, TerminalView},
     theme,
     transfer_list::{Downloads, progress, unfinished},
     unlock,
@@ -68,6 +68,9 @@ use crate::{
 
 mod commands;
 mod panes;
+mod together;
+
+use together::Together;
 
 use panes::{Tab, WholeTab, whole_tabs};
 
@@ -132,6 +135,7 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     next_pane: u64,
+    together: Together,
     effects: Entity<Effects>,
     intro: Entity<Intro>,
     /// The start page comes into sight.
@@ -401,6 +405,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             next_pane: 0,
+            together: Together::default(),
             effects: Effects::install(cx),
             intro: cx.new(|_| Intro::new()),
             arriving: Entrance::default(),
@@ -1395,10 +1400,22 @@ impl Workspace {
         });
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(
+            &view,
+            window,
+            |this, view, Handed(typed), window, cx| {
+                let terminal = view.read(cx).terminal().clone();
+                this.hand_on(&terminal, typed.clone(), window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &terminal,
             window,
             |this, terminal, event, window, cx| match event {
-                TerminalEvent::Title | TerminalEvent::State | TerminalEvent::Size => cx.notify(),
+                TerminalEvent::Title | TerminalEvent::Size => cx.notify(),
+                TerminalEvent::State => {
+                    this.follow_together(window, cx);
+                    cx.notify();
+                }
                 TerminalEvent::Folder(path) => {
                     this.follow_shell(terminal, path, window, cx);
                     // It stands above a pane.
@@ -1788,6 +1805,7 @@ impl Workspace {
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = self.tabs.get(ix).map(|tab| self.whole_place_of(tab, cx));
         self.tabs.remove(ix);
+        self.follow_together(window, cx);
         if let Some(closed) = closed {
             self.keep_closed(closed);
         }
@@ -1850,6 +1868,10 @@ impl Workspace {
         let name = tab.title(cx);
         let progress = self.progress(ix, cx);
         let waits = self.waits_for_the_user(ix, cx);
+        let hears = tab
+            .panes
+            .iter()
+            .any(|pane| self.is_together(&pane.terminal));
         let icon = if tab.local.is_some() {
             Some(IconName::FolderOpen)
         } else if connection.is_none() {
@@ -1938,6 +1960,12 @@ impl Workspace {
                     .id(("tab news", ix))
                     .test_support()
                     .child(dot(color, Dot::Full))
+            }))
+            .children(hears.then(|| {
+                Icon::new(IconName::RadioTower)
+                    .flex_none()
+                    .size(theme::SMALL_ICON)
+                    .text_color(colors.warning)
             }))
             .children(waits.then(|| {
                 Icon::new(IconName::CircleQuestionMark)
@@ -2566,6 +2594,7 @@ impl Render for Workspace {
                 ),
             )
             .child(self.render_toolbar(window, cx))
+            .children(self.render_together(cx))
             .child(
                 h_flex()
                     .flex_1()

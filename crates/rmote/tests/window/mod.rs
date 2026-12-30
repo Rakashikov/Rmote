@@ -16,7 +16,7 @@ use std::{
 use crate::server::{Rules, Server, new_key};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    PlatformInput, TestAppContext, Window, WindowOptions,
+    PlatformInput, TestAppContext, VisualTestContext, Window, WindowOptions,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rmote::{
@@ -365,5 +365,41 @@ impl Fixture {
             let place = found.bounds().center();
             window.drag(place, place, cx);
         });
+    }
+
+    /// In the order in which one reads.
+    pub fn panes(&self, cx: &mut TestAppContext) -> Vec<Entity<Terminal>> {
+        self.view.read_with(cx, |view, _| view.terminals())
+    }
+
+    pub fn pane(&self, cx: &mut TestAppContext) -> usize {
+        let (all, active) = (self.panes(cx), self.terminal(cx));
+        all.iter().position(|one| *one == active).unwrap()
+    }
+
+    pub fn text_of(&self, pane: usize, cx: &mut TestAppContext) -> String {
+        let terminal = self.panes(cx).remove(pane);
+        let snapshot = terminal.read_with(cx, |terminal, _| terminal.snapshot());
+        let rows: Vec<_> = snapshot.rows.iter().map(Row::text).collect();
+        rows.join("\n").trim_end().to_owned()
+    }
+
+    pub fn shells(&self, count: usize, cx: &mut TestAppContext) {
+        self.until("the shells", cx, |cx| {
+            let panes = self.panes(cx);
+            let runs = |one: &Entity<Terminal>, cx: &mut TestAppContext| {
+                one.read_with(cx, |one, _| *one.state() == State::Runs)
+            };
+            panes.len() == count && panes.iter().all(|one| runs(one, cx))
+        });
+        for pane in 0..count {
+            self.until("a prompt", cx, |cx| self.text_of(pane, cx).ends_with('$'));
+        }
+    }
+
+    pub fn resize(&self, width: f32, height: f32, cx: &mut TestAppContext) {
+        let inside = VisualTestContext::from_window(self.window, cx);
+        inside.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+        self.in_window(cx, |_, _| {});
     }
 }

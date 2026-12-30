@@ -7,53 +7,16 @@ mod window;
 
 use std::time::Duration;
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext, component::WindowExt as _, px, size};
+use gpui_kit::{Entity, TestAppContext, component::WindowExt as _, px};
 use rmote::{
     actions::{CloseTab, OpenFiles, SplitDown, SplitRight, SplitRightWith},
     place::{Place, TabPlace},
-    terminal::{Finished, State, Terminal, TerminalEvent},
+    terminal::{Finished, Terminal, TerminalEvent},
 };
 use rmote_core::{Change, Store};
-use rmote_terminal::Row;
 use window::{Before, Fixture, prepare};
 
 impl Fixture {
-    /// In the order in which one reads.
-    fn panes(&self, cx: &mut TestAppContext) -> Vec<Entity<Terminal>> {
-        self.view.read_with(cx, |view, _| view.terminals())
-    }
-
-    fn pane(&self, cx: &mut TestAppContext) -> usize {
-        let (all, active) = (self.panes(cx), self.terminal(cx));
-        all.iter().position(|one| *one == active).unwrap()
-    }
-
-    fn text_of(&self, pane: usize, cx: &mut TestAppContext) -> String {
-        let terminal = self.panes(cx).remove(pane);
-        let snapshot = terminal.read_with(cx, |terminal, _| terminal.snapshot());
-        let rows: Vec<_> = snapshot.rows.iter().map(Row::text).collect();
-        rows.join("\n").trim_end().to_owned()
-    }
-
-    fn shells(&self, count: usize, cx: &mut TestAppContext) {
-        self.until("the shells", cx, |cx| {
-            let panes = self.panes(cx);
-            let runs = |one: &Entity<Terminal>, cx: &mut TestAppContext| {
-                one.read_with(cx, |one, _| *one.state() == State::Runs)
-            };
-            panes.len() == count && panes.iter().all(|one| runs(one, cx))
-        });
-        for pane in 0..count {
-            self.until("a prompt", cx, |cx| self.text_of(pane, cx).ends_with('$'));
-        }
-    }
-
-    fn resize(&self, width: f32, height: f32, cx: &mut TestAppContext) {
-        let inside = VisualTestContext::from_window(self.window, cx);
-        inside.simulate_resize(size(px(width), px(height)));
-        self.in_window(cx, |_, _| {});
-    }
-
     fn acts(&self, action: impl gpui_kit::Action, cx: &mut TestAppContext) {
         self.in_window(cx, |window, cx| {
             window.dispatch_action(Box::new(action), cx);

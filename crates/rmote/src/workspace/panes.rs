@@ -21,7 +21,7 @@ use super::{End, Pane, Workspace};
 use crate::{
     actions::{
         ClosePane, PaneDown, PaneLeft, PaneRight, PaneUp, SplitDown, SplitDownWith, SplitRight,
-        SplitRightWith, ToggleWholeTab,
+        SplitRightWith, ToggleWholeTab, TypeTogether,
     },
     connection::Connection,
     controls::{self, Dot, dot},
@@ -92,7 +92,7 @@ impl Tab {
     }
 
     /// In the order in which one reads.
-    fn in_order(&self) -> impl Iterator<Item = &Pane> {
+    pub fn in_order(&self) -> impl Iterator<Item = &Pane> {
         let ids = self.tree.ids().into_iter();
         ids.filter_map(|id| self.panes.get(self.index(id)?))
     }
@@ -396,6 +396,7 @@ impl Workspace {
         tab.panes.remove(gone);
         tab.active = next.and_then(|id| tab.index(id)).unwrap_or_default();
         tab.is_whole = false;
+        self.follow_together(window, cx);
         if ix == self.active && !self.is_start {
             self.activate(ix, window, cx);
         }
@@ -414,6 +415,9 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &SplitDownWith, window, cx| {
             this.choose_pane(false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &TypeTogether, window, cx| {
+            this.toggle_together(window, cx);
         }))
         .on_action(cx.listener(|this, _: &PaneLeft, window, cx| this.go(Way::Left, window, cx)))
         .on_action(cx.listener(|this, _: &PaneRight, window, cx| this.go(Way::Right, window, cx)))
@@ -446,7 +450,7 @@ impl Workspace {
     }
 
     pub(super) fn render_panes(&self, tab: &Tab, cx: &Context<Self>) -> AnyElement {
-        if tab.panes.len() == 1 {
+        if tab.panes.len() == 1 && !self.is_together(&tab.terminal) {
             return tab.view.clone().into_any_element();
         }
         if tab.is_whole {
@@ -593,7 +597,9 @@ impl Workspace {
             .overflow_hidden()
             .rounded(colors.radius)
             .border_1()
-            .border_color(if is_active {
+            .border_color(if self.is_together(&pane.terminal) {
+                colors.warning
+            } else if is_active {
                 colors.primary
             } else {
                 colors.border
@@ -668,6 +674,7 @@ impl Workspace {
             )
             .child(div().flex_1())
             .children(note.map(|note| quiet(note).flex_none()))
+            .children(self.render_part(pane, place, cx))
             .child(
                 controls::icon(("close pane", place))
                     .size(theme::SEGMENT_HEIGHT)

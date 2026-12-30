@@ -650,6 +650,28 @@ impl Screen {
         }
     }
 
+    /// Whether something waits for a password, as far as one can see. The letters of it would not
+    /// be shown.
+    pub fn asks_for_secret(&self) -> bool {
+        const WORDS: [&str; 6] = [
+            "password",
+            "passphrase",
+            "passcode",
+            "code",
+            "pin",
+            "пароль",
+        ];
+        if self.term.mode().contains(TermMode::ALT_SCREEN) || self.line().is_some() {
+            return false;
+        }
+        let point = self.term.grid().cursor.point;
+        let cells = &self.term.grid()[point.line];
+        let before = (0..point.column.0).map(|column| cells[Column(column)].c);
+        let before = before.collect::<String>().to_lowercase();
+        let mut words = before.split(|letter: char| !letter.is_alphanumeric());
+        before.trim_end().ends_with(':') && words.any(|word| WORDS.contains(&word))
+    }
+
     /// How many lines the view is above the end.
     pub fn offset(&self) -> usize {
         self.term.grid().display_offset()
@@ -879,6 +901,36 @@ mod tests {
 
     fn rows(screen: &Screen) -> Vec<String> {
         screen.snapshot().rows.iter().map(Row::text).collect()
+    }
+
+    #[test]
+    fn a_question_for_a_password_is_seen() {
+        let asks = |said: &str| {
+            let mut screen = Screen::new(Size::new(60, 4), Colors::default());
+            screen.feed(said.as_bytes());
+            screen.asks_for_secret()
+        };
+        for said in [
+            "[sudo] password for me: ",
+            "Password:",
+            "Enter passphrase for key '/home/me/.ssh/id': ",
+            "Пароль: ",
+            "(current) UNIX password: ",
+            "Verification code: ",
+            "first\r\nme@db's password: ",
+        ] {
+            assert!(asks(said), "{said}");
+        }
+        for said in [
+            "",
+            "me@web:~$ ",
+            "me@web:~$ grep password: notes",
+            "Password: \r\nme@web:~$ ",
+            "Username: ",
+            "\x1b[?1049hPassword: ",
+        ] {
+            assert!(!asks(said), "{said}");
+        }
     }
 
     #[test]

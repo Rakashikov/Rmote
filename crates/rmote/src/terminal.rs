@@ -324,6 +324,11 @@ impl Terminal {
         }
     }
 
+    /// Whether something in it waits for a password, as far as one can see.
+    pub fn asks_for_secret(&self) -> bool {
+        self.screen.lock().asks_for_secret()
+    }
+
     pub fn is_at_end(&self) -> bool {
         self.screen.lock().offset() == 0
     }
