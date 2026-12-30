@@ -44,6 +44,8 @@ pub mod settings;
 mod settings_window;
 mod sidebar;
 mod sidebar_questions;
+pub mod snippets;
+mod snippets_window;
 mod start;
 pub mod terminal;
 mod terminal_view;

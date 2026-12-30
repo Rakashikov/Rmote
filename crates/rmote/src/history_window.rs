@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, HighlightStyle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window,
+    UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, WindowExt as _,
@@ -44,6 +44,7 @@ struct Found {
 }
 
 pub(crate) struct HistoryWindow {
+    workspace: WeakEntity<Workspace>,
     view: Entity<TerminalView>,
     input: Entity<InputState>,
     own: Source,
@@ -70,7 +71,8 @@ impl Workspace {
         let hosts = self.library().read(cx).hosts().hosts().iter();
         let servers = hosts.map(|host| (host.name.clone().into(), Whose::Server(host.id)));
         let servers = servers.collect();
-        let history = cx.new(|cx| HistoryWindow::new(view, name, servers, window, cx));
+        let workspace = cx.weak_entity();
+        let history = cx.new(|cx| HistoryWindow::new(workspace, view, name, servers, window, cx));
         let shown = history.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
@@ -90,6 +92,7 @@ impl Workspace {
 
 impl HistoryWindow {
     fn new(
+        workspace: WeakEntity<Workspace>,
         view: Entity<TerminalView>,
         name: SharedString,
         servers: Vec<(SharedString, Whose)>,
@@ -118,6 +121,7 @@ impl HistoryWindow {
             cx.observe(&remembered, |this, _, cx| this.look(cx)),
         ];
         let mut this = Self {
+            workspace,
             view,
             input,
             own: Source { name, remembered },
@@ -197,6 +201,20 @@ impl HistoryWindow {
         // It may ask something: in a dialog after this one.
         window.defer(cx, move |window, cx| {
             view.update(cx, |view, cx| view.insert(&command, runs, window, cx));
+        });
+    }
+
+    /// Makes a snippet of it, in the window for them.
+    fn keep(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.found.get(ix) else {
+            return;
+        };
+        let (command, workspace) = (found.done.command.clone(), self.workspace.clone());
+        window.close_dialog(cx);
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.show_snippets(Some(command), window, cx);
+            });
         });
     }
 
@@ -289,10 +307,19 @@ impl HistoryWindow {
             .children(place.map(note))
             .child(note(ago(done.at, now, zone).into()))
             .child(
-                div()
+                h_flex()
                     .flex_none()
                     .invisible()
                     .group_hover("command", |button| button.visible())
+                    .child(
+                        controls::icon(("save command", ix))
+                            .icon(IconName::BookmarkPlus)
+                            .tooltip("Save as a snippet")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.keep(ix, window, cx);
+                            })),
+                    )
                     .child(
                         controls::icon(("forget", ix))
                             .icon(IconName::Trash)

@@ -190,6 +190,13 @@ impl Workspace {
         ];
         if reach.has_terminal {
             tools.extend(self.tools_of_panes(cx));
+            tools.push(
+                tool("show snippets", "Snippets", IconName::SquareCode)
+                    .tooltip("Commands you use often (Ctrl+Shift+S)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_snippets(None, window, cx);
+                    })),
+            );
         }
         if reach.is_remote {
             tools.push(

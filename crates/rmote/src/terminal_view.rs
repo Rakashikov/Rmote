@@ -55,6 +55,7 @@ use crate::{
     theme,
 };
 
+const UNSEEN: &str = "Press Enter to run it: RMote does not see commands begin and end here";
 const BUSY: &str = "A program runs here. Try again when it has ended";
 
 enum Kept {
@@ -76,6 +77,11 @@ pub(crate) enum Typed {
 pub(crate) struct Handed(pub Typed);
 
 impl EventEmitter<Handed> for TerminalView {}
+
+/// A command that shall become a snippet.
+pub(crate) struct SaveSnippet(pub String);
+
+impl EventEmitter<SaveSnippet> for TerminalView {}
 
 pub struct TerminalView {
     /// What is typed here goes to others, too.
@@ -128,6 +134,7 @@ pub(crate) enum BlockAct {
     CopyCommand,
     Repeat,
     Fold,
+    Save,
 }
 
 /// What the mouse is doing while a button is down.
@@ -514,6 +521,10 @@ impl TerminalView {
             window.push_notification(BUSY, cx);
             return;
         }
+        // It may be a program that reads the line, so somebody has to look first.
+        if runs && !is_free && !self.is_together {
+            window.push_notification(UNSEEN, cx);
+        }
         let runs = runs && is_free;
         self.press_other(cx);
         self.terminal.update(cx, Terminal::clear_line);
@@ -608,6 +619,7 @@ impl TerminalView {
                     terminal.type_command(&block.command, cx);
                 });
             }
+            BlockAct::Save => cx.emit(SaveSnippet(block.command)),
             BlockAct::Fold => {
                 self.terminal.update(cx, |terminal, cx| {
                     terminal.look(|screen| screen.fold(id, !block.is_folded), cx);
@@ -645,6 +657,12 @@ impl TerminalView {
                 IconName::Repeat,
                 "Type it again, without running it",
                 BlockAct::Repeat,
+            ),
+            (
+                "save command",
+                IconName::BookmarkPlus,
+                "Save as a snippet",
+                BlockAct::Save,
             ),
             ("fold output", fold, fold_hint, BlockAct::Fold),
         ];

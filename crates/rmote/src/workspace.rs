@@ -59,9 +59,9 @@ use crate::{
     place::{Place, TabPlace, WindowPlace},
     questions, remembering, session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
-    sidebar_questions,
+    sidebar_questions, snippets,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
-    terminal_view::{Handed, OpenPath, TerminalView},
+    terminal_view::{Handed, OpenPath, SaveSnippet, TerminalView},
     theme,
     transfer_list::{Downloads, progress, unfinished},
     unlock,
@@ -258,6 +258,7 @@ impl Workspace {
         let (places, place) = (kept.places.clone(), kept.place.clone());
         settings::begin(kept.choices.clone(), kept.choices_store.clone(), cx);
         remembering::begin(kept.folder.as_deref(), cx);
+        snippets::begin(kept.folder.as_deref(), cx);
         let kept_desktop = kept.desktop.clone();
         let kept_folder = kept.folder.clone();
         let vault = settings.as_ref().map(|settings| settings.vault.clone());
@@ -1444,6 +1445,13 @@ impl Workspace {
         });
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(&view, window, Self::open_path));
+        subscriptions.push(cx.subscribe_in(
+            &view,
+            window,
+            |this, _, SaveSnippet(command), window, cx| {
+                this.show_snippets(Some(command.clone()), window, cx);
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &view,
             window,

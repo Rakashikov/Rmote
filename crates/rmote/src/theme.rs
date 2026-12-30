@@ -146,6 +146,12 @@ pub const PORT_WIDTH: Pixels = px(116.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// The window with the commands of the past.
+pub const SNIPPETS_WIDTH: Pixels = px(860.);
+pub const SNIPPETS_HEIGHT: Pixels = px(440.);
+pub const SNIPPETS_LIST: Pixels = px(310.);
+pub const SNIPPET_PLACE: Pixels = px(110.);
+pub const SNIPPET_FIELD: Pixels = px(110.);
+pub const SNIPPET_COMMAND: Pixels = px(96.);
 pub const HISTORY_WIDTH: Pixels = px(820.);
 pub const HISTORY_LIST: Pixels = px(316.);
 pub const HISTORY_ROW: Pixels = px(36.);

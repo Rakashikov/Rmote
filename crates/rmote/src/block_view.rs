@@ -9,7 +9,7 @@ use rmote_terminal::{BlockState, Seen, Snapshot};
 use crate::theme;
 
 /// How many buttons a block has.
-pub(crate) const BUTTONS: u16 = 4;
+pub(crate) const BUTTONS: u16 = 5;
 
 /// What a code usually means. Others are only numbers.
 fn meaning(code: i32) -> Option<&'static str> {

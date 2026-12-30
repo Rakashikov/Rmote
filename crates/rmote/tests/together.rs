@@ -262,3 +262,14 @@ async fn there_is_no_list_and_no_suggestion_meanwhile(cx: &mut TestAppContext) {
     };
     assert!(!list(cx));
 }
+
+#[gpui_kit::test]
+async fn a_snippet_goes_to_all(cx: &mut TestAppContext) {
+    let window = three(cx).await;
+    window.keys("ctrl-shift-s", cx);
+    window.let_time_pass(cx);
+    window.types("not start", cx);
+    window.let_time_pass(cx);
+    window.click("insert snippet", cx);
+    window.until_ends(&["$ systemctl --failed"; 3], cx);
+}
