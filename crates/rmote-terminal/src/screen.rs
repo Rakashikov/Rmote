@@ -23,7 +23,10 @@ use alacritty_terminal::{
 use crate::blocks::{Block, Blocks, HISTORY, SPARE};
 use crate::limits::{Commands, Limited, Part};
 use crate::line::Line;
-use crate::{Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style};
+use crate::{
+    Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style,
+    links::{self, Link, Target},
+};
 
 /// What the limits are counted for.
 const PIECE: usize = 1024;
@@ -689,6 +692,95 @@ impl Screen {
         seen.first().map(|seen| seen.id)
     }
 
+    /// What can be opened at this place.
+    pub fn link_at(&self, spot: Spot) -> Option<Link> {
+        let shown = self.shown();
+        let line = (*shown.get(usize::from(spot.line))?)?;
+        if spot.column >= self.size.columns {
+            return None;
+        }
+        let (letters, places) = self.long_line(line);
+        let under = |place: &(i32, Range<u16>)| place.0 == line && place.1.contains(&spot.column);
+        let at = places.iter().position(under)?;
+        let link_of = |ix: usize| {
+            let (line, columns) = &places[ix];
+            self.term.grid()[GridLine(*line)][Column(columns.start.into())].hyperlink()
+        };
+        let hidden = link_of(at);
+        let is_hidden = hidden.is_some();
+        let (range, target) = if let Some(hidden) = hidden {
+            let address = hidden.uri();
+            if !["http://", "https://"]
+                .iter()
+                .any(|scheme| address.starts_with(scheme))
+            {
+                return None;
+            }
+            let is_same = |ix: &usize| link_of(*ix).as_ref() == Some(&hidden);
+            let start = (0..at).rev().take_while(is_same).last().unwrap_or(at);
+            let end = (at..places.len()).take_while(is_same).last().unwrap_or(at);
+            (start..end + 1, Target::Web(address.to_owned()))
+        } else {
+            links::find(&letters, at)?
+        };
+        let mut cells: Vec<(u16, Range<u16>)> = Vec::new();
+        for (line, columns) in &places[range] {
+            let Some(row) = row_of(&shown, GridLine(*line)) else {
+                continue;
+            };
+            match cells.last_mut() {
+                Some((last, cells)) if *last == row => cells.end = columns.end,
+                _ => cells.push((row, columns.clone())),
+            }
+        }
+        let block = self.block_at(spot.line).and_then(|id| self.blocks.get(id));
+        Some(Link {
+            target,
+            cells,
+            folder: block.and_then(|block| block.folder.clone()),
+            is_hidden,
+        })
+    }
+
+    /// The letters of a line that may go over several rows, and where each of them stands.
+    fn long_line(&self, line: i32) -> (Vec<char>, Vec<(i32, Range<u16>)>) {
+        // More is no text that a person reads.
+        const ROWS: i32 = 20;
+        let grid = self.term.grid();
+        let goes_on = |line: i32| {
+            let last = &grid[GridLine(line)][self.term.last_column()];
+            last.flags.contains(Flags::WRAPLINE)
+        };
+        let (oldest, newest) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let (mut first, mut last) = (line, line);
+        while first > oldest.max(line - ROWS) && goes_on(first - 1) {
+            first -= 1;
+        }
+        while last < newest.min(line + ROWS) && goes_on(last) {
+            last += 1;
+        }
+        let (mut letters, mut places) = (Vec::new(), Vec::new());
+        for line in first..=last {
+            for column in 0..self.size.columns {
+                let cell = &grid[GridLine(line)][Column(column.into())];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                letters.push(cell.c);
+                places.push((line, column..column + width));
+            }
+        }
+        (letters, places)
+    }
+
     /// Selects the next match from the selection on, or from the end, and brings it into sight. After
     /// the last one it starts again. The case matters only when there is a capital letter.
     pub fn find(&mut self, text: &str, way: Way) -> bool {
@@ -901,6 +993,27 @@ mod tests {
 
     fn rows(screen: &Screen) -> Vec<String> {
         screen.snapshot().rows.iter().map(Row::text).collect()
+    }
+
+    #[test]
+    fn the_folder_is_that_of_its_command() {
+        let mut screen = screen();
+        screen.listen_for("w".to_owned());
+        let shell = |folder: &str, command: &str, printed: &str| {
+            format!(
+                "\x1b]7;file://web{folder}\x07\x1b]133;A;w\x07$ \x1b]133;B;w\x07{command}\r\n\
+                 \x1b]133;C;w\x07{printed}\r\n\x1b]133;D;0;w\x07"
+            )
+        };
+        screen.feed(shell("/srv", "ls", "a.txt").as_bytes());
+        screen.feed(shell("/etc", "ls", "b.txt").as_bytes());
+        let folder = |line| {
+            let link = screen.link_at(spot(line, 1)).unwrap();
+            link.folder.map(|folder| String::from_utf8(folder).unwrap())
+        };
+        // The first line has gone up.
+        assert_eq!(folder(0).as_deref(), Some("/srv"));
+        assert_eq!(folder(2).as_deref(), Some("/etc"));
     }
 
     #[test]
