@@ -146,6 +146,9 @@ pub const PORT_WIDTH: Pixels = px(116.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// The window with the commands of the past.
+pub const TUNNELS_WIDTH: Pixels = px(860.);
+pub const TUNNELS_LIST: Pixels = px(250.);
+pub const TUNNEL_PORT: Pixels = px(110.);
 pub const SNIPPETS_WIDTH: Pixels = px(860.);
 pub const SNIPPETS_HEIGHT: Pixels = px(480.);
 pub const SNIPPETS_LIST: Pixels = px(310.);

@@ -2,7 +2,7 @@
 //! with the last of them.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
     Address, Answer, Direction, Error, FileError, Files, Health, Helper, Hold, Host, KeptSession,
     Offer, Question, RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions,
-    Start, State, Status, Transfer, Transfers,
+    Start, State, Status, Transfer, Transfers, TunnelList, TunnelState,
 };
 use rmote_terminal::Size;
 
@@ -45,6 +45,10 @@ pub struct Connection {
     /// What the user may want to save, one after the other.
     offers: Vec<Offer>,
     offering: Option<Task<()>>,
+    /// Whether they are on now, whatever the list of servers says.
+    tunnels: TunnelList,
+    ways: HashMap<u64, TunnelState>,
+    leading: Option<Task<()>>,
 }
 
 /// Something has gone this way as a whole.
@@ -73,6 +77,11 @@ impl Connection {
     /// Remembered from last time. It sends nothing until the user wants it.
     pub fn asleep(address: Address, host: Option<Host>, settings: Settings) -> Self {
         let name = host.as_ref().map_or(&address.host, |host| &host.name);
+        let tunnels = host.as_ref().map(|host| host.options.tunnels.clone());
+        let mut tunnels = tunnels.unwrap_or_default();
+        for one in &mut tunnels.list {
+            one.is_on &= tunnels.starts;
+        }
         Self {
             name: name.clone().into(),
             host: host.as_ref().map(|host| host.id),
@@ -91,6 +100,9 @@ impl Connection {
             watching: None,
             offers: Vec::new(),
             offering: None,
+            tunnels,
+            ways: HashMap::new(),
+            leading: None,
         }
     }
 
@@ -123,6 +135,22 @@ impl Connection {
                     let seen = this.update(cx, |this, cx| {
                         this.offers.retain(|one| one.entry != offer.entry);
                         this.offers.push(offer);
+                        cx.notify();
+                    });
+                    if seen.is_err() {
+                        return;
+                    }
+                }
+            }),
+        );
+        session.tunnels().set(self.tunnels.list.clone());
+        let ways = session.tunnels().changes();
+        self.ways.clear();
+        self.leading = Some(
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(ways) = ways.recv().await {
+                    let seen = this.update(cx, |this, cx| {
+                        this.ways = ways.into_iter().collect();
                         cx.notify();
                     });
                     if seen.is_err() {
@@ -304,6 +332,7 @@ impl Connection {
             return;
         }
         self.rename(&host.name, cx);
+        self.adopt_tunnels(&host.options.tunnels, cx);
         if self.options != host.options.ssh {
             self.options = host.options.ssh.clone();
             cx.notify();
@@ -340,6 +369,8 @@ impl Connection {
         self.hearing = None;
         self.watching = None;
         self.offering = None;
+        self.leading = None;
+        self.ways.clear();
         self.offers.clear();
         self.transfers.clear();
         self.session = None;
@@ -379,6 +410,46 @@ impl Connection {
             }
             self.hear(Status::Connecting, cx);
         }
+    }
+
+    pub fn tunnels(&self) -> &TunnelList {
+        &self.tunnels
+    }
+
+    pub fn way(&self, id: u64) -> TunnelState {
+        let is_on = self
+            .tunnels
+            .list
+            .iter()
+            .any(|one| one.id == id && one.is_on);
+        let usual = if is_on {
+            TunnelState::Waits
+        } else {
+            TunnelState::Off
+        };
+        self.ways.get(&id).cloned().unwrap_or(usual)
+    }
+
+    /// They begin and end at once.
+    pub(crate) fn set_tunnels(&mut self, tunnels: TunnelList, cx: &mut Context<Self>) {
+        if self.tunnels == tunnels {
+            return;
+        }
+        if let Some(session) = &self.session {
+            session.tunnels().set(tunnels.list.clone());
+        }
+        self.tunnels = tunnels;
+        cx.notify();
+    }
+
+    /// Another window may have changed them. What is on here stays so.
+    fn adopt_tunnels(&mut self, listed: &TunnelList, cx: &mut Context<Self>) {
+        let mut listed = listed.clone();
+        for one in &mut listed.list {
+            let own = self.tunnels.list.iter().find(|own| own.id == one.id);
+            one.is_on = own.is_some_and(|own| own.is_on);
+        }
+        self.set_tunnels(listed, cx);
     }
 
     /// Until the user wants it again.

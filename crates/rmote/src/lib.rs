@@ -52,6 +52,7 @@ mod terminal_view;
 pub mod theme;
 mod toolbar;
 pub mod transfer_list;
+mod tunnels_window;
 mod unlock;
 mod wire;
 pub mod workspace;

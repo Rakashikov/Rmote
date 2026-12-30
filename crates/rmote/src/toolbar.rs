@@ -200,6 +200,11 @@ impl Workspace {
         }
         if reach.is_remote {
             tools.push(
+                tool("show tunnels", "Tunnels", IconName::Route)
+                    .tooltip("Reach a service of the server from here (Ctrl+Shift+L)")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_tunnels(window, cx))),
+            );
+            tools.push(
                 tool("reconnect", "Reconnect", IconName::RefreshCw)
                     .tooltip("End this connection and begin a new one")
                     .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx))),
