@@ -357,3 +357,16 @@ async fn a_place_without_quotes_is_told(cx: &mut TestAppContext) {
     window.fill("snippet field a", "fine", cx);
     assert!(!window.sees("no quotes here", cx));
 }
+
+#[gpui_kit::test]
+async fn the_form_fits_into_its_window(cx: &mut TestAppContext) {
+    let (_before, window) = with(vec![snippet("Mine", "echo mine")], cx).await;
+    window.show(cx);
+    window.click("new snippet", cx);
+    window.let_time_pass(cx);
+    let (save, keys) = window.in_window(cx, |window, _| {
+        let place = |id: &'static str| window.find(id).bounds();
+        (place("save snippet"), place("snippet keys"))
+    });
+    assert!(save.bottom() < keys.top(), "{save:?} {keys:?}");
+}

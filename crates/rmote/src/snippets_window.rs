@@ -1013,6 +1013,8 @@ impl Render for SnippetsWindow {
             )
             .child(
                 h_flex()
+                    .id("snippet keys")
+                    .test_support()
                     .px_4()
                     .py_2()
                     .gap_4()
@@ -1020,8 +1022,10 @@ impl Render for SnippetsWindow {
                     .border_color(colors.border)
                     .text_size(theme::SMALL_TEXT)
                     .text_color(colors.muted_foreground)
-                    .child(key("Enter", "Next field, then insert"))
-                    .child(key("Ctrl+Enter", "Run"))
+                    .when(!is_editing, |keys| {
+                        keys.child(key("Enter", "Next field, then insert"))
+                            .child(key("Ctrl+Enter", "Run"))
+                    })
                     .child(key("Esc", "Close")),
             )
     }
