@@ -30,6 +30,7 @@ mod logo;
 pub mod motion;
 pub mod opener;
 mod palette;
+pub mod panes;
 pub mod passwords_window;
 mod past;
 pub mod place;
