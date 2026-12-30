@@ -1631,6 +1631,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.open_wanted_menu(window, cx);
         let (before, view) = (cx.entity(), cx.entity());
         let focus = self.focus.clone();
         let row_height = self.row_height(cx);

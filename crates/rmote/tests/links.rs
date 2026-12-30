@@ -268,7 +268,7 @@ async fn a_click_itself_tells_that_control_is_held(cx: &mut TestAppContext) {
             .read_with(cx, |view, cx| view.cell(0, 3, cx).unwrap())
     };
     let position = place(cx);
-    for _ in 0..2 {
+    {
         window.in_window(cx, |window, cx| {
             let down = MouseDownEvent {
                 position,
@@ -279,8 +279,10 @@ async fn a_click_itself_tells_that_control_is_held(cx: &mut TestAppContext) {
             };
             window.dispatch_event(PlatformInput::MouseDown(down), cx);
         });
-        window.settle(cx);
     }
+    // The key is up again before the server has answered.
+    window.mouse((0, 4), Modifiers::default(), &[], cx);
+    window.settle(cx);
     window.click_label("Copy Full Path", cx);
 }
 

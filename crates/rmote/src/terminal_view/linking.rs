@@ -66,6 +66,8 @@ pub(super) struct Linking {
     asking: Option<(Vec<u8>, Task<()>)>,
     /// Shall be shown as soon as the server has answered.
     wanted: Option<Vec<u8>>,
+    /// Its menu is wanted here instead, and whether it can be opened now.
+    wanted_menu: Option<(Point<Pixels>, bool)>,
     files: Option<(usize, Files)>,
     menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
     holds_control: bool,
@@ -222,7 +224,13 @@ impl TerminalView {
                 if linking.wanted.take_if(|wanted| *wanted == key).is_some()
                     && let Some(there) = there
                 {
-                    cx.emit(there.with(Reveal::Show));
+                    if let Some((_, is_ready)) = &mut linking.wanted_menu {
+                        *is_ready = true;
+                    } else {
+                        cx.emit(there.with(Reveal::Show));
+                    }
+                } else if linking.wanted.is_none() {
+                    linking.wanted_menu = None;
                 }
                 cx.notify();
             });
@@ -264,6 +272,7 @@ impl TerminalView {
         } else if let Some(there) = self.there(&link) {
             cx.emit(there.with(Reveal::Show));
         } else if let Some(key) = key(&link) {
+            self.linking.wanted_menu = None;
             self.linking.wanted = Some(key.clone());
             self.ask(key, Duration::ZERO, cx);
         }
@@ -276,7 +285,15 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.forget_press();
+        self.linking.wanted_menu = None;
         let Some(link) = self.link().cloned() else {
+            let key = self.linking.under.as_ref().and_then(key);
+            let is_open = |key: &Vec<u8>| !self.linking.known.contains_key(key);
+            if let Some(key) = key.filter(is_open) {
+                self.linking.wanted = Some(key.clone());
+                self.linking.wanted_menu = Some((position, false));
+                self.ask(key, Duration::ZERO, cx);
+            }
             return;
         };
         let there = self.there(&link).cloned();
@@ -350,6 +367,15 @@ impl TerminalView {
         menu.focus_handle(cx).focus(window, cx);
         self.linking.menu = Some((position, menu, closing));
         cx.notify();
+    }
+
+    /// The server has answered for a click that waited.
+    pub(super) fn open_wanted_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((position, _)) = self.linking.wanted_menu.take_if(|(_, is_ready)| *is_ready) {
+            cx.defer_in(window, move |this, window, cx| {
+                this.open_link_menu(position, window, cx);
+            });
+        }
     }
 
     pub(super) fn render_link_menu(&self) -> Option<impl IntoElement + use<>> {
