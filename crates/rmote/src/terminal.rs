@@ -435,6 +435,11 @@ impl Terminal {
         screen.blocks().iter().find(|block| block.id == id).cloned()
     }
 
+    /// The last command, whether it is over or not.
+    pub fn last_block(&self) -> Option<u64> {
+        self.screen.lock().blocks().last().map(|block| block.id)
+    }
+
     /// What the user is typing, while the shell waits for a command.
     pub fn line(&self) -> Option<Line> {
         self.screen.lock().line()

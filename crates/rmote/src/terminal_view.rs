@@ -594,6 +594,25 @@ impl TerminalView {
         self.hovered.or(first).or_else(|| terminal.last_finished())
     }
 
+    /// The one to search in: also one that still runs.
+    fn meant(&self, cx: &App) -> Option<(u64, SharedString)> {
+        const LONGEST: usize = 60;
+        let terminal = self.terminal.read(cx);
+        let id = self.chosen(cx).or_else(|| terminal.last_block())?;
+        let id = if self.hovered.is_none() && terminal.snapshot().offset == 0 {
+            terminal.last_block()?
+        } else {
+            id
+        };
+        let command = terminal.block(id)?.command;
+        let first = command.lines().next().unwrap_or_default();
+        let mut short: String = first.chars().take(LONGEST).collect();
+        if short.len() < command.len() {
+            short.push('…');
+        }
+        Some((id, short.into()))
+    }
+
     /// Without a block it is the one that the user means most likely.
     pub(crate) fn act_on_block(&mut self, act: BlockAct, id: Option<u64>, cx: &mut Context<Self>) {
         let Some(id) = id.or_else(|| self.chosen(cx)) else {
@@ -844,6 +863,7 @@ impl TerminalView {
     }
 
     pub(crate) fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        let block = self.meant(cx);
         let (bar, _) = self.find.get_or_insert_with(|| {
             let bar = cx.new(|cx| FindBar::new(self.terminal.clone(), window, cx));
             let closed = cx.subscribe_in(&bar, window, |this, _, _: &Closed, window, cx| {
@@ -853,7 +873,10 @@ impl TerminalView {
             });
             (bar, closed)
         });
-        bar.update(cx, |bar, cx| bar.focus(window, cx));
+        bar.update(cx, |bar, cx| {
+            bar.aim(block, cx);
+            bar.focus(window, cx);
+        });
         cx.notify();
     }
 

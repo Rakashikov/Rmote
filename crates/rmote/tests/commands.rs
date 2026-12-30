@@ -101,6 +101,51 @@ fn quiet(cx: &mut TestAppContext) {
     });
 }
 
+/// The rows that are selected.
+fn selected(window: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    let terminal = window.terminal(cx);
+    terminal.read_with(cx, |terminal, _| {
+        let snapshot = terminal.snapshot();
+        let rows = snapshot.selection.iter();
+        rows.map(|(row, _)| {
+            snapshot.rows[usize::from(*row)]
+                .text()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn the_bar_looks_in_one_command_when_asked(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    before.server.rule(|rules| rules.shell = Some(BASH));
+    let window = before.open(cx).await;
+    window.befriend();
+    cx.update(|cx| rmote::settings::change(cx, |choices| choices.greets = false));
+    window.connect(cx);
+    window.until_so("the marks", cx, |cx| window.knows_commands(cx));
+    for text in ["echo needle one", "echo needle two"] {
+        window.command(text, cx);
+        window.rest(cx);
+    }
+    window.hover_row(1, cx);
+    window.keys("ctrl-shift-f", cx);
+    window.let_time_pass(cx);
+    window.types("needle", cx);
+    assert_eq!(selected(&window, cx), ["needle two"], "everywhere at first");
+    window.click("in one command", cx);
+    assert_eq!(selected(&window, cx), ["needle one"]);
+    window.keys("enter", cx);
+    assert_eq!(selected(&window, cx), ["$ echo needle one"]);
+    window.keys("enter", cx);
+    assert_eq!(selected(&window, cx), ["needle one"]);
+    window.click("in one command", cx);
+    assert_eq!(selected(&window, cx), ["needle two"]);
+}
+
 #[gpui_kit::test]
 async fn a_shell_marks_its_commands_unseen(cx: &mut TestAppContext) {
     let window = open(cx).await;

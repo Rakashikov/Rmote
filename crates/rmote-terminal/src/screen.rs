@@ -269,6 +269,18 @@ impl Screen {
         self.blocks.all()
     }
 
+    /// The first and the last line of a command, its prompt included.
+    fn lines_of(&self, id: u64) -> Option<(GridLine, GridLine)> {
+        let block = self.blocks.get(id)?;
+        let first = block.prompt.max(self.first_line());
+        let start = self.blocks.line(&self.term, first)?;
+        let last = match block.end {
+            Some(end) => self.blocks.line(&self.term, (end - 1).max(first))?,
+            None => self.term.grid().cursor.point.line,
+        };
+        Some((start, last.max(start)))
+    }
+
     /// What a command has printed, if it is still here and anything at all.
     pub fn output(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(id)?;
@@ -784,8 +796,23 @@ impl Screen {
     /// Selects the next match from the selection on, or from the end, and brings it into sight. After
     /// the last one it starts again. The case matters only when there is a capital letter.
     pub fn find(&mut self, text: &str, way: Way) -> bool {
+        self.find_in(text, way, None)
+    }
+
+    /// The same in the lines of one command, when there is one.
+    pub fn find_in(&mut self, text: &str, way: Way, block: Option<u64>) -> bool {
         let before = self.term.selection.take();
         let before = before.and_then(|selection| selection.to_range(&self.term));
+        let (first, last) = match block.map(|id| self.lines_of(id)) {
+            Some(Some(lines)) => lines,
+            // It is not here any more.
+            Some(None) => return false,
+            None => (self.term.topmost_line(), self.term.bottommost_line()),
+        };
+        let start = Point::new(first, Column(0));
+        let end = Point::new(last, self.term.last_column());
+        let is_inside = |from: Point, to: Point| from >= start && to <= end;
+        let before = before.filter(|range| is_inside(range.start, range.end));
         let expression = as_it_is(text);
         // Too long a text is the only thing that can go wrong here.
         let Some(mut expression) = Some(expression)
@@ -794,21 +821,22 @@ impl Screen {
         else {
             return false;
         };
-        let end = Point::new(self.term.bottommost_line(), self.term.last_column());
-        let (direction, from) = match way {
-            Way::Older => (
-                Direction::Left,
-                before.map_or(end, |range| range.start.sub(&self.term, Boundary::None, 1)),
-            ),
-            Way::Newer => (
-                Direction::Right,
-                before.map_or(end, |range| range.start.add(&self.term, Boundary::None, 1)),
-            ),
+        let (direction, edge) = match way {
+            Way::Older => (Direction::Left, end),
+            Way::Newer => (Direction::Right, start),
         };
-        let Some(found) = self
-            .term
-            .search_next(&mut expression, from, direction, Side::Left, None)
-        else {
+        let from = before.map_or(end, |range| match way {
+            Way::Older => range.start.sub(&self.term, Boundary::None, 1),
+            Way::Newer => range.end.add(&self.term, Boundary::None, 1),
+        });
+        // Behind the last one of a command it starts again, and does not go on with the next.
+        let found = [from, edge].into_iter().find_map(|from| {
+            let found =
+                self.term
+                    .search_next(&mut expression, from, direction, Side::Left, None)?;
+            is_inside(*found.start(), *found.end()).then_some(found)
+        });
+        let Some(found) = found else {
             return false;
         };
         let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
@@ -989,6 +1017,14 @@ mod tests {
 
     fn screen() -> Screen {
         Screen::new(Size::new(20, 4), Colors::default())
+    }
+
+    impl Screen {
+        /// Counted from the first line there ever was.
+        fn selected_line(&self) -> Option<i64> {
+            let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+            Some(self.blocks.top(&self.term) + i64::from(range.start.line.0))
+        }
     }
 
     fn rows(screen: &Screen) -> Vec<String> {
@@ -1432,6 +1468,38 @@ mod tests {
         assert!(!screen.find("nothing", Way::Older));
         assert_eq!(screen.selected_text(), None);
         assert!(!screen.find("", Way::Older));
+    }
+
+    #[test]
+    fn a_search_stays_in_its_command() {
+        let mut screen = Screen::new(Size::new(20, 6), Colors::default());
+        screen.listen_for("w".to_owned());
+        let sign = |what: &str| format!("\x1b]133;{what};w\x07");
+        for command in ["one x", "two x", "three"] {
+            let (a, b, c, d) = (sign("A"), sign("B"), sign("C"), sign("D;0"));
+            let said = format!("{a}$ {b}{command}\r\n{c}a {command}\r\nb x\r\n{d}");
+            screen.feed(said.as_bytes());
+        }
+        let ids: Vec<_> = screen.blocks().iter().map(|block| block.id).collect();
+        let mut look = |text: &str, way, block| {
+            let is_found = screen.find_in(text, way, block);
+            let line = screen.selected_line();
+            assert_eq!(is_found, line.is_some());
+            line
+        };
+        // Its prompt is in line 3. It goes around at both ends.
+        let older: Vec<_> = (0..4)
+            .map(|_| look("x", Way::Older, Some(ids[1])))
+            .collect();
+        assert_eq!(older, [Some(5), Some(4), Some(3), Some(5)]);
+        let newer: Vec<_> = (0..3)
+            .map(|_| look("x", Way::Newer, Some(ids[1])))
+            .collect();
+        assert_eq!(newer, [Some(3), Some(4), Some(5)]);
+        assert_eq!(look("one", Way::Older, Some(ids[1])), None);
+        assert_eq!(look("three", Way::Newer, Some(ids[1])), None);
+        assert_eq!(look("x", Way::Older, Some(99)), None);
+        assert_eq!(look("three", Way::Older, None), Some(7));
     }
 
     #[test]
