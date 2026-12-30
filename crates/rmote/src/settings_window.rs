@@ -25,7 +25,7 @@ use crate::{
     popup,
     remembering::{self, Count},
     session_dialog::FONTS,
-    settings::{self, Choices, Completes, Cursor, Held},
+    settings::{self, Choices, Completes, Cursor, Held, LinkClick},
     theme::{self, Accent, TextSize, Tone},
     workspace::Workspace,
 };
@@ -357,6 +357,15 @@ impl SettingsView {
                 choices.completes = when;
             })
         });
+        let clicks = [
+            (LinkClick::Control, "Ctrl+Click"),
+            (LinkClick::Plain, "Click"),
+        ];
+        let clicks = clicks.map(|(click, label)| {
+            choice(label, choices.opens_links == click, move |choices| {
+                choices.opens_links = click;
+            })
+        });
         let tells = [(Some(10), "10 s"), (Some(60), "1 min"), (None, "Never")];
         let tells = tells.map(|(after, label)| {
             choice(label, choices.tells_after == after, move |choices| {
@@ -406,6 +415,12 @@ impl SettingsView {
                 "Offer the next word",
                 "A list at the cursor: actions, services, branches, files",
                 controls::segments("completes", completes),
+                cx,
+            ),
+            controls::setting(
+                "Open links and paths",
+                "So that a usual click stays with the program",
+                controls::segments("opens links", clicks),
                 cx,
             ),
             controls::setting("Remember commands", self.told(), remembers, cx),

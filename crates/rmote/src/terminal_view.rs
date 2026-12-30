@@ -1,5 +1,7 @@
 //! Draws a terminal and passes on what is typed.
 
+mod linking;
+
 use std::{
     collections::VecDeque,
     ops::Range,
@@ -9,11 +11,11 @@ use std::{
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement as _,
-    StrikethroughStyle, Styled as _, Subscription, Task, TestSupportExt as _, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, Subscription, Task,
+    TestSupportExt as _, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
     assets::IconName,
     canvas,
     component::{
@@ -33,6 +35,9 @@ use rmote_terminal::{
     press,
 };
 
+use linking::Linking;
+pub(crate) use linking::{OpenPath, Reveal};
+
 use crate::{
     actions::{
         Copy, Find, NextCommand, Paste, PreviousCommand, ScrollPageDown, ScrollPageUp, TERMINAL,
@@ -45,7 +50,7 @@ use crate::{
     find_bar::{Closed, FindBar},
     ghost::{Ghost, PAUSE},
     past::Past,
-    settings,
+    settings::{self, LinkClick},
     terminal::{Source, State, Terminal, TerminalEvent},
     theme,
 };
@@ -97,6 +102,7 @@ pub struct TerminalView {
     hovered: Option<u64>,
     /// Draws the time of a command that runs once a second.
     ticking: Option<Task<()>>,
+    linking: Linking,
     ghost: Ghost,
     list: Entity<CompletionList>,
     /// Until the user stops typing.
@@ -128,6 +134,7 @@ pub(crate) enum BlockAct {
 #[derive(Clone, Copy)]
 enum Pressed {
     Selects,
+    Opens,
     Tells(Pushed),
 }
 
@@ -146,6 +153,7 @@ impl TerminalView {
                 }
                 TerminalEvent::Arrived(_) => {
                     this.arrival.begin(cx);
+                    this.forget_links();
                     this.list.update(cx, CompletionList::begin_anew);
                     this.held.clear();
                     cx.notify();
@@ -181,6 +189,7 @@ impl TerminalView {
             shown: Shown::default(),
             hovered: None,
             ticking: None,
+            linking: Linking::default(),
             ghost: Ghost::default(),
             list,
             held: VecDeque::new(),
@@ -914,6 +923,11 @@ impl TerminalView {
         });
     }
 
+    /// In the middle of a cell, in the window.
+    pub(crate) fn middle(&self, line: u16, column: u16) -> Option<Point<Pixels>> {
+        Some(self.pen.as_ref()?.cells(line, column, 1).center())
+    }
+
     fn spot(&self, position: Point<Pixels>, cx: &App) -> Option<Spot> {
         let size = self.terminal.read(cx).size();
         Some(self.pen.as_ref()?.spot(position, size))
@@ -956,6 +970,16 @@ impl TerminalView {
             MouseButton::Right => Pushed::Right,
             MouseButton::Navigate(_) => return,
         };
+        // Also where a program wants the mouse: it would not know what to do with a link.
+        let is_for_link = event.modifiers.control && button != Pushed::Middle;
+        if is_for_link && self.press_link(spot, cx) {
+            if button == Pushed::Right {
+                self.open_link_menu(event.position, window, cx);
+            } else {
+                self.pressed = Some(Pressed::Opens);
+            }
+            return;
+        }
         if self.tell_mouse(Some(button), Act::Down, spot, event.modifiers, cx) {
             self.pressed = Some(Pressed::Tells(button));
             self.told = Some(spot);
@@ -969,6 +993,11 @@ impl TerminalView {
                     _ => Extent::Line,
                 };
                 self.pressed = Some(Pressed::Selects);
+                self.forget_press();
+                if event.click_count < 2 && settings::get(cx).opens_links == LinkClick::Plain {
+                    self.press_link(spot, cx);
+                    self.told = Some(spot);
+                }
                 self.terminal.update(cx, |terminal, cx| {
                     terminal.look(|screen| screen.select(spot, extent), cx);
                 });
@@ -993,8 +1022,16 @@ impl TerminalView {
         if event.pressed_button.is_none() {
             self.pressed = None;
         }
+        self.hold_control(event.modifiers.control, cx);
+        let is_free = self.pressed.is_none() && bounds.contains(&event.position);
+        self.point_at(is_free.then_some(spot), cx);
         let button = match self.pressed {
+            Some(Pressed::Opens) => return,
             Some(Pressed::Selects) => {
+                let is_same = |told: Spot| (told.line, told.column) == (spot.line, spot.column);
+                if !self.told.is_some_and(is_same) {
+                    self.forget_press();
+                }
                 let beyond = if event.position.y < bounds.top() {
                     1
                 } else if event.position.y > bounds.bottom() {
@@ -1027,9 +1064,14 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if let Some(Pressed::Tells(button)) = self.pressed.take()
-            && let Some(spot) = self.spot(event.position, cx)
-        {
+        let pressed = self.pressed.take();
+        let Some(spot) = self.spot(event.position, cx) else {
+            return;
+        };
+        if let Some(Pressed::Opens | Pressed::Selects) = pressed {
+            self.open_pressed(spot, cx);
+        }
+        if let Some(Pressed::Tells(button)) = pressed {
             // The program has heard of the press, so it hears of the end, with or without Shift.
             let modifiers = Modifiers {
                 shift: false,
@@ -1100,6 +1142,14 @@ impl TerminalView {
             }
         }
         self.draw_blocks(&pen, &snapshot, bounds, &mut picture, window, cx);
+        // What is drawn may be other text than the mouse has seen.
+        self.look_under(cx);
+        for (line, columns) in self.link().iter().flat_map(|link| &link.cells) {
+            let mut place = pen.cells(*line, columns.start, columns.end - columns.start);
+            place.origin.y = place.bottom() - theme::LINK_LINE;
+            place.size.height = theme::LINK_LINE;
+            picture.boxes.push((place, theme::accent()));
+        }
         for (line, columns) in &snapshot.selection {
             let width = columns.end - columns.start;
             let place = pen.cells(*line, columns.start, width);
@@ -1545,7 +1595,11 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_page(false, cx)))
             .on_any_mouse_down(cx.listener(Self::on_mouse_down))
             .on_scroll(cx.listener(Self::on_wheel))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.hold_control(event.modifiers.control, cx);
+            }))
             .cursor_text()
+            .when(self.is_on_link(cx), |view| view.cursor_pointer())
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -1576,6 +1630,8 @@ impl Render for TerminalView {
             .when(!self.past.is_empty(), |view| view.child(self.past.bar()))
             .children(self.render_above(paper, cx))
             .children(self.render_buttons(cx))
+            .children(self.render_link_address(cx))
+            .children(self.render_link_menu())
             .child(self.list.clone())
             .children(self.arrival.render(paper, window, cx));
         // The bar stands beside the terminal: what is typed there must not reach the program.

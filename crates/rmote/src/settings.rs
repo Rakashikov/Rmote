@@ -36,6 +36,8 @@ pub struct Choices {
     pub suggests: bool,
     /// When the list with the next words comes.
     pub completes: Completes,
+    /// How a link or a path in the text is opened.
+    pub opens_links: LinkClick,
     /// A command that took so many seconds is told about when nobody watches.
     pub tells_after: Option<u16>,
     pub accent: Accent,
@@ -64,6 +66,7 @@ impl Default for Choices {
             remembers: true,
             suggests: true,
             completes: Completes::AfterPause,
+            opens_links: LinkClick::Control,
             tells_after: Some(10),
             accent: Accent::Ice,
             tone: Tone::Black,
@@ -85,6 +88,14 @@ pub enum Completes {
     AfterPause,
     OnTab,
     Never,
+}
+
+/// What opens a link in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkClick {
+    /// Together with the key.
+    Control,
+    Plain,
 }
 
 /// Until a program wants another one.

@@ -10,7 +10,7 @@ use std::{
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
     FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, WindowBounds, WindowOptions,
     assets::IconName,
@@ -34,6 +34,8 @@ use rmote_core::{
     Address, Answer, Change, Direction, Entry, Host, Keep, Offer, Program, Question, Recent,
     RemotePath, Settings, Status, Store, Through, Vault, VaultError, What, With,
 };
+
+use rmote_terminal::Link;
 
 use crate::{
     actions::{
@@ -59,7 +61,7 @@ use crate::{
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
-    terminal_view::{Handed, TerminalView},
+    terminal_view::{Handed, OpenPath, TerminalView},
     theme,
     transfer_list::{Downloads, progress, unfinished},
     unlock,
@@ -668,6 +670,48 @@ impl Workspace {
         // The panel may have had the keys.
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Somebody has clicked on a path in a terminal.
+    fn open_path(
+        &mut self,
+        view: &Entity<TerminalView>,
+        wanted: &OpenPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.panes().find(|pane| pane.view == *view);
+        let Some(pane) = pane else {
+            return;
+        };
+        let connection = pane.connection(cx);
+        let wants = connection.is_some_and(|one| one.read(cx).options().shows_files);
+        let panel = pane.files.clone().filter(|_| wants);
+        let Some(panel) = panel else {
+            let why = "The files of this server are switched off in its settings.";
+            window.push_notification(Notification::info(why), cx);
+            return;
+        };
+        if self.files_hidden {
+            self.files_hidden = false;
+            self.show_files(window, cx);
+        }
+        panel.update(cx, |panel, cx| panel.reveal(wanted, window, cx));
+        cx.notify();
+    }
+
+    /// What is underlined under the mouse.
+    pub fn link(&self, cx: &App) -> Option<Link> {
+        self.tabs.get(self.active)?.view.read(cx).link().cloned()
+    }
+
+    /// Where a cell of the terminal is in the window.
+    pub fn cell(&self, line: u16, column: u16, cx: &App) -> Option<Point<Pixels>> {
+        self.tabs
+            .get(self.active)?
+            .view
+            .read(cx)
+            .middle(line, column)
     }
 
     /// Nobody asks a server for files that nobody sees.
@@ -1399,6 +1443,7 @@ impl Workspace {
             terminal
         });
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));
+        subscriptions.push(cx.subscribe_in(&view, window, Self::open_path));
         subscriptions.push(cx.subscribe_in(
             &view,
             window,

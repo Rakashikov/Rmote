@@ -228,6 +228,18 @@ impl Files {
         })
     }
 
+    /// Behind links, and without asking whose it is.
+    pub fn is_folder(
+        &self,
+        path: &RemotePath,
+    ) -> impl Future<Output = Result<bool, FileError>> + Send + use<> {
+        let (sftp, path) = (self.sftp.clone(), path.clone());
+        on_net(async move {
+            let about = sftp.metadata(path.as_bytes()).await?;
+            Ok(kind(&about) == Kind::Folder)
+        })
+    }
+
     async fn name_people(&self, items: &mut [Item]) {
         if items
             .iter()

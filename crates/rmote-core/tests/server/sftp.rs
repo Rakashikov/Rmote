@@ -65,6 +65,7 @@ struct Inner {
     quirks: Quirks,
     sessions: usize,
     written: usize,
+    looks: usize,
     /// People that no file names: `passwd`, and the line about one.
     directory: Vec<(&'static str, String)>,
 }
@@ -211,6 +212,11 @@ impl Tree {
     /// How many clients look at the files right now.
     pub fn sessions(&self) -> usize {
         self.lock().sessions
+    }
+
+    /// How often somebody asked what is at a path.
+    pub fn looks(&self) -> usize {
+        self.lock().looks
     }
 
     /// Bytes that have come so far.
@@ -609,6 +615,7 @@ impl Handler for Desk {
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+        self.tree.lock().looks += 1;
         self.attrs(id, path.as_bytes(), true)
     }
 

@@ -17,7 +17,8 @@ use rmote_core::{
     TerminalOptions, hook_here, may_be_kept, new_word,
 };
 use rmote_terminal::{
-    Block, FairMutex, Key, Line, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot, paste, press,
+    Block, FairMutex, Key, Line, Link, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot, Spot,
+    paste, press,
 };
 
 use crate::{
@@ -331,6 +332,11 @@ impl Terminal {
 
     pub fn is_at_end(&self) -> bool {
         self.screen.lock().offset() == 0
+    }
+
+    /// What can be opened at this place.
+    pub fn link_at(&self, spot: Spot) -> Option<Link> {
+        self.screen.lock().link_at(spot)
     }
 
     /// The command under the mouse, unless a program wants the mouse for itself.

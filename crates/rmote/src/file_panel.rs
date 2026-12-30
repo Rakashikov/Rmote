@@ -51,6 +51,7 @@ use crate::{
     motion::Entrance,
     opener::How,
     settings::{self, Held},
+    terminal_view::{OpenPath, Reveal},
     theme,
     transfer_list::{Asking, Downloads, Moved, wakes_for_drops},
     workspace::now,
@@ -116,6 +117,8 @@ pub struct FilePanel {
     pub(crate) speeds: HashMap<u64, Vec<u64>>,
     /// Something has changed since it began.
     is_stale: bool,
+    /// What happens to the file that is picked on arrival.
+    then: Option<Reveal>,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -211,6 +214,7 @@ impl FilePanel {
             entrance: Entrance::default(),
             speeds: HashMap::new(),
             is_stale: false,
+            then: None,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -274,6 +278,41 @@ impl FilePanel {
         self.go(folder.map_or(Goal::Home, Goal::Folder), None, window, cx);
     }
 
+    /// Somebody has clicked on it in the terminal.
+    pub(crate) fn reveal(
+        &mut self,
+        wanted: &OpenPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = &wanted.path;
+        match (path.parent(), path.name()) {
+            (Some(folder), Some(name)) if !wanted.is_folder || wanted.act != Reveal::Show => {
+                self.go(Goal::Folder(folder), Some(name.to_vec()), window, cx);
+                self.then = Some(wanted.act);
+            }
+            _ => self.go(Goal::Folder(path.clone()), None, window, cx),
+        }
+    }
+
+    fn act_on_arrival(&mut self, name: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        let act = self.then.take();
+        if act.is_some() && self.picked.is_empty() {
+            let name = shown(name);
+            self.complaint = Some(if self.all.iter().any(|item| shown(&item.name) == name) {
+                format!("{name} is a hidden file, and those are not shown.").into()
+            } else {
+                format!("{name} is not here any more.").into()
+            });
+            return;
+        }
+        match act {
+            Some(Reveal::Edit) => self.open_picked(How::Edit, window, cx),
+            Some(Reveal::Download) => self.download(false, window, cx),
+            Some(Reveal::Show) | None => {}
+        }
+    }
+
     /// The terminal went there. Nobody waits for it, so it does not disturb whoever works here.
     pub fn follow_shell(&mut self, path: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let path = RemotePath::new(path);
@@ -295,6 +334,7 @@ impl FilePanel {
             return;
         }
         self.complaint = None;
+        self.then = None;
         self.is_stale = false;
         self.began = Instant::now();
         self.heading = match &goal {
@@ -373,6 +413,7 @@ impl FilePanel {
         let items = arranged(&all, self.sort, self.shows_hidden);
         // What was picked may be somewhere else in the list now.
         let is_new = pick.is_some();
+        let wanted = pick.clone();
         let names: HashSet<Vec<u8>> = match pick {
             Some(name) => [name].into(),
             None if is_same => self.picked().iter().map(|item| item.name.clone()).collect(),
@@ -399,6 +440,9 @@ impl FilePanel {
         self.path = Some(path);
         if !is_same || !is_typing {
             self.write_path(window, cx);
+        }
+        if let Some(name) = wanted {
+            self.act_on_arrival(&name, window, cx);
         }
     }
 

@@ -163,6 +163,10 @@ pub const TERMINAL_EDGE: Pixels = px(16.);
 pub const TERMINAL_TOP: Pixels = px(12.);
 /// The bar above one of several terminals, and the air around it.
 pub const PANE_HEAD: Pixels = px(28.);
+/// Under what can be opened.
+pub const LINK_LINE: Pixels = px(1.);
+/// The longest address that is shown.
+pub const LINK_HINT: Pixels = px(560.);
 /// Names the servers that hear what is typed.
 pub const TOGETHER_HEIGHT: Pixels = px(42.);
 pub const PANE_GAP: Pixels = px(3.);
