@@ -41,8 +41,17 @@ impl Writer {
         if changes.is_empty() {
             return self.store.read();
         }
-        self.store
-            .change(|all| changes.iter().for_each(|change| change(all)))
+        let written = self
+            .store
+            .change(|all| changes.iter().for_each(|change| change(all)));
+        if written.is_err() {
+            // The next time, before what has come since.
+            let mut waiting = self.waiting();
+            for change in changes.into_iter().rev() {
+                waiting.push_front(change);
+            }
+        }
+        written
     }
 }
 

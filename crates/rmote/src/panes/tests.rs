@@ -174,3 +174,22 @@ fn a_strange_tree_is_refused() {
     assert!(!many.is_sound(9));
     assert!(!tree(vec![]).is_sound(0));
 }
+
+#[test]
+fn a_part_whose_panes_are_all_gone_leaves_no_hole() {
+    let mut tree = Tree::Split {
+        is_beside: true,
+        parts: vec![
+            (0.5, Tree::Pane(1)),
+            (
+                0.5,
+                Tree::Split {
+                    is_beside: false,
+                    parts: vec![(0.5, Tree::Pane(0)), (0.5, Tree::Pane(0))],
+                },
+            ),
+        ],
+    };
+    assert!(tree.remove(0));
+    assert_eq!(tree, Tree::Pane(1));
+}

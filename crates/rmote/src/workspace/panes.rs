@@ -662,7 +662,8 @@ impl Workspace {
             .child(dot(color, shape))
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_sm()
                     .font_medium()
                     .child(pane.title(cx)),
@@ -673,10 +674,11 @@ impl Workspace {
                 }),
             )
             .child(div().flex_1())
-            .children(note.map(|note| quiet(note).flex_none()))
+            .children(note.map(quiet))
             .children(self.render_part(pane, place, cx))
             .child(
                 controls::icon(("close pane", place))
+                    .flex_none()
                     .size(theme::SEGMENT_HEIGHT)
                     .icon(IconName::X)
                     .tooltip("Close pane (Ctrl+Shift+W)")

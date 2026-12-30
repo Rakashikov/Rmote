@@ -114,6 +114,8 @@ impl Tree {
         let before = parts.len();
         parts.retain(|(_, part)| *part != Self::Pane(id));
         let is_gone = parts.len() < before || parts.iter_mut().any(|(_, part)| part.remove(id));
+        // One without panes would be a hole.
+        parts.retain(|(_, part)| !matches!(part, Self::Split { parts, .. } if parts.is_empty()));
         // What lies the same way becomes a part of this one.
         let lies_beside = *is_beside;
         let mut flat = Vec::with_capacity(parts.len());

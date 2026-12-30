@@ -58,6 +58,16 @@ use crate::{
 const UNSEEN: &str = "Press Enter to run it: RMote does not see commands begin and end here";
 const BUSY: &str = "A program runs here. Try again when it has ended";
 
+/// What has become of a command that was put on the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Put {
+    Done,
+    /// It should have run, but was only typed.
+    Typed,
+    /// A program runs there, and got nothing.
+    Busy,
+}
+
 enum Kept {
     Key(Keystroke),
     Letters(String),
@@ -335,7 +345,12 @@ impl TerminalView {
     }
 
     /// Something that was typed here or elsewhere, in the words of the program in this one.
-    pub(crate) fn receive(&mut self, typed: &Typed, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn receive(
+        &mut self,
+        typed: &Typed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Put {
         match typed {
             Typed::Key(keystroke) => {
                 if keystroke.modifiers.control && keystroke.key == "c" {
@@ -359,8 +374,11 @@ impl TerminalView {
                     .update(cx, |terminal, cx| terminal.send(bytes, cx));
             }
             Typed::Pasted(text) => self.paste_text(text, cx),
-            Typed::Command(command, runs) => self.insert_alone(command, *runs, window, cx),
+            Typed::Command(command, runs) => {
+                return self.insert_alone(command, *runs, window, cx);
+            }
         }
+        Put::Done
     }
 
     /// Something comes that is no key. It must not overtake them.
@@ -500,7 +518,11 @@ impl TerminalView {
         if self.is_together {
             cx.emit(Handed(Typed::Command(command.to_owned(), runs)));
         } else {
-            self.insert_alone(command, runs, window, cx);
+            match self.insert_alone(command, runs, window, cx) {
+                Put::Done => {}
+                Put::Typed => window.push_notification(UNSEEN, cx),
+                Put::Busy => window.push_notification(BUSY, cx),
+            }
         }
     }
 
@@ -510,7 +532,7 @@ impl TerminalView {
         runs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Put {
         self.finish_waiting(cx);
         let (is_free, knows, modes) = {
             let terminal = self.terminal.read(cx);
@@ -518,13 +540,14 @@ impl TerminalView {
             (terminal.is_at_prompt(), knows, terminal.modes())
         };
         if modes.alt_screen || knows && !is_free {
-            window.push_notification(BUSY, cx);
-            return;
+            return Put::Busy;
         }
         // It may be a program that reads the line, so somebody has to look first.
-        if runs && !is_free && !self.is_together {
-            window.push_notification(UNSEEN, cx);
-        }
+        let put = if runs && !is_free {
+            Put::Typed
+        } else {
+            Put::Done
+        };
         let runs = runs && is_free;
         self.press_other(cx);
         self.terminal.update(cx, Terminal::clear_line);
@@ -532,9 +555,10 @@ impl TerminalView {
         // The window has asked for all of them.
         if has_lines && !self.is_together && (runs || !modes.bracketed_paste) {
             self.ask_to_paste(command.to_owned(), runs, window, cx);
-            return;
+            return put;
         }
         self.put(command, runs, cx);
+        put
     }
 
     fn put(&mut self, text: &str, runs: bool, cx: &mut Context<Self>) {
@@ -1185,7 +1209,7 @@ impl TerminalView {
         self.draw_blocks(&pen, &snapshot, bounds, &mut picture, window, cx);
         // What is drawn may be other text than the mouse has seen.
         self.look_under(cx);
-        for (line, columns) in self.link().iter().flat_map(|link| &link.cells) {
+        for (line, columns) in self.lit_link(cx).iter().flat_map(|link| &link.cells) {
             let mut place = pen.cells(*line, columns.start, columns.end - columns.start);
             place.origin.y = place.bottom() - theme::LINK_LINE;
             place.size.height = theme::LINK_LINE;

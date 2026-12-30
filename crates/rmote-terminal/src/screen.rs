@@ -25,7 +25,7 @@ use crate::limits::{Commands, Limited, Part};
 use crate::line::Line;
 use crate::{
     Cursor, CursorShape, Ink, Modes, Mouse, Row, Run, Size, Snapshot, Style,
-    links::{self, Link, Target},
+    links::{self, Away, Link, Target},
 };
 
 /// What the limits are counted for.
@@ -679,10 +679,17 @@ impl Screen {
         if self.term.mode().contains(TermMode::ALT_SCREEN) || self.line().is_some() {
             return false;
         }
-        let point = self.term.grid().cursor.point;
-        let cells = &self.term.grid()[point.line];
-        let before = (0..point.column.0).map(|column| cells[Column(column)].c);
-        let before = before.collect::<String>().to_lowercase();
+        let cursor = &self.term.grid().cursor;
+        // It may need several rows in a narrow pane.
+        let (letters, places) = self.long_line(cursor.point.line.0);
+        let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+        let is_before = |place: &(i32, Range<u16>)| {
+            (place.0, usize::from(place.1.start)) < (cursor.point.line.0, end)
+        };
+        let before = letters.iter().zip(&places);
+        let before = before.filter(|(_, place)| is_before(place));
+        let before: String = before.map(|(letter, _)| letter).collect();
+        let before = before.to_lowercase();
         let mut words = before.split(|letter: char| !letter.is_alphanumeric());
         before.trim_end().ends_with(':') && words.any(|word| WORDS.contains(&word))
     }
@@ -735,6 +742,16 @@ impl Screen {
         } else {
             links::find(&letters, at)?
         };
+        let block = self.block_at(spot.line).and_then(|id| self.blocks.get(id));
+        if let Target::Path { path, .. } = &target
+            && let Some(block) = block
+        {
+            match links::away(&block.command) {
+                Away::No => {}
+                Away::User if path.starts_with(b"/") => {}
+                Away::User | Away::Machine => return None,
+            }
+        }
         let mut cells: Vec<(u16, Range<u16>)> = Vec::new();
         for (line, columns) in &places[range] {
             let Some(row) = row_of(&shown, GridLine(*line)) else {
@@ -745,7 +762,6 @@ impl Screen {
                 _ => cells.push((row, columns.clone())),
             }
         }
-        let block = self.block_at(spot.line).and_then(|id| self.blocks.get(id));
         Some(Link {
             target,
             cells,
@@ -788,6 +804,11 @@ impl Screen {
                 };
                 letters.push(cell.c);
                 places.push((line, column..column + width));
+                // An accent has no cell of its own.
+                for mark in cell.zerowidth().unwrap_or_default() {
+                    letters.push(*mark);
+                    places.push((line, column..column + width));
+                }
             }
         }
         (letters, places)
@@ -1468,6 +1489,81 @@ mod tests {
         assert!(!screen.find("nothing", Way::Older));
         assert_eq!(screen.selected_text(), None);
         assert!(!screen.find("", Way::Older));
+    }
+
+    #[test]
+    fn a_question_that_needs_several_rows_is_seen() {
+        let said = "[sudo] password for evgeniy.karamyshev: ";
+        let key = "Enter passphrase for key '/home/me/.ssh/id_ed25519': ";
+        for said in [said, key, said.trim_end()] {
+            for columns in [10, 24, 39, 40, 80] {
+                let mut screen = Screen::new(Size::new(columns, 8), Colors::default());
+                screen.feed(format!("first\r\n{said}").as_bytes());
+                assert!(screen.asks_for_secret(), "{said} {columns}");
+                screen.feed(b"\r\nLogin: ");
+                assert!(!screen.asks_for_secret());
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_inside_another_machine_is_no_link() {
+        let target = |command: &str, text: &str| {
+            let mut screen = Screen::new(Size::new(60, 6), Colors::default());
+            screen.listen_for("w".to_owned());
+            let said = format!(
+                "\x1b]7;file://web/srv\x07\x1b]133;A;w\x07$ \x1b]133;B;w\x07{command}\r\n\
+                 \x1b]133;C;w\x07{text}\r\n"
+            );
+            screen.feed(said.as_bytes());
+            screen.link_at(spot(1, 1)).is_some()
+        };
+        for command in [
+            "ssh db",
+            "sudo ssh db",
+            "sudo -u me /usr/bin/ssh db",
+            "cd /x && mosh db",
+            "docker exec -it web sh",
+            "docker compose exec web sh",
+            "TERM=xterm kubectl exec pod -- ls",
+        ] {
+            assert!(!target(command, "a.txt"), "{command}");
+            assert!(!target(command, "/etc/hosts"), "{command}");
+            assert!(target(command, "https://a.io"), "{command}");
+        }
+        for command in [
+            "su",
+            "su - root",
+            "sudo -i",
+            "sudo su",
+            "bash",
+            "exec zsh -l",
+        ] {
+            assert!(!target(command, "a.txt"), "{command}");
+            assert!(!target(command, "~/a.txt"), "{command}");
+            assert!(target(command, "/etc/hosts"), "{command}");
+        }
+        for command in [
+            "ls",
+            "sudo ls",
+            "bash x.sh",
+            "grep ssh a.txt",
+            "docker ps",
+            "ssh-keygen",
+        ] {
+            assert!(target(command, "a.txt"), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_path_keeps_its_combining_letters() {
+        let mut screen = screen();
+        let name = "/srv/мои\u{306}.txt";
+        screen.feed(name.as_bytes());
+        let link = screen.link_at(spot(0, 8)).unwrap();
+        let path = name.as_bytes().to_vec();
+        assert_eq!(link.target, Target::Path { path, line: None });
+        assert_eq!(link.cells, [(0, 0..12)]);
     }
 
     #[test]

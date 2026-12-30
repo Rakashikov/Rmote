@@ -131,6 +131,10 @@ impl Workspace {
                 )
         });
         state.update(cx, |state, cx| state.focus(window, cx));
+        // The menu bar gives the keys back to the terminal when it closes, after this.
+        window.defer(cx, move |window, cx| {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        });
     }
 
     fn fit_for_a_pane(

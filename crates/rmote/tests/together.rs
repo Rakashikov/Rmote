@@ -273,3 +273,19 @@ async fn a_snippet_goes_to_all(cx: &mut TestAppContext) {
     window.click("insert snippet", cx);
     window.until_ends(&["$ systemctl --failed"; 3], cx);
 }
+
+#[gpui_kit::test]
+async fn one_that_only_got_the_text_is_told(cx: &mut TestAppContext) {
+    let window = three(cx).await;
+    let notes =
+        |cx: &mut TestAppContext| window.in_window(cx, |window, cx| window.notifications(cx).len());
+    let before = notes(cx);
+    window.keys("ctrl-shift-s", cx);
+    window.let_time_pass(cx);
+    window.types("not start", cx);
+    window.let_time_pass(cx);
+    // Their shells do not tell where commands begin.
+    window.click("run snippet", cx);
+    window.until_ends(&["$ systemctl --failed"; 3], cx);
+    assert_eq!(notes(cx), before + 1, "once for all of them");
+}

@@ -25,6 +25,77 @@ pub struct Link {
     pub is_hidden: bool,
 }
 
+/// Where the text of a command comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Away {
+    No,
+    /// Another shell on this machine: nobody knows its folder and its home.
+    User,
+    /// Its files are not those of this machine.
+    Machine,
+}
+
+/// Whether a command leads into another shell or onto another machine.
+pub(crate) fn away(command: &str) -> Away {
+    let parts = command.split([';', '|', '&', '\n', '(', ')', '`']);
+    let parts = parts.map(|part| away_with(&part.split_whitespace().collect::<Vec<_>>()));
+    parts.max().unwrap_or(Away::No)
+}
+
+fn away_with(words: &[&str]) -> Away {
+    let [first, rest @ ..] = words else {
+        return Away::No;
+    };
+    let is_option = |word: &&str| word.starts_with('-');
+    let name = first.rsplit('/').next().unwrap_or(first);
+    match name {
+        // `TERM=xterm ssh db`
+        _ if first.contains('=') => away_with(rest),
+        "sudo" | "doas" => {
+            let mut rest = rest;
+            while let [option, more @ ..] = rest
+                && is_option(option)
+            {
+                let is_short = !option.starts_with("--");
+                if matches!(*option, "--login" | "--shell")
+                    || is_short && option.contains(['i', 's'])
+                {
+                    return Away::User;
+                }
+                let takes_a_word =
+                    is_short && option.ends_with(['u', 'g', 'h', 'p', 'C', 'D', 'R']);
+                rest = more.get(usize::from(takes_a_word)..).unwrap_or_default();
+            }
+            away_with(rest)
+        }
+        "env" | "exec" | "command" | "nohup" | "time" | "nice" | "then" | "do" | "if" | "while"
+        | "!" => {
+            let options = rest.iter().take_while(|word| is_option(word)).count();
+            away_with(&rest[options..])
+        }
+        "ssh" | "autossh" | "sshpass" | "mosh" | "telnet" | "rlogin" | "rsh" | "nsenter"
+        | "chroot" | "machinectl" | "vagrant" | "virsh" | "lxc" | "incus" | "pct" | "distrobox"
+        | "toolbox" | "adb" => Away::Machine,
+        "docker" | "docker-compose" | "podman" | "podman-compose" | "nerdctl" | "kubectl"
+        | "oc" => {
+            let goes_in = |word: &&str| ["exec", "run", "attach", "debug", "logs"].contains(word);
+            if rest.iter().any(goes_in) {
+                Away::Machine
+            } else {
+                Away::No
+            }
+        }
+        "su" | "newgrp" => Away::User,
+        // With a script they come back by themselves, and in the same folder.
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "fish" | "ksh"
+            if rest.iter().all(|word| is_option(word) && *word != "-c") =>
+        {
+            Away::User
+        }
+        _ => Away::No,
+    }
+}
+
 /// What can be opened at one letter of a line, and which letters belong to it.
 pub(crate) fn find(text: &[char], at: usize) -> Option<(Range<usize>, Target)> {
     let mut found = Reader { text, last: 0..0 };

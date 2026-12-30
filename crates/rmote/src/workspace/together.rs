@@ -20,7 +20,7 @@ use super::{Pane, Workspace};
 use crate::{
     controls::{self, dot},
     terminal::{State, Terminal},
-    terminal_view::Typed,
+    terminal_view::{Put, Typed},
     theme,
 };
 
@@ -220,9 +220,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (mut typed_only, mut busy) = (Vec::new(), Vec::new());
         for one in members {
-            if let Some(view) = self.pane_of(one).map(|pane| pane.view.clone()) {
-                view.update(cx, |view, cx| view.receive(typed, window, cx));
+            let pane = self.pane_of(one);
+            let Some((view, name)) = pane.map(|pane| (pane.view.clone(), pane.title(cx))) else {
+                continue;
+            };
+            match view.update(cx, |view, cx| view.receive(typed, window, cx)) {
+                Put::Done => {}
+                Put::Typed => typed_only.push(name),
+                Put::Busy => busy.push(name),
+            }
+        }
+        // The others have run it.
+        for (mut names, what) in [
+            (
+                typed_only,
+                "Only typed, not run: RMote does not see commands begin and end here. Press Enter or \
+                 clear the line",
+            ),
+            (busy, "Got nothing, because a program runs here"),
+        ] {
+            names.dedup();
+            if !names.is_empty() {
+                window.push_notification(format!("{}: {what}", names.join(", ")), cx);
             }
         }
     }

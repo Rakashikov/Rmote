@@ -449,3 +449,49 @@ async fn a_closed_tab_comes_back_with_its_panes(cx: &mut TestAppContext) {
     window.click("reopen tabs", cx);
     assert_eq!((window.count(cx), window.panes(cx).len()), (1, 2));
 }
+
+/// What was opened from the menu has the keyboard, and not the terminal behind it.
+#[gpui_kit::test]
+async fn a_window_from_the_menu_gets_the_keys(cx: &mut TestAppContext) {
+    let window = open(cx).await;
+    window.until("the prompt", cx, |cx| window.text_of(0, cx).ends_with('$'));
+    for (menu, entry) in [("View", "Split Right With…"), ("File", "New Connection…")] {
+        window.click_label(menu, cx);
+        window.let_time_pass(cx);
+        window.click_label(entry, cx);
+        window.let_time_pass(cx);
+        window.types("zz", cx);
+        for _ in 0..10 {
+            window.in_window(cx, |_, _| {});
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!window.text_of(0, cx).contains('z'), "{entry}");
+        window.in_window(cx, |window, cx| window.close_all_dialogs(cx));
+        window.let_time_pass(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_long_name_leaves_the_close_button_in_sight(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let long = "a-server-with-a-very-long-name-that-nobody-can-read-to-its-end";
+    let host = before.host(long, None);
+    let window = before.open(cx).await;
+    window.befriend();
+    cx.update(|cx| rmote::settings::change(cx, |choices| choices.greets = false));
+    window.resize(1300., 800., cx);
+    window.in_window(cx, |inside, cx| {
+        let open = |view: &mut rmote::workspace::Workspace, cx: &mut gpui_kit::Context<_>| {
+            view.open_host(host.id, inside, cx);
+        };
+        window.view.update(cx, open);
+    });
+    window.shells(1, cx);
+    window.acts(SplitRight, cx);
+    window.shells(2, cx);
+    window.let_time_pass(cx);
+    window.click(("close pane", 0_usize), cx);
+    window.let_time_pass(cx);
+    assert_eq!(window.panes(cx).len(), 1);
+}

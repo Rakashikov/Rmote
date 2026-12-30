@@ -117,7 +117,7 @@ impl Fixture {
     }
 
     fn hover(&self, at: (u16, u16), cx: &mut TestAppContext) {
-        self.mouse(at, Modifiers::default(), &[], cx);
+        self.mouse(at, CONTROL, &[], cx);
     }
 
     fn is_link(&self, cx: &mut TestAppContext) -> bool {
@@ -232,6 +232,29 @@ async fn a_late_answer_underlines_nothing_else(cx: &mut TestAppContext) {
     });
     window.settle(cx);
     assert!(!window.is_link(cx));
+}
+
+#[gpui_kit::test]
+async fn without_control_nothing_is_underlined_or_asked(cx: &mut TestAppContext) {
+    let tree = tree();
+    let window = printed("/srv/app/a.txt https://a.io", &tree, cx).await;
+    let before = tree.looks();
+    for column in [3, 18] {
+        window.mouse((0, column), Modifiers::default(), &[], cx);
+        window.settle(cx);
+        assert!(!window.is_link(cx));
+    }
+    assert_eq!(tree.looks(), before);
+    // The mouse rests, and the key comes later.
+    window.mouse((0, 3), Modifiers::default(), &[], cx);
+    window.in_window(cx, |window, cx| {
+        let event = gpui_kit::ModifiersChangedEvent {
+            modifiers: CONTROL,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+    });
+    window.until_link(cx);
 }
 
 #[gpui_kit::test]

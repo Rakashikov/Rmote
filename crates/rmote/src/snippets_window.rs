@@ -261,7 +261,8 @@ impl SnippetsWindow {
         self.open.iter().find(is_empty)
     }
 
-    fn pieces(&self, cx: &App) -> Vec<(String, bool)> {
+    /// Or the field that can not be filled in safely.
+    fn pieces(&self, cx: &App) -> Result<Vec<(String, bool)>, String> {
         let values = self.open.iter().map(|one| {
             let value = one.input.read(cx).value().to_string();
             (one.field.name.clone(), value)
@@ -282,6 +283,8 @@ impl SnippetsWindow {
         if let Some(empty) = self.empty(cx) {
             let input = empty.input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
+        } else if self.pieces(cx).is_err() {
+            // The window says why.
         } else if runs && asks {
             self.ask(Question::Run, window, cx);
         } else {
@@ -293,8 +296,10 @@ impl SnippetsWindow {
         let Some(view) = self.view.clone() else {
             return;
         };
-        let pieces = self.pieces(cx).into_iter();
-        let command: String = pieces.map(|(text, _)| text).collect();
+        let Ok(pieces) = self.pieces(cx) else {
+            return;
+        };
+        let command: String = pieces.into_iter().map(|(text, _)| text).collect();
         window.close_dialog(cx);
         window.focus(&view.read(cx).focus(), cx);
         // It may ask something: in a dialog after this one.
@@ -617,9 +622,24 @@ impl SnippetsWindow {
             )
     }
 
-    fn render_command(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_command(&self, cx: &Context<Self>) -> AnyElement {
+        const PLAIN: &str = "letters, digits and _ - . / : @ % + , =";
         let colors = cx.theme();
-        let pieces = self.pieces(cx).into_iter();
+        let pieces = match self.pieces(cx) {
+            Ok(pieces) => pieces.into_iter(),
+            Err(name) => {
+                return div()
+                    .id("no quotes here")
+                    .test_support()
+                    .text_sm()
+                    .text_color(colors.danger)
+                    .child(format!(
+                        "In this command “{name}” takes only {PLAIN}: anything else could run as a \
+                         command of its own. Move the field, or write $(…) instead of `…`."
+                    ))
+                    .into_any_element();
+            }
+        };
         // Every line on its own, and what was filled in in another colour.
         let mut lines: Vec<Vec<(String, bool)>> = vec![Vec::new()];
         for (text, is_value) in pieces {
@@ -661,6 +681,7 @@ impl SnippetsWindow {
             .font_family(colors.mono_font_family.clone())
             .font_features(theme::plain_letters())
             .children(lines)
+            .into_any_element()
     }
 
     fn render_fill(&self, snippet: &Snippet, cx: &Context<Self>) -> AnyElement {
@@ -686,7 +707,7 @@ impl SnippetsWindow {
                 )
         });
         let open: Vec<_> = open.collect();
-        let is_ready = self.view.is_some() && self.empty(cx).is_none();
+        let is_ready = self.view.is_some() && self.empty(cx).is_none() && self.pieces(cx).is_ok();
         let again = snippet.clone();
         let quiet = |text: SharedString| {
             div()

@@ -7,11 +7,11 @@ use std::{
 };
 
 use gpui_kit::{
-    ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable as _,
+    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, SharedString,
     Styled as _, Subscription, Task, TestSupportExt as _, Window, anchored,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, StyledExt as _,
         menu::{PopupMenu, PopupMenuItem},
     },
     deferred, div,
@@ -113,7 +113,7 @@ async fn find(files: Files, key: Vec<u8>) -> Option<There> {
 }
 
 impl TerminalView {
-    /// What is underlined.
+    /// What can be opened under the mouse.
     pub(crate) fn link(&self) -> Option<&Link> {
         let link = self.linking.under.as_ref()?;
         (matches!(link.target, Target::Web(_)) || self.there(link).is_some()).then_some(link)
@@ -124,15 +124,25 @@ impl TerminalView {
         there.as_ref()
     }
 
+    /// Whether a click would open something now.
+    fn may_open(&self, cx: &App) -> bool {
+        self.linking.holds_control || settings::get(cx).opens_links == LinkClick::Plain
+    }
+
+    /// The one that is underlined.
+    pub(crate) fn lit_link(&self, cx: &App) -> Option<&Link> {
+        self.link().filter(|_| self.may_open(cx))
+    }
+
     /// Whether a click here opens something.
     pub(super) fn is_on_link(&self, cx: &Context<Self>) -> bool {
-        let opens = settings::get(cx).opens_links == LinkClick::Plain;
-        (opens || self.linking.holds_control) && self.link().is_some()
+        self.lit_link(cx).is_some()
     }
 
     pub(super) fn hold_control(&mut self, is_held: bool, cx: &mut Context<Self>) {
         if self.linking.holds_control != is_held {
             self.linking.holds_control = is_held;
+            self.look_under(cx);
             cx.notify();
         }
     }
@@ -157,7 +167,8 @@ impl TerminalView {
             let known = &mut self.linking.known;
             known.retain(|_, (since, _)| since.elapsed() < KNOWN);
         }
-        let key = under.as_ref().and_then(key);
+        // Nobody is asked about what the mouse only passes.
+        let key = under.as_ref().filter(|_| self.may_open(cx)).and_then(key);
         self.linking.under = under;
         match key {
             Some(key) if !self.linking.known.contains_key(&key) => self.ask(key, REST, cx),
@@ -359,18 +370,31 @@ impl TerminalView {
         let Target::Web(address) = &link.target else {
             return None;
         };
-        let (row, columns) = link.cells.last()?;
+        let (first, _) = link.cells.first()?;
+        let (last, columns) = link.cells.last()?;
         let cell = self.pen.as_ref()?.cell;
+        let size = self.terminal.read(cx).size();
         let colors = cx.theme();
-        let above = theme::TERMINAL_TOP + cell.height * f32::from(*row);
+        // Below it, and above it at the end of the terminal.
+        let row = if last + 1 < size.lines {
+            f32::from(*last) + 1.
+        } else {
+            f32::from(*first) - 1.
+        };
+        let width = cell.width * f32::from(size.columns);
+        let left = (cell.width * f32::from(columns.start))
+            .min(width - theme::LINK_HINT)
+            .max(Pixels::ZERO);
+        let (server, address) = (server_of(address), address.clone());
         let hint = div()
             .id("link address")
             .test_support()
             .absolute()
-            .top(above + cell.height)
-            .left(theme::TERMINAL_EDGE + cell.width * f32::from(columns.start))
-            .max_w(theme::LINK_HINT)
-            .truncate()
+            .top(theme::TERMINAL_TOP + cell.height * row)
+            .left(theme::TERMINAL_EDGE + left)
+            .max_w(theme::LINK_HINT.min(width))
+            .flex()
+            .gap_2()
             .px_2()
             .rounded(theme::CHIP_RADIUS)
             .border_1()
@@ -378,7 +402,14 @@ impl TerminalView {
             .bg(colors.popover)
             .text_size(theme::SMALL_TEXT)
             .text_color(colors.popover_foreground)
-            .child(SharedString::from(address.clone()));
+            .child(div().flex_none().font_medium().child(server))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.muted_foreground)
+                    .child(SharedString::from(address)),
+            );
         Some(hint)
     }
 
@@ -388,6 +419,20 @@ impl TerminalView {
     }
 }
 
+/// Where an address leads. What stands before an `@` only looks like it. Of a long name the end counts.
+fn server_of(address: &str) -> String {
+    const LONGEST: usize = 40;
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let server = rest.split(['/', '?', '#', '\\']).next().unwrap_or(rest);
+    let server = server.rsplit('@').next().unwrap_or(server);
+    let length = server.chars().count();
+    if length <= LONGEST {
+        return server.to_owned();
+    }
+    let end: String = server.chars().skip(length - LONGEST).collect();
+    format!("…{end}")
+}
+
 impl There {
     fn with(&self, act: Reveal) -> OpenPath {
         OpenPath {
@@ -395,5 +440,26 @@ impl There {
             is_folder: self.is_folder,
             act,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_of;
+
+    #[test]
+    fn the_server_is_the_one_that_is_asked() {
+        for (address, server) in [
+            ("https://a.io/x", "a.io"),
+            ("https://google.com:443@evil.io/", "evil.io"),
+            ("https://a@b@evil.io:8080?q=@a.io", "evil.io:8080"),
+            ("https://evil.io\\@a.io/", "evil.io"),
+            ("http://evil.io#@a.io", "evil.io"),
+        ] {
+            assert_eq!(server_of(address), server, "{address}");
+        }
+        let long = format!("https://google.com.{}.evil.io/x", "a".repeat(60));
+        let server = server_of(&long);
+        assert!(server.starts_with('…') && server.ends_with(".evil.io"));
     }
 }

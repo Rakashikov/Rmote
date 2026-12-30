@@ -320,3 +320,40 @@ async fn a_damaged_file_is_left_alone(cx: &mut TestAppContext) {
     window.rest(cx);
     assert_eq!(fs::read_to_string(&path).unwrap(), "{ mine");
 }
+
+#[gpui_kit::test]
+async fn a_change_that_was_not_written_is_written_later(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let (before, window) = with(vec![snippet("Mine", "echo mine")], cx).await;
+    window.show(cx);
+    window.rest(cx);
+    let path = before.files().join("snippets.json");
+    // Another program holds it.
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path);
+    window.click("new snippet", cx);
+    window.fill("snippet name", "Hello", cx);
+    window.fill("snippet command", "x", cx);
+    window.click("save snippet", cx);
+    window.until_seen("snippets problem", cx);
+    drop(held);
+    window.keys("escape", cx);
+    window.let_time_pass(cx);
+    window.show(cx);
+    window.until("the change", cx, |_| {
+        store(&before).read().unwrap().all().len() == 2
+    });
+}
+
+#[gpui_kit::test]
+async fn a_place_without_quotes_is_told(cx: &mut TestAppContext) {
+    let (_before, window) = with(vec![snippet("Old", "echo `echo {{a}}`")], cx).await;
+    window.show(cx);
+    window.fill("snippet field a", "x`; echo bad; `", cx);
+    window.until_seen("no quotes here", cx);
+    window.keys("ctrl-enter", cx);
+    window.rest(cx);
+    assert_eq!(window.text_of(0, cx), "$");
+    window.fill("snippet field a", "fine", cx);
+    assert!(!window.sees("no quotes here", cx));
+}

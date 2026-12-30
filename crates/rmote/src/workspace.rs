@@ -703,7 +703,12 @@ impl Workspace {
 
     /// What is underlined under the mouse.
     pub fn link(&self, cx: &App) -> Option<Link> {
-        self.tabs.get(self.active)?.view.read(cx).link().cloned()
+        self.tabs
+            .get(self.active)?
+            .view
+            .read(cx)
+            .lit_link(cx)
+            .cloned()
     }
 
     /// Where a cell of the terminal is in the window.

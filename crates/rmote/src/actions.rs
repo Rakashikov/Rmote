@@ -161,12 +161,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ToggleFiles, window),
         KeyBinding::new("ctrl-shift-w", ClosePane, window),
         // The same two keys, as different keyboards name them.
+        // The menus show the last one.
         KeyBinding::new("alt-shift-=", SplitRight, window),
-        KeyBinding::new("alt-shift-+", SplitRight, window),
         KeyBinding::new("alt-+", SplitRight, window),
-        KeyBinding::new("alt-shift--", SplitDown, window),
+        KeyBinding::new("alt-shift-+", SplitRight, window),
         KeyBinding::new("alt-shift-_", SplitDown, window),
         KeyBinding::new("alt-_", SplitDown, window),
+        KeyBinding::new("alt-shift--", SplitDown, window),
         KeyBinding::new("ctrl-alt-left", PaneLeft, window),
         KeyBinding::new("ctrl-alt-right", PaneRight, window),
         KeyBinding::new("ctrl-alt-up", PaneUp, window),

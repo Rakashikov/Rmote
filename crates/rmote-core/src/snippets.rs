@@ -1,7 +1,10 @@
 //! Commands with a name, for use again. Parts of them can be left open: `{{port}}`, or
 //! `{{port=80}}` with a value that is there already, and `{{!options}}` goes in as it is.
 
-use std::hash::{BuildHasher as _, RandomState};
+use std::{
+    collections::HashSet,
+    hash::{BuildHasher as _, DefaultHasher, Hash as _, Hasher as _, RandomState},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,8 +43,36 @@ impl Snippet {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Read")]
 pub struct Snippets {
     snippets: Vec<Snippet>,
+}
+
+#[derive(Deserialize)]
+struct Read {
+    snippets: Vec<Snippet>,
+}
+
+/// Somebody may have written the file by hand, or copied an exported one. Whoever reads it again
+/// must come to the same numbers.
+impl From<Read> for Snippets {
+    fn from(read: Read) -> Self {
+        let mut taken = HashSet::new();
+        let mut snippets = read.snippets;
+        for (ix, one) in snippets.iter_mut().enumerate() {
+            if one.id == 0 || !taken.insert(one.id) {
+                let hash = |salt: u64| {
+                    let mut hasher = DefaultHasher::new();
+                    (salt, ix, &one.name, &one.command).hash(&mut hasher);
+                    (hasher.finish() >> 11).max(1)
+                };
+                if let Some(id) = (0..).map(hash).find(|id| taken.insert(*id)) {
+                    one.id = id;
+                }
+            }
+        }
+        Self { snippets }
+    }
 }
 
 /// A few that are of use to everybody.
@@ -268,10 +299,11 @@ pub fn fields(command: &str) -> Vec<Field> {
     fields
 }
 
-/// The command with these values, in pieces: the text, and whether it comes from a field.
-pub fn fill(command: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
+/// The command with these values, in pieces: the text, and whether it comes from a field. Or the name
+/// of a field that stands where its value could not be kept in one word.
+pub fn fill(command: &str, values: &[(String, String)]) -> Result<Vec<(String, bool)>, String> {
     let known = fields(command);
-    let mut quotes = Quotes::default();
+    let mut quotes = Quotes::new(command);
     let mut pieces = Vec::new();
     for part in parts(command) {
         let (text, is_value) = match part {
@@ -290,7 +322,7 @@ pub fn fill(command: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
                     quotes.read(value);
                     value.to_owned()
                 } else {
-                    quotes.word(value)
+                    quotes.word(value).ok_or(field.name)?
                 };
                 (text, true)
             }
@@ -299,36 +331,47 @@ pub fn fill(command: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
             pieces.push((text, is_value));
         }
     }
-    pieces
+    Ok(pieces)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Quote {
-    #[default]
     None,
     Single,
     Double,
+    /// `$'…'`, where a backslash means something.
+    Dollar,
 }
 
-/// Follows which quotes are open in a command, as a shell would.
+/// Follows which quotes are open in a command, as a shell would. Where it can not be sure it says so.
 struct Quotes {
-    /// One for each `$(` or backtick that is open.
+    /// One for each `$(`, `"${` or backtick that is open.
     open: Vec<(Quote, char)>,
     is_escaped: bool,
-}
-
-impl Default for Quotes {
-    fn default() -> Self {
-        Self {
-            open: vec![(Quote::None, '\0')],
-            is_escaped: false,
-        }
-    }
+    is_comment: bool,
+    before: char,
+    /// How many `<` came last.
+    arrows: usize,
+    /// Something was there that is not followed.
+    is_lost: bool,
 }
 
 impl Quotes {
-    fn now(&self) -> Quote {
-        self.open.last().map_or(Quote::None, |one| one.0)
+    fn new(command: &str) -> Self {
+        // The brackets of `case` are closed without having been opened.
+        let mut words = command.split(|letter: char| !letter.is_alphanumeric());
+        Self {
+            open: vec![(Quote::None, '\0')],
+            is_escaped: false,
+            is_comment: false,
+            before: '\n',
+            arrows: 0,
+            is_lost: command.contains("$(") && words.any(|word| word == "case"),
+        }
+    }
+
+    fn now(&self) -> (Quote, char) {
+        self.open.last().copied().unwrap_or((Quote::None, '\0'))
     }
 
     fn set(&mut self, quote: Quote) {
@@ -337,44 +380,94 @@ impl Quotes {
         }
     }
 
+    fn is_in_backticks(&self) -> bool {
+        self.open.iter().any(|one| one.1 == '`')
+    }
+
     fn read(&mut self, text: &str) {
-        let mut before = '\0';
         for letter in text.chars() {
-            let last = std::mem::replace(&mut before, letter);
-            if std::mem::take(&mut self.is_escaped) {
-                before = '\0';
-                continue;
-            }
-            let quote = self.now();
-            let closes = self.open.last().is_some_and(|one| one.1 == letter);
-            match (letter, quote) {
-                ('\'', Quote::Single) | ('"', Quote::Double) => self.set(Quote::None),
-                (_, Quote::Single) => {}
-                ('\\', _) => self.is_escaped = true,
-                ('\'', Quote::None) => self.set(Quote::Single),
-                ('"', Quote::None) => self.set(Quote::Double),
-                (')' | '`', Quote::None) if closes && self.open.len() > 1 => {
-                    self.open.pop();
-                }
-                ('(', Quote::None) => self.open.push((Quote::None, ')')),
-                ('(', Quote::Double) if last == '$' => self.open.push((Quote::None, ')')),
-                ('`', _) => self.open.push((Quote::None, '`')),
-                _ => {}
-            }
+            self.step(letter);
         }
     }
 
-    /// One word, whatever is in it, at this place of the command.
-    fn word(&self, value: &str) -> String {
+    fn step(&mut self, letter: char) {
+        let before = std::mem::replace(&mut self.before, letter);
+        if self.is_comment {
+            // Not every shell knows comments where one types.
+            self.is_lost |= "'\"`\\()".contains(letter);
+            self.is_comment = letter != '\n';
+            return;
+        }
+        if std::mem::take(&mut self.is_escaped) {
+            self.before = 'x';
+            self.is_lost |= self.is_in_backticks() && matches!(letter, '`' | '"');
+            return;
+        }
+        let (quote, closer) = self.now();
+        if letter == '<' && quote == Quote::None {
+            self.arrows += 1;
+        } else if std::mem::take(&mut self.arrows) == 2 {
+            // The text that follows has rules of its own.
+            self.is_lost = true;
+        }
+        match (letter, quote) {
+            ('`', Quote::None) if closer == '`' => {
+                self.open.pop();
+            }
+            // It ends them, whatever is open inside.
+            ('`', _) if self.is_in_backticks() => self.is_lost = true,
+            ('\'', Quote::Single | Quote::Dollar) => self.set(Quote::None),
+            (_, Quote::Single) => {}
+            ('\\', _) => self.is_escaped = true,
+            (_, Quote::Dollar) => {}
+            ('\'' | '"', Quote::Double) if closer == '}' => self.is_lost = true,
+            ('}', Quote::Double) if closer == '}' => {
+                self.open.pop();
+            }
+            ('"', Quote::Double) => self.set(Quote::None),
+            ('{', Quote::Double) if before == '$' => self.open.push((Quote::Double, '}')),
+            ('\'', Quote::None) if before == '$' => self.set(Quote::Dollar),
+            ('\'', Quote::None) => self.set(Quote::Single),
+            ('"', Quote::None) => self.set(Quote::Double),
+            (')', Quote::None) if closer == ')' => {
+                self.open.pop();
+            }
+            ('(', Quote::None) => self.open.push((Quote::None, ')')),
+            ('(', Quote::Double) if before == '$' => self.open.push((Quote::None, ')')),
+            ('`', _) => self.open.push((Quote::None, '`')),
+            ('#', Quote::None) if before.is_whitespace() || ";&|()`".contains(before) => {
+                self.is_comment = true;
+            }
+            // `$$` is a number, and begins nothing.
+            ('$', _) if before == '$' => self.before = 'x',
+            _ => {}
+        }
+    }
+
+    /// One word, whatever is in it, at this place of the command. `None` where that can not be.
+    fn word(&mut self, value: &str) -> Option<String> {
         let is_plain = |letter: char| letter.is_alphanumeric() || "_-./:@%+,=".contains(letter);
         let is_safe = |text: &str| !text.is_empty() && text.chars().all(is_plain);
+        let before = std::mem::replace(&mut self.before, 'x');
+        let (quote, closer) = self.now();
+        let can_quote = !std::mem::take(&mut self.is_escaped)
+            && !self.is_comment
+            && !self.is_lost
+            && std::mem::take(&mut self.arrows) != 2
+            && closer != '}'
+            && !(quote == Quote::None && before == '$')
+            && !(self.is_in_backticks() && value.contains(['`', '\\']));
+        if !can_quote {
+            return (value.is_empty() || is_safe(value)).then(|| value.to_owned());
+        }
         let inner = value.replace('\'', r"'\''");
-        match self.now() {
+        Some(match quote {
             Quote::Single => inner,
-            _ if is_safe(value) || value == "~" => value.to_owned(),
-            // `!` and `$` mean something in these, so the value stands in others between them.
-            Quote::Double if value.is_empty() => String::new(),
+            _ if is_safe(value) || value == "~" && quote == Quote::None => value.to_owned(),
+            // `!`, `$` and `\` mean something in these, so the value stands in others between them.
+            Quote::Double | Quote::Dollar if value.is_empty() => String::new(),
             Quote::Double => format!("\"'{inner}'\""),
+            Quote::Dollar => format!("''{inner}'$'"),
             // Only without quotes it is the home folder.
             Quote::None => match value.strip_prefix("~/") {
                 Some("") => "~/".to_owned(),
@@ -382,7 +475,7 @@ impl Quotes {
                 Some(rest) => format!("~/'{}'", rest.replace('\'', r"'\''")),
                 None => format!("'{inner}'"),
             },
-        }
+        })
     }
 }
 
@@ -396,6 +489,7 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
         let values: Vec<_> = values.collect();
         fill(command, &values)
+            .unwrap()
             .into_iter()
             .map(|(text, _)| text)
             .collect()
@@ -442,6 +536,66 @@ mod tests {
         assert_eq!(put("~/notes"), "cat ~/notes");
         assert_eq!(put("*"), "cat '*'");
         assert_eq!(put("файл"), "cat файл");
+    }
+
+    #[test]
+    fn a_field_where_nothing_can_be_quoted_takes_plain_words_only() {
+        for (command, value) in [
+            ("echo `echo {{a}}`", "x`; reboot; `"),
+            ("echo `echo {{a}}`", r"x\"),
+            ("echo `echo '{{a}}'`", "x`; reboot; `"),
+            ("echo `echo '` {{a}}'`", "x; reboot"),
+            (r"echo \{{a}}", "x; reboot; #"),
+            (r#"echo "\{{a}}""#, "x y"),
+            ("echo ${{a}}", r"\'; reboot; #"),
+            ("# don't\necho {{a}}", "x; reboot"),
+            ("# {{a}}", "x\nreboot"),
+            ("cat <<END\n{{a}}\nEND", "$(reboot)"),
+            ("cat <<{{a}}\nEND", "x y"),
+            (r#"echo "${x:-"{{a}}"}""#, "$(reboot)"),
+            (r#"echo "${x:-{{a}} }""#, "$(reboot)"),
+            (r#"echo "$(case x in x) echo {{a}};; esac)""#, "$(reboot)"),
+        ] {
+            let put = |value: &str| fill(command, &[("a".to_owned(), value.to_owned())]);
+            assert_eq!(put(value), Err("a".to_owned()), "{command}");
+            assert_eq!(
+                filled(command, &[("a", "8-0")]),
+                command.replace("{{a}}", "8-0")
+            );
+            assert!(put("").is_ok(), "{command}");
+        }
+        let put = |command: &str| filled(command, &[("a", "x; reboot")]);
+        assert_eq!(put(r"echo $'it\'s {{a}}'"), r"echo $'it\'s ''x; reboot'$''");
+        assert_eq!(
+            put("# all of it\necho {{a}}"),
+            "# all of it\necho 'x; reboot'"
+        );
+        assert_eq!(put("cat <<<{{a}}"), "cat <<<'x; reboot'");
+        assert_eq!(put("echo $${{a}}"), "echo $$'x; reboot'");
+        assert_eq!(put("echo a#b' {{a}}'"), "echo a#b' x; reboot'");
+        assert_eq!(
+            put(r#"echo "${HOME}/{{a}}""#),
+            r#"echo "${HOME}/"'x; reboot'"""#
+        );
+    }
+
+    #[test]
+    fn snippets_without_a_number_get_one_of_their_own() {
+        let text = r#"{"snippets":[{"name":"a","command":"x"},{"name":"b","command":"x"},
+            {"name":"b","command":"x"},{"id":7,"name":"c"},{"id":7,"name":"d"}]}"#;
+        let read = || serde_json::from_str::<Snippets>(text).unwrap();
+        let mut snippets = read();
+        assert_eq!(
+            snippets,
+            read(),
+            "the window and the file name the same one"
+        );
+        assert_eq!(snippets.all()[3].id, 7);
+        let ids: std::collections::HashSet<_> = snippets.all().iter().map(|one| one.id).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(!ids.contains(&0));
+        snippets.remove(snippets.all()[0].id);
+        assert_eq!(snippets.all().len(), 4);
     }
 
     #[test]
@@ -492,7 +646,9 @@ mod tests {
         let wanted = [("cat ", false), ("x", true), ("!", false)];
         assert_eq!(
             pieces,
-            wanted.map(|(text, is_value)| (text.to_owned(), is_value))
+            Ok(Vec::from(
+                wanted.map(|(text, is_value)| (text.to_owned(), is_value))
+            ))
         );
     }
 
