@@ -260,7 +260,12 @@ impl StatisticsWindow {
                 None => "No connection".to_owned(),
             },
             (true, Sight::Waiting) => "Looking…".to_owned(),
-            (true, Sight::Known) => "Every 2 seconds, while this window is open".to_owned(),
+            (true, Sight::Known) => match self.page {
+                Page::Services | Page::Containers => "Every 10 seconds, while it is in sight",
+                Page::System => "Every minute, while it is in sight",
+                _ => "Every 2 seconds, while this window is open",
+            }
+            .to_owned(),
             (true, Sight::Silent) => "The server is slow to answer".to_owned(),
             (true, Sight::Unknown) => String::new(),
         };

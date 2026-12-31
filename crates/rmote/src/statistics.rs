@@ -511,7 +511,11 @@ impl Statistics {
             let words = ["Updates", "Restart"];
             let facts = machine.system.iter();
             for (name, text) in facts.filter(|(name, _)| words.contains(name)) {
-                add(false, format!("{name}: {text}"));
+                let text = match *name {
+                    "Restart" => "Its updates need a restart".to_owned(),
+                    _ => text.clone(),
+                };
+                add(false, text);
             }
         }
         needs.sort_by_key(|need| !need.is_urgent);

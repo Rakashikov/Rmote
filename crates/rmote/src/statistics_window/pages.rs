@@ -711,9 +711,10 @@ impl StatisticsWindow {
                 ("failed", _) => colors.danger,
                 ("active", "running") => colors.success,
                 ("activating" | "deactivating" | "reloading", _) => colors.warning,
-                _ => colors.border,
+                _ => colors.muted_foreground.opacity(0.5),
             };
             let state = match one.restarts {
+                0 if one.state == one.detail => one.state.clone(),
                 0 => format!("{}, {}", one.state, one.detail),
                 times => format!("{}, restarted {times}x", one.detail),
             };
@@ -812,7 +813,7 @@ impl StatisticsWindow {
             } else if one.runs() {
                 colors.success
             } else {
-                colors.border
+                colors.muted_foreground.opacity(0.5)
             };
             let known = |text: &Option<String>| text.clone().unwrap_or_default();
             Row {

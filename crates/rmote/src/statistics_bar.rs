@@ -173,7 +173,7 @@ impl StatisticsBar {
                     let percent = one.room.percent();
                     h_flex()
                         .gap_1()
-                        .child(label("").child(one.place.clone()))
+                        .child(div().flex_none().child(one.place.clone()))
                         .child(value(format!("{percent}%"), level(percent, DISK, cx)))
                         .into_any_element()
                 });
