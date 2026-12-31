@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use super::*;
-use crate::file_kind::{is_same_person, kind_name, rights, warning};
+use crate::file_kind::{kind_name, rights, warning};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Column {
@@ -374,105 +374,43 @@ impl FilePanel {
             .border_t_1()
             .border_color(colors.border)
             .child(head)
-            .children(mode.map(|mode| self.render_access(item, mode, cx)))
+            .children(mode.map(|mode| Self::render_access(item, mode, cx)))
             .child(buttons);
         Some(strip.into_any_element())
     }
 
-    /// Who may do what, with a tick for every yes.
-    fn render_access(
-        &self,
-        item: &Item,
-        mode: u32,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    /// Who may do what, as `ls` and `chmod` write it. The table is in the properties.
+    fn render_access(item: &Item, mode: u32, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
-        let place = || h_flex().flex_none().w(theme::MAY_COLUMN).justify_center();
-        let words = if item.opens() {
-            ["Look", "Change", "Go in"]
-        } else {
-            ["Read", "Change", "Run"]
-        };
-        let head = h_flex()
-            .h(theme::MAY_ROW)
-            .text_color(colors.muted_foreground)
-            .child(div().flex_1().child("Who may"))
-            .children(words.map(|word| place().child(word)));
-        let user = self.connection.read(cx).user();
-        let is_mine = item.owner.as_deref().zip(user);
-        let is_mine = is_mine.is_some_and(|(owner, user)| is_same_person(owner, user));
-        let rows = [
-            ("Owner", item.owner.clone(), 6),
-            ("Group", item.group.clone(), 3),
-            ("Everyone else", None, 0),
-        ];
-        let danger = warning(mode, item.opens());
-        let rows = rows.map(|(who, name, shift)| {
-            let may = [4, 2, 1].map(|bit| mode >> shift & bit != 0);
-            let signs = may.into_iter().enumerate().map(|(ix, may)| {
-                // Strangers who may change it are worth a look.
-                let color = if shift == 0 && ix == 1 && danger.is_some() {
-                    colors.warning
-                } else {
-                    colors.success
-                };
-                place().child(if may {
-                    Icon::new(IconName::Check)
-                        .small()
-                        .text_color(color)
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_color(colors.muted_foreground.opacity(theme::FAINT))
-                        .child("–")
-                        .into_any_element()
-                })
-            });
-            let digits = may.map(|may| if may { '1' } else { '0' });
-            let digits: String = digits.into_iter().collect();
-            let name = name.map(|name| {
-                let is_you = shift == 6 && is_mine;
-                if is_you {
-                    format!("{name} (you)")
-                } else {
-                    name
-                }
-            });
-            h_flex()
-                .id(SharedString::from(format!("{who} may {digits}")))
-                .test_support()
-                .h(theme::MAY_ROW)
-                .border_t_1()
-                .border_color(colors.border)
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .child(div().flex_none().child(who))
-                        .children(name.map(|name| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(colors.muted_foreground)
-                                .child(name)
-                        }))
-                        .children(danger.filter(|_| shift == 0).map(|danger| {
-                            h_flex()
-                                .id("picked file warning")
-                                .test_support()
-                                .flex_none()
-                                .text_color(colors.warning)
-                                .tooltip(move |window, cx| Tooltip::new(danger).build(window, cx))
-                                .child(Icon::new(IconName::TriangleAlert).small())
-                        })),
-                )
-                .children(signs)
-        });
-        v_flex()
+        let letters = rights(mode);
+        let owners = [&item.owner, &item.group].map(|name| name.as_deref().unwrap_or("?"));
+        let owners = item.owner.is_some().then(|| owners.join(":"));
+        h_flex()
+            .id(SharedString::from(format!(
+                "picked rights {letters} {mode:03o}"
+            )))
+            .test_support()
+            .gap_3()
             .text_size(theme::SMALL_TEXT)
-            .child(head)
-            .children(rows)
+            .font_family(colors.mono_font_family.clone())
+            .child(div().flex_none().child(letters))
+            .child(div().flex_none().child(format!("{mode:03o}")))
+            .children(owners.map(|owners| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.muted_foreground)
+                    .child(owners)
+            }))
+            .children(warning(mode, item.opens()).map(|danger| {
+                h_flex()
+                    .id("picked file warning")
+                    .test_support()
+                    .flex_none()
+                    .text_color(colors.warning)
+                    .tooltip(move |window, cx| Tooltip::new(danger).build(window, cx))
+                    .child(Icon::new(IconName::TriangleAlert).small())
+            }))
     }
 }
 

@@ -666,8 +666,12 @@ impl Handler for Desk {
     }
 
     async fn setstat(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Done {
+        let is_root = self.is_root;
         self.change(id, |inner| {
             let path = inner.real(path.as_bytes(), true)?;
+            if inner.locked.contains(&path) && !is_root {
+                return Err(StatusCode::PermissionDenied);
+            }
             let node = inner.nodes.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
             if let Some(mode) = attrs.permissions {
                 node.mode = mode & 0o7777;

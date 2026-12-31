@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
@@ -99,6 +99,27 @@ pub fn subject(
                         .child(place),
                 ),
         )
+}
+
+/// The first row of a list of files. It leads to the folder above.
+pub fn way_up(id: &'static str, is_lit: bool, cx: &App) -> Stateful<Div> {
+    let colors = cx.theme();
+    h_flex()
+        .id(id)
+        .flex_none()
+        .h(theme::row_height())
+        .w_full()
+        .px_3()
+        .gap_2()
+        .when(is_lit, |row| row.bg(colors.list_active))
+        .hover(|row| row.bg(colors.list_hover))
+        .tooltip(|window, cx| hint("One folder up (Backspace)", window, cx))
+        .child(
+            Icon::new(IconName::CornerLeftUp)
+                .flex_none()
+                .text_color(colors.muted_foreground),
+        )
+        .child("..")
 }
 
 /// A line of the page: what it is about on the left, the control on the right.

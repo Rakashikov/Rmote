@@ -498,7 +498,7 @@ pub(crate) async fn on_net<T: Send + 'static>(
 }
 
 /// Several at the same time, but not too many. Ends with the first failure.
-async fn at_once<T: Send + 'static>(
+pub(crate) async fn at_once<T: Send + 'static>(
     mut works: impl Iterator<Item = impl Future<Output = Result<T, FileError>> + Send + 'static>,
 ) -> Result<Vec<T>, FileError> {
     let (mut running, mut done) = (JoinSet::new(), Vec::new());

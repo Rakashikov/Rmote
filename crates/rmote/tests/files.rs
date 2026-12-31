@@ -131,6 +131,30 @@ async fn folders_open_and_lead_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_first_row_leads_up(cx: &mut TestAppContext) {
+    let (_before, window) = open(&home(), cx).await;
+    window.enter("site", cx);
+    window.until_file("index.html", cx);
+    window.click("one up", cx);
+    assert!(window.picked(cx).is_empty());
+    window.keys("ctrl-a", cx);
+    assert_eq!(window.picked(cx), ["index.html"], "it is no file");
+    window.in_window(cx, |window, cx| window.double_click("one up", cx));
+    window.until_path("/home/me", cx);
+    // Now with the keys alone.
+    window.pick("site", Modifiers::default(), cx);
+    window.keys("up", cx);
+    assert!(window.picked(cx).is_empty());
+    window.keys("down", cx);
+    assert_eq!(window.picked(cx), ["site"]);
+    window.keys("up enter", cx);
+    window.until_path("/home", cx);
+    window.keys("backspace", cx);
+    window.until_path("/", cx);
+    assert!(!window.sees("one up", cx), "there is nothing above");
+}
+
+#[gpui_kit::test]
 async fn a_path_can_be_typed(cx: &mut TestAppContext) {
     let tree = home();
     tree.file("/etc/nginx/nginx.conf", "1");
@@ -1068,9 +1092,7 @@ async fn a_picked_file_is_told_in_words(cx: &mut TestAppContext) {
     window.pick("notes.txt", Modifiers::default(), cx);
     window.until_seen("picked file", cx);
     assert!(!window.sees("picked file warning", cx));
-    for (who, may) in [("Owner", "110"), ("Group", "100"), ("Everyone else", "000")] {
-        assert!(window.sees(format!("{who} may {may}"), cx), "{who}");
-    }
+    assert!(window.sees("picked rights rw-r----- 640", cx));
     window.click("picked file edit", cx);
     window.until("the editor", cx, |_| !window.opened().is_empty());
 }
@@ -1222,6 +1244,53 @@ async fn rights_can_be_ticked_or_typed(cx: &mut TestAppContext) {
     window.click("apply rights", cx);
     window.until("the change", cx, |_| {
         tree.mode("/home/me/notes.txt") == 0o4711
+    });
+}
+
+#[gpui_kit::test]
+async fn several_files_get_rights_together(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/run.sh", "123");
+    tree.set_mode("/home/me/run.sh", 0o755);
+    let (_before, window) = wide(&tree, cx).await;
+    window.until_file("run.sh", cx);
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.pick("run.sh", Modifiers::control(), cx);
+    window.choose("run.sh", "Rights and Properties…", cx);
+    window.until_seen("properties", cx);
+    assert!(window.sees("rights mixed", cx));
+    // They differ in who may run them, and that stays so.
+    window.click("right 0o4", cx);
+    window.click("right 0o20", cx);
+    window.click("apply rights", cx);
+    window.until("the change", cx, |_| tree.mode("/home/me/run.sh") == 0o771);
+    assert_eq!(tree.mode("/home/me/notes.txt"), 0o660);
+    window.until("the end", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        !window.sees("properties", cx)
+    });
+}
+
+#[gpui_kit::test]
+async fn rights_go_to_everything_in_a_folder(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/site/closed", "1");
+    tree.lock_away("/home/me/site/closed");
+    let (_before, window) = wide(&tree, cx).await;
+    window.pick("site", Modifiers::default(), cx);
+    window.keys("alt-enter", cx);
+    window.until_seen("inside counted", cx);
+    window.fill("rights number", "700", cx);
+    window.click("inside files", cx);
+    window.click("apply rights", cx);
+    window.until_seen("unchanged files", cx);
+    assert_eq!(tree.mode("/home/me/site"), 0o700);
+    assert_eq!(tree.mode("/home/me/site/index.html"), 0o600);
+    assert!(!window.sees("apply rights", cx), "it is over");
+    window.keys("escape", cx);
+    window.until("the end", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        !window.sees("properties", cx)
     });
 }
 

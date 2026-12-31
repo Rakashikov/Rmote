@@ -98,6 +98,8 @@ pub struct LocalFiles {
     picked: BTreeSet<usize>,
     cursor: usize,
     anchor: usize,
+    /// The row that leads up is chosen, and no file.
+    is_above: bool,
     complaint: Option<SharedString>,
     reading: Option<Task<()>>,
     began: Instant,
@@ -165,6 +167,7 @@ impl LocalFiles {
             picked: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
+            is_above: false,
             complaint: None,
             reading: None,
             began: Instant::now(),
@@ -259,6 +262,7 @@ impl LocalFiles {
             .collect();
         self.cursor = self.picked.first().copied().unwrap_or_default();
         self.anchor = self.cursor;
+        self.is_above &= is_same && self.picked.is_empty();
         self.items = items;
         self.path = folder;
         if !is_same {
@@ -287,6 +291,7 @@ impl LocalFiles {
     }
 
     fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.is_above = false;
         self.cursor = ix;
         if modifiers.shift {
             self.picked = (self.anchor.min(ix)..=self.anchor.max(ix)).collect();
@@ -303,6 +308,11 @@ impl LocalFiles {
     }
 
     fn walk(&mut self, by: isize, is_range: bool, cx: &mut Context<Self>) {
+        let is_first = self.cursor == 0 && self.picked.contains(&0);
+        if by == -1 && !is_range && (is_first || self.items.is_empty()) {
+            self.stand_above(cx);
+            return;
+        }
         let Some(last) = self.items.len().checked_sub(1) else {
             return;
         };
@@ -319,6 +329,79 @@ impl LocalFiles {
         self.picked.clear();
         self.pick(to, held, cx);
         self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+    }
+
+    /// On the row that leads up, if there is one.
+    fn stand_above(&mut self, cx: &mut Context<Self>) {
+        if self.path.is_some() {
+            self.picked.clear();
+            self.cursor = 0;
+            self.anchor = 0;
+            self.is_above = true;
+            cx.notify();
+        }
+    }
+
+    /// Above a disk there are the others, and no file can go there.
+    fn render_above(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let above = self.path.as_ref()?.parent().map(Path::to_owned);
+        let is_lit = self.is_above && self.picked.is_empty();
+        let row = controls::way_up("one up here", is_lit, cx)
+            .test_support()
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.go_up(window, cx);
+                } else {
+                    this.stand_above(cx);
+                }
+            }));
+        Some(match above {
+            Some(above) => Self::takes_drops(row, above, cx),
+            None => row,
+        })
+    }
+
+    /// Files of both sides go into `folder`.
+    fn takes_drops<E>(row: E, folder: PathBuf, cx: &Context<Self>) -> E
+    where
+        E: gpui_kit::InteractiveElement,
+    {
+        let into = folder.clone();
+        row.drag_over::<Fetched>(|style, _, _, cx| style.bg(cx.theme().list_active))
+            .on_drop(cx.listener(move |this, from: &Fetched, _, cx| {
+                cx.stop_propagation();
+                this.fetch(from, Some(folder.clone()), cx);
+            }))
+            .drag_over::<Carried>(|style, _, _, cx| style.bg(cx.theme().list_active))
+            .on_drop(cx.listener(move |this, from: &Carried, window, cx| {
+                cx.stop_propagation();
+                this.move_into(into.clone(), from.0.clone(), window, cx);
+            }))
+    }
+
+    fn move_into(
+        &mut self,
+        folder: PathBuf,
+        from: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Let go of too early.
+        if from.contains(&folder) {
+            return;
+        }
+        let moving = cx
+            .background_executor()
+            .spawn(async move { move_all(&from, &folder) });
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = moving.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.look_again(window, cx);
+                this.complaint = moved.err().map(Into::into);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Whether something here can go to the server.
@@ -401,13 +484,7 @@ impl LocalFiles {
                     cx.new(|_| load(count))
                 })
             })
-            .when_some(folder, |row, folder| {
-                row.drag_over::<Fetched>(|style, _, _, cx| style.bg(cx.theme().list_active))
-                    .on_drop(cx.listener(move |this, from: &Fetched, _, cx| {
-                        cx.stop_propagation();
-                        this.fetch(from, Some(folder.clone()), cx);
-                    }))
-            })
+            .when_some(folder, |row, folder| Self::takes_drops(row, folder, cx))
             .child(
                 Icon::new(match (item.is_folder, &self.path) {
                     (true, None) => IconName::HardDrive,
@@ -528,12 +605,12 @@ impl Render for LocalFiles {
                     .text_color(colors.danger)
                     .child(complaint)
             }))
-            .children(note.map(|note| div().p_3().text_color(colors.muted_foreground).child(note)))
             .child(
                 div()
                     .key_context(FILES)
                     .track_focus(&self.focus)
-                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .py_1()
@@ -558,22 +635,53 @@ impl Render for LocalFiles {
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
-                        if let [ix] = this.picked.iter().copied().collect::<Vec<_>>()[..] {
+                        if this.is_above && this.picked.is_empty() {
+                            this.go_up(window, cx);
+                        } else if let [ix] = this.picked.iter().copied().collect::<Vec<_>>()[..] {
                             this.enter(ix, window, cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &FileParent, window, cx| {
                         this.go_up(window, cx);
                     }))
-                    .children(loading)
-                    .child(rows)
-                    .child(Scrollbar::vertical(&self.scroll)),
+                    .children(self.render_above(cx))
+                    .children(
+                        note.map(|note| {
+                            div().p_3().text_color(colors.muted_foreground).child(note)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .children(loading)
+                            .child(rows)
+                            .child(Scrollbar::vertical(&self.scroll)),
+                    ),
             )
             .children(coming)
             .children(
                 (!self.items.is_empty()).then(|| controls::foot("foot here", self.foot(), cx)),
             )
     }
+}
+
+/// Ends with the first that cannot go, and says why. Nothing is replaced.
+fn move_all(from: &[PathBuf], folder: &Path) -> Result<(), String> {
+    for from in from {
+        let name = from.file_name().unwrap_or_default();
+        let to = folder.join(name);
+        if to == *from {
+            continue;
+        }
+        let failed = |why: String| format!("{} was not moved: {why}", name.display());
+        if to.symlink_metadata().is_ok() {
+            return Err(failed("that name is taken there.".to_owned()));
+        }
+        fs::rename(from, &to).map_err(|error| failed(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Folders first. Without a folder it finds the disks.

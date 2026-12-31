@@ -24,6 +24,7 @@ pub mod pulse;
 mod raise;
 mod remote;
 mod remote_path;
+mod rights;
 mod route;
 mod secret;
 mod secrets;
@@ -62,6 +63,7 @@ pub use options::{
 pub use passwords::{Credential, Keeping, Passwords, Policy, With};
 pub use raise::{Raised, Unraised};
 pub use remote_path::{RemotePath, safe_name, shown};
+pub use rights::{Reach, Rights, Unchanged};
 pub use secret::Secret;
 pub use secrets::{Keep, Offer};
 pub use session::{Agent, Answer, Prompt, Question, Session, Settings, Start, Status, Times};

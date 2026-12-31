@@ -132,11 +132,17 @@ impl FilePanel {
     }
 
     pub(super) fn properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(folder), [item]) = (&self.path, &self.picked()[..]) else {
+        let (Some(folder), Some(files)) = (&self.path, &self.files) else {
             return;
         };
-        let path = folder.join(&item.name);
-        properties::show((*item).clone(), path, &cx.entity(), window, cx);
+        let picked = self.picked().into_iter();
+        let picked: Vec<_> = picked
+            .map(|item| (folder.join(&item.name), item.clone()))
+            .collect();
+        if !picked.is_empty() {
+            let user = self.connection.read(cx).user().map(str::to_owned);
+            properties::show(picked, user, files, &cx.entity(), window, cx);
+        }
     }
 
     pub(crate) fn set_mode(
@@ -273,7 +279,7 @@ impl FilePanel {
             })
             .item(item("Refresh", Self::refresh).action(Box::new(FileRefresh)));
         menu.when(count > 0, PopupMenu::separator)
-            .when(is_one, |menu| {
+            .when(count > 0, |menu| {
                 menu.item(known(
                     "Rights and Properties…",
                     IconName::Shield,

@@ -23,8 +23,8 @@ use async_channel::Receiver;
 use futures_lite::future::block_on;
 use rmote_core::{
     Address, Agent, Clash, Clashing, Editing, FileError, Files, Inside, Item, Kind, KnownHosts,
-    Outcome, Progress, RemotePath, Route, Said, Saved, Session, Settings, Side, Start, Status,
-    Times, Vault, Way, download, upload,
+    Outcome, Progress, Reach, RemotePath, Rights, Route, Said, Saved, Session, Settings, Side,
+    Start, Status, Times, Vault, Way, download, upload,
 };
 use rmote_core::{State, Transfer};
 use server::{Rules, Server, sftp::Tree};
@@ -299,6 +299,80 @@ fn names_that_lead_elsewhere_are_passed_over() {
     assert_eq!(listed(&files, "/bad"), ["good"]);
     let _ = block_on(files.delete(vec![path("/bad")]));
     assert!(tree.has("/safe"));
+}
+
+/// Changes the rights of `names` in the home folder. Tells what failed, and how many were tried.
+fn give(files: &Files, names: &[&str], rights: Rights, reach: Reach) -> (Vec<String>, usize) {
+    let all = block_on(files.list(&path("/home/me"))).unwrap();
+    let chosen = all
+        .into_iter()
+        .filter(|item| names.contains(&&*String::from_utf8_lossy(&item.name)));
+    let chosen = chosen.map(|item| (path("/home/me").join(&item.name), item));
+    let done = Arc::default();
+    let change = files.set_rights(chosen.collect(), rights, reach, Arc::clone(&done));
+    let failed = block_on(change).unwrap();
+    let failed = failed.iter().map(|(path, _)| path.to_string()).collect();
+    (failed, done.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[test]
+fn rights_of_several_change_only_where_they_were_touched() {
+    let tree = Tree::default();
+    for (name, mode) in [("a", 0o644), ("b", 0o755), ("locked", 0o600)] {
+        tree.file(format!("/home/me/{name}"), "1");
+        tree.set_mode(format!("/home/me/{name}"), mode);
+    }
+    tree.link("/home/me/link", "/home/me/a");
+    tree.lock_away("/home/me/locked");
+    let guest = Guest::with(&tree);
+    let rights = Rights {
+        set: 0o020,
+        clear: 0o004,
+    };
+    let names = ["a", "b", "link", "locked"];
+    let (failed, done) = give(&guest.files(), &names, rights, Reach::default());
+    assert_eq!(failed, ["/home/me/locked"]);
+    assert_eq!(done, 3, "the link has none");
+    assert_eq!(tree.mode("/home/me/a"), 0o660);
+    assert_eq!(tree.mode("/home/me/b"), 0o771);
+}
+
+#[test]
+fn rights_reach_into_folders_by_kind() {
+    let tree = Tree::default();
+    tree.file("/home/me/site/run.sh", "1");
+    tree.set_mode("/home/me/site/run.sh", 0o700);
+    tree.file("/home/me/site/deep/page", "1");
+    tree.set_mode("/home/me/site/deep/page", 0o600);
+    tree.file("/etc/outside", "1");
+    tree.set_mode("/etc/outside", 0o600);
+    tree.link("/home/me/site/out", "/etc");
+    // Nobody can look into it before it has its new rights.
+    tree.set_mode("/home/me/site", 0o300);
+    let guest = Guest::with(&tree);
+    let files = guest.files();
+    let both = Reach {
+        files: true,
+        folders: true,
+    };
+    let (failed, done) = give(&files, &["site"], Rights::exactly(0o755), both);
+    assert_eq!((failed.len(), done), (0, 4));
+    assert_eq!(tree.mode("/home/me/site"), 0o755);
+    assert_eq!(tree.mode("/home/me/site/deep"), 0o755);
+    assert_eq!(tree.mode("/home/me/site/run.sh"), 0o755);
+    // It was no program, and does not become one.
+    assert_eq!(tree.mode("/home/me/site/deep/page"), 0o644);
+    assert_eq!(tree.mode("/etc/outside"), 0o600);
+    // Closed for its owner as well: only after everything in it.
+    let only_files = Reach {
+        files: true,
+        folders: false,
+    };
+    let (failed, _) = give(&files, &["site"], Rights::exactly(0), only_files);
+    assert_eq!(failed.len(), 0);
+    assert_eq!(tree.mode("/home/me/site"), 0);
+    assert_eq!(tree.mode("/home/me/site/deep"), 0o755);
+    assert_eq!(tree.mode("/home/me/site/deep/page"), 0);
 }
 
 #[test]

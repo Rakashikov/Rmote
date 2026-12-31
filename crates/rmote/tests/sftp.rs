@@ -184,6 +184,37 @@ async fn files_are_dragged_to_both_sides(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn what_is_dropped_on_the_first_row_goes_one_folder_up(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    let here = window.here.path().to_owned();
+    window.in_window(cx, |window, cx| window.double_click("here folder", cx));
+    window.until_seen("here deep.txt", cx);
+    window.in_window(cx, |window, cx| window.double_click("file site", cx));
+    window.until_seen("file index.html", cx);
+    // Each side among itself.
+    window.drag("file index.html", "one up", cx);
+    window.until("the move there", cx, |_| {
+        window.tree.has("/home/me/index.html") && !window.tree.has("/home/me/site/index.html")
+    });
+    window.drag("here deep.txt", "one up here", cx);
+    window.until("the move here", cx, |_| {
+        here.join("deep.txt").exists() && !here.join("folder/deep.txt").exists()
+    });
+    // What is there already stays.
+    fs::write(here.join("folder/deep.txt"), "another").unwrap();
+    window.keys("f5", cx);
+    window.until_seen("here deep.txt", cx);
+    window.drag("here deep.txt", "one up here", cx);
+    window.until_seen("complaint here", cx);
+    assert_eq!(fs::read(here.join("deep.txt")).unwrap(), b"deep");
+    // And from one side to the other.
+    window.drag("here deep.txt", "one up", cx);
+    window.until("the upload", cx, |_| window.tree.has("/home/me/deep.txt"));
+    window.in_window(cx, |window, cx| window.double_click("one up here", cx));
+    window.until_seen("here mine.txt", cx);
+}
+
+#[gpui_kit::test]
 async fn sparks_fly_when_a_file_is_there_and_not_before(cx: &mut TestAppContext) {
     let window = Both::open(cx).await;
     let lights = |cx: &mut TestAppContext| {

@@ -103,6 +103,8 @@ pub struct FilePanel {
     /// Where the arrows go on from, and where a range began.
     cursor: usize,
     anchor: usize,
+    /// The row that leads up is chosen. It is no file, so nothing else is picked then.
+    is_above: bool,
     /// Why nothing came of the last wish.
     complaint: Option<SharedString>,
     /// What the server is changing.
@@ -239,6 +241,7 @@ impl FilePanel {
             picked: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
+            is_above: false,
             complaint: None,
             doing: None,
             is_unsupported: false,
@@ -285,6 +288,10 @@ impl FilePanel {
     /// How these files became those of root.
     pub(crate) fn raised(&self) -> Option<&rmote_core::Raised> {
         self.files.as_ref().and_then(Files::raised)
+    }
+
+    pub(crate) fn files(&self) -> Option<Files> {
+        self.files.clone()
     }
 
     /// Something can be done with them now.
@@ -527,6 +534,7 @@ impl FilePanel {
         let same = cursor.and_then(|name| items.iter().position(|item| item.name == name));
         self.cursor = same.or(self.picked.first().copied()).unwrap_or_default();
         self.anchor = self.cursor;
+        self.is_above &= is_same && self.picked.is_empty();
         self.items = items;
         self.all = all;
         self.is_unsupported = false;
@@ -595,6 +603,7 @@ impl FilePanel {
     }
 
     fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.is_above = false;
         if modifiers.shift {
             self.pick_range(ix, cx);
             return;
@@ -611,6 +620,7 @@ impl FilePanel {
     }
 
     fn pick_range(&mut self, to: usize, cx: &mut Context<Self>) {
+        self.is_above = false;
         self.cursor = to;
         self.picked = (self.anchor.min(to)..=self.anchor.max(to)).collect();
         cx.notify();
@@ -618,6 +628,11 @@ impl FilePanel {
 
     /// With the keys. The first one only says where they are.
     fn walk(&mut self, by: isize, is_range: bool, cx: &mut Context<Self>) {
+        let is_first = self.cursor == 0 && self.picked.contains(&0);
+        if by == -1 && !is_range && (is_first || self.items.is_empty()) {
+            self.stand_above(cx);
+            return;
+        }
         let Some(last) = self.items.len().checked_sub(1) else {
             return;
         };
@@ -630,12 +645,61 @@ impl FilePanel {
         if is_range {
             self.pick_range(to, cx);
         } else {
+            self.is_above = false;
             self.picked = [to].into();
             self.cursor = to;
             self.anchor = to;
         }
         self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
         cx.notify();
+    }
+
+    /// On the row that leads up, if there is one.
+    fn stand_above(&mut self, cx: &mut Context<Self>) {
+        if self.above().is_some() {
+            self.picked.clear();
+            self.cursor = 0;
+            self.anchor = 0;
+            self.is_above = true;
+            cx.notify();
+        }
+    }
+
+    fn above(&self) -> Option<RemotePath> {
+        self.path.as_ref()?.parent()
+    }
+
+    fn render_above(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let above = self.above()?;
+        let is_lit = self.is_above && self.picked.is_empty();
+        let row = controls::way_up("one up", is_lit, cx)
+            .test_support()
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.go_up(window, cx);
+                } else {
+                    this.stand_above(cx);
+                }
+            }));
+        Some(self.takes_drops(row, Some(above), cx))
+    }
+
+    /// Files of this server were dropped on a folder of it.
+    fn move_into(
+        &mut self,
+        folder: &RemotePath,
+        from: &Fetched,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Let go of too early.
+        if from.0.contains(folder) {
+            return;
+        }
+        if let Some(files) = &self.files {
+            let change = files.move_to(from.0.clone(), folder);
+            self.change("Moving…", change, None, window, cx);
+        }
     }
 
     pub(crate) fn picked_paths(&self) -> Vec<RemotePath> {
@@ -806,7 +870,7 @@ impl FilePanel {
             None => row,
         };
         let row = match &self.path {
-            Some(path) if self.beside.is_some() => {
+            Some(path) => {
                 let from = if self.picked.contains(&ix) {
                     self.picked_paths()
                 } else {
@@ -817,13 +881,14 @@ impl FilePanel {
                     cx.new(|_| load(count))
                 })
             }
-            _ => row,
+            None => row,
         };
         // Two names may look the same, so the place tells them apart.
         div().id(("place", ix)).child(row).into_any_element()
     }
 
-    /// Files from the Explorer go into `folder`, or into the one in sight.
+    /// Files from the Explorer go into `folder`, or into the one in sight. Those of the server
+    /// itself only move into another folder.
     fn takes_drops<E>(&self, element: E, folder: Option<RemotePath>, cx: &Context<Self>) -> E
     where
         E: gpui_kit::InteractiveElement,
@@ -833,6 +898,15 @@ impl FilePanel {
         }
         let into = folder.clone();
         let (files, carried) = (folder.clone(), folder.clone());
+        let element = match folder.clone() {
+            Some(folder) => element
+                .drag_over::<Fetched>(|style, _, _, cx| style.bg(cx.theme().list_active))
+                .on_drop(cx.listener(move |this, from: &Fetched, window, cx| {
+                    cx.stop_propagation();
+                    this.move_into(&folder, from, window, cx);
+                })),
+            None => element,
+        };
         element
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -1148,7 +1222,8 @@ impl Render for FilePanel {
             .test_support()
             .key_context(FILES)
             .track_focus(&self.focus)
-            .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .py_1()
@@ -1174,7 +1249,11 @@ impl Render for FilePanel {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
-                this.enter_picked(window, cx);
+                if this.is_above && this.picked.is_empty() {
+                    this.go_up(window, cx);
+                } else {
+                    this.enter_picked(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FileParent, window, cx| this.go_up(window, cx)))
             .on_action(cx.listener(|this, _: &FileRename, window, cx| this.rename(window, cx)))
@@ -1182,9 +1261,17 @@ impl Render for FilePanel {
                 this.ask_to_delete(window, cx);
             }))
             .child(self.measure(cx))
-            .children(loading)
-            .child(rows)
-            .child(Scrollbar::vertical(&self.scroll))
+            .children(self.render_above(cx))
+            .children(self.render_note(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .children(loading)
+                    .child(rows)
+                    .child(Scrollbar::vertical(&self.scroll)),
+            )
             .context_menu(move |menu, _, cx| {
                 let this = view.read(cx);
                 if this.files.is_some() && this.works(cx) {
@@ -1227,7 +1314,6 @@ impl Render for FilePanel {
             .when(!self.items.is_empty(), |panel| {
                 panel.child(self.render_heads(cx))
             })
-            .children(self.render_note(cx))
             .child(list)
             .children(self.render_picked(cx))
             .children(self.render_foot(cx))
