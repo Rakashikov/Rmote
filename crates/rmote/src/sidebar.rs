@@ -45,6 +45,10 @@ pub enum Wish {
     Start(Program),
     Add,
     Edit(u64),
+    Tunnels(u64),
+    Statistics(u64),
+    Reconnect(u64),
+    Disconnect(u64),
     Delete(u64),
     RenameFolder(SharedString),
     /// Back to where the keys were.
@@ -331,6 +335,7 @@ impl Sidebar {
             workspace.is_some_and(|workspace| workspace.host_in_sight(cx) == Some(id));
         let shape = connection.map_or(controls::Dot::Hollow, |one| one.read(cx).dot());
         let is_lost = connection.is_some_and(|one| one.read(cx).is_lost());
+        let is_on = connection.map(|one| !one.read(cx).is_over());
         let note = connection.map(|one| one.read(cx).short_note());
         let color = if is_lost { colors.danger } else { color };
         let hint = SharedString::from(self.hint(host, cx));
@@ -374,7 +379,7 @@ impl Sidebar {
                     })
                     .child(note)
             }))
-            .context_menu(move |menu, _, _| host_menu(menu, &view, &shown))
+            .context_menu(move |menu, _, _| host_menu(menu, &view, &shown, is_on))
             .into_any_element()
     }
 
@@ -526,20 +531,60 @@ fn wish(view: &Entity<Sidebar>, label: &'static str, wish: Wish) -> PopupMenuIte
     })
 }
 
-fn host_menu(menu: PopupMenu, view: &Entity<Sidebar>, host: &Host) -> PopupMenu {
+/// `is_on` is `None` without a tab on this server, and else whether its connection is not over.
+fn host_menu(
+    menu: PopupMenu,
+    view: &Entity<Sidebar>,
+    host: &Host,
+    is_on: Option<bool>,
+) -> PopupMenu {
     let (id, address) = (host.id, host.place());
-    menu.item(wish(view, "Connect", Wish::Open(id)))
-        .item(wish(view, "Open in New Tab", Wish::OpenAnother(id)))
+    let speaks_ssh = matches!(host.what, What::Ssh | What::Sftp);
+    let item = |label, icon: IconName, act| wish(view, label, act).icon(Icon::new(icon));
+    let open = if is_on == Some(true) {
+        "Show Its Tab"
+    } else {
+        "Connect"
+    };
+    menu.item(item(open, IconName::SquareTerminal, Wish::Open(id)))
+        .item(item(
+            "Open in New Tab",
+            IconName::Plus,
+            Wish::OpenAnother(id),
+        ))
         .separator()
-        .item(wish(view, "Edit…", Wish::Edit(id)))
-        .item(wish(view, "Create Desktop Shortcut", Wish::Shortcut(id)))
+        .when(speaks_ssh, |menu| {
+            menu.item(item("Tunnels…", IconName::Route, Wish::Tunnels(id)))
+        })
+        .when(speaks_ssh && is_on == Some(true), |menu| {
+            menu.item(item(
+                "Statistics…",
+                IconName::Activity,
+                Wish::Statistics(id),
+            ))
+        })
+        .when(is_on.is_some(), |menu| {
+            menu.item(item("Reconnect", IconName::RefreshCw, Wish::Reconnect(id)))
+        })
+        .when(is_on == Some(true), |menu| {
+            menu.item(item("Disconnect", IconName::Unplug, Wish::Disconnect(id)))
+        })
+        .when(speaks_ssh || is_on.is_some(), PopupMenu::separator)
+        .item(item("Edit…", IconName::Pencil, Wish::Edit(id)))
         .item(
-            PopupMenuItem::new("Copy Address").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.clone()));
-            }),
+            PopupMenuItem::new("Copy Address")
+                .icon(Icon::new(IconName::Copy))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.clone()));
+                }),
         )
+        .item(item(
+            "Create Desktop Shortcut",
+            IconName::ExternalLink,
+            Wish::Shortcut(id),
+        ))
         .separator()
-        .item(wish(view, "Delete…", Wish::Delete(id)).danger())
+        .item(item("Delete…", IconName::Trash, Wish::Delete(id)).danger())
 }
 
 fn folder_menu(

@@ -315,7 +315,7 @@ async fn a_card_tells_more_under_the_mouse(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn every_server_has_one_window_with_everything(cx: &mut TestAppContext) {
     let (_before, window) = with(Some(beat), cx).await;
-    window.click("show statistics", cx);
+    window.click("open statistics", cx);
     let works = window.works(cx);
     window.waits("the figures", cx, |this| {
         cpu(this) && this.services.known().is_some() && this.machine.known().is_some()

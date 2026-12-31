@@ -2,13 +2,11 @@
 //! button stands out, and the others are quiet.
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, StyledExt as _,
-        button::Button,
-        h_flex,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
@@ -16,8 +14,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    actions::NewConnection,
+    actions::{ShowSnippets, SplitDown, SplitRight},
     controls::{self, dot},
+    server_list::ServerList,
     session_dialog::Kind,
     theme,
     workspace::Workspace,
@@ -91,12 +90,7 @@ impl Workspace {
             (self.color_of(connection, cx), connection.dot())
         });
         let name = self.name(cx).filter(|_| self.reach().has_tab);
-        let hosts = self.library().read(cx).hosts().find("").into_iter();
-        let hosts: Vec<_> = hosts
-            .map(|host| (host.id, SharedString::from(host.name.clone())))
-            .collect();
-        let view = cx.entity();
-        controls::action("servers")
+        let button = controls::action("servers")
             .font_semibold()
             .max_w(theme::SIDEBAR_WIDTH)
             .map(|button| match here {
@@ -105,25 +99,8 @@ impl Workspace {
                 None => button.icon(IconName::Server),
             })
             .label(name.unwrap_or_else(|| "Connect to…".into()))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                let menu = hosts
-                    .iter()
-                    .fold(menu.scrollable(true), |menu, (id, name)| {
-                        let (view, id) = (view.clone(), *id);
-                        menu.item(PopupMenuItem::new(name.clone()).on_click(
-                            move |_, window, cx| {
-                                view.update(cx, |this, cx| this.open_host(id, window, cx));
-                            },
-                        ))
-                    });
-                let menu = if hosts.is_empty() {
-                    menu
-                } else {
-                    menu.separator()
-                };
-                menu.menu("New Server…", Box::new(NewConnection))
-            })
+            .dropdown_caret(true);
+        ServerList::below(self.server_list(), button, cx)
     }
 
     fn tools_of_start(&self, has_words: bool, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -183,48 +160,55 @@ impl Workspace {
             let tool = controls::tool(id).icon(icon);
             tool.when(has_words, |tool| tool.label(label))
         };
-        let mut tools = vec![
+        let mut tools = Vec::new();
+        if reach.has_terminal {
+            let [right, down] = [true, false].map(|is_beside| self.can_split(is_beside, cx));
+            tools.push(
+                tool("tools", "Tools", IconName::Wrench)
+                    .tooltip("Snippets, and more terminals in this tab")
+                    .dropdown_menu(move |menu, _, _| {
+                        let item = |label: &'static str, icon: IconName| {
+                            PopupMenuItem::new(label).icon(Icon::new(icon))
+                        };
+                        menu.item(
+                            item("Snippets…", IconName::SquareCode).action(Box::new(ShowSnippets)),
+                        )
+                        .separator()
+                        .item(
+                            item("Split Right", IconName::SquareSplitHorizontal)
+                                .action(Box::new(SplitRight))
+                                .disabled(!right),
+                        )
+                        .item(
+                            item("Split Down", IconName::SquareSplitVertical)
+                                .action(Box::new(SplitDown))
+                                .disabled(!down),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        tools.push(
             tool("duplicate", "Duplicate", IconName::Copy)
                 .tooltip("The same in another tab (Ctrl+Shift+D)")
-                .on_click(cx.listener(|this, _, window, cx| this.duplicate_active(window, cx))),
-        ];
-        if reach.has_terminal {
-            tools.extend(self.tools_of_panes(cx));
-            tools.push(
-                tool("show snippets", "Snippets", IconName::SquareCode)
-                    .tooltip("Commands you use often (Ctrl+Shift+S)")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_snippets(None, window, cx);
-                    })),
-            );
-        }
-        if reach.speaks_ssh {
-            tools.push(
-                tool("show tunnels", "Tunnels", IconName::Route)
-                    .tooltip("Reach a service of the server from here (Ctrl+Shift+L)")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_tunnels(window, cx))),
-            );
-            tools.push(
-                tool("show statistics", "Statistics", IconName::Activity)
-                    .tooltip("How the server works (Ctrl+Shift+Y)")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_statistics(None, window, cx);
-                    })),
-            );
-        }
+                .on_click(cx.listener(|this, _, window, cx| this.duplicate_active(window, cx)))
+                .into_any_element(),
+        );
         if reach.is_remote {
             tools.push(
                 tool("reconnect", "Reconnect", IconName::RefreshCw)
                     .tooltip("End this connection and begin a new one")
-                    .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx)))
+                    .into_any_element(),
             );
             tools.push(
                 tool("disconnect", "Disconnect", IconName::Unplug)
                     .disabled(reach.is_over)
                     .tooltip("End this connection. The tab stays")
-                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx)))
+                    .into_any_element(),
             );
         }
-        tools.into_iter().map(Button::into_any_element).collect()
+        tools
     }
 }

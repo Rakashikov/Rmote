@@ -9,8 +9,7 @@ use gpui_kit::{
     assets::IconName,
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _, button::Button, h_flex,
-        menu::ContextMenuExt as _, v_flex,
+        ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, menu::ContextMenuExt as _, v_flex,
     },
     div,
     prelude::FluentBuilder as _,
@@ -738,31 +737,8 @@ impl Workspace {
             })
     }
 
-    pub(crate) fn tools_of_panes(&self, cx: &Context<Self>) -> Vec<Button> {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return Vec::new();
-        };
-        let tool = |id: &'static str, icon, hint: &'static str, is_beside: bool| {
-            let refusal = tab.refusal(is_beside, cx);
-            controls::tool(id)
-                .icon(icon)
-                .disabled(refusal.is_some())
-                .tooltip(refusal.unwrap_or(hint))
-                .on_click(cx.listener(move |this, _, window, cx| this.split(is_beside, window, cx)))
-        };
-        vec![
-            tool(
-                "split right",
-                IconName::SquareSplitHorizontal,
-                "Split right (Alt+Shift++)",
-                true,
-            ),
-            tool(
-                "split down",
-                IconName::SquareSplitVertical,
-                "Split down (Alt+Shift+-)",
-                false,
-            ),
-        ]
+    pub(crate) fn can_split(&self, is_beside: bool, cx: &App) -> bool {
+        let tab = self.tabs.get(self.active);
+        tab.is_some_and(|tab| tab.refusal(is_beside, cx).is_none())
     }
 }

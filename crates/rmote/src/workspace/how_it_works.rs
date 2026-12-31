@@ -90,7 +90,17 @@ impl Workspace {
         let Some(connection) = self.server_in_sight(cx) else {
             return;
         };
-        self.bar_of(&connection, window, cx);
+        self.show_statistics_of(&connection, page, window, cx);
+    }
+
+    pub(crate) fn show_statistics_of(
+        &mut self,
+        connection: &Entity<Connection>,
+        page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bar_of(connection, window, cx);
         let id = connection.entity_id();
         let known = self.works.windows.get(&id);
         let known = known.and_then(|(_, view)| Some(view.upgrade()?.read(cx).page()));

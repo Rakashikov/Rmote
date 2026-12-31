@@ -41,6 +41,7 @@ mod properties;
 mod questions;
 mod recording;
 pub mod remembering;
+mod server_list;
 mod session_dialog;
 pub mod settings;
 mod settings_window;

@@ -58,7 +58,9 @@ use crate::{
     motion::{self, Entrance, Motion, Slider},
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
-    questions, remembering, session_dialog, settings, settings_window,
+    questions, remembering,
+    server_list::ServerList,
+    session_dialog, settings, settings_window,
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions, snippets,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
@@ -111,6 +113,7 @@ pub struct Workspace {
     /// The width of the files.
     file_columns: Entity<ResizableState>,
     /// With which it begins.
+    server_list: Entity<ServerList>,
     sidebar_width: Pixels,
     files_width: Pixels,
     /// The user does not want to see the files of servers.
@@ -325,8 +328,12 @@ impl Workspace {
             });
         });
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), &this, window, cx));
+        let server_list = cx.new(|cx| ServerList::new(&this, window, cx));
         let subscriptions = vec![
             subscription,
+            cx.subscribe_in(&server_list, window, |this, _, wish, window, cx| {
+                this.fulfil(wish, window, cx);
+            }),
             // Keys that go to a terminal count as well.
             cx.observe_keystrokes(|this, _, _, cx| {
                 motion::touch(cx);
@@ -409,6 +416,7 @@ impl Workspace {
             passwords: None,
             works: how_it_works::Works::default(),
             sidebar,
+            server_list,
             columns,
             file_columns,
             places,
@@ -789,6 +797,26 @@ impl Workspace {
                 }
                 _ => self.connect_host(*id, window, cx),
             },
+            Wish::Tunnels(id) => {
+                if let Some(connection) = self.connection_for_tunnels(*id, cx) {
+                    self.show_tunnels_of(connection, window, cx);
+                }
+            }
+            Wish::Statistics(id) => {
+                if let Some(connection) = self.connection_of(*id, cx).cloned() {
+                    self.show_statistics_of(&connection, None, window, cx);
+                }
+            }
+            Wish::Reconnect(id) => {
+                if let Some(connection) = self.connection_of(*id, cx).cloned() {
+                    connection.update(cx, Connection::restart);
+                }
+            }
+            Wish::Disconnect(id) => {
+                if let Some(connection) = self.connection_of(*id, cx).cloned() {
+                    self.disconnect_from(connection, window, cx);
+                }
+            }
             Wish::Shortcut(id) => {
                 if let Some(host) = host(id, cx) {
                     self.make_shortcut(&host, window, cx);
@@ -812,6 +840,22 @@ impl Workspace {
             }
             Wish::Leave => self.focus_active(window, cx),
         }
+    }
+
+    /// The one that is there, or one that never connects: only its tunnels are looked at.
+    fn connection_for_tunnels(
+        &self,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Connection>> {
+        if let Some(connection) = self.connection_of(id, cx) {
+            return Some(connection.clone());
+        }
+        let host = self.host(id, cx)?.clone();
+        let tunnels = host.options.tunnels.clone();
+        let connection = self.connection_to(host.address.clone(), Some(host), true, cx)?;
+        connection.update(cx, |connection, cx| connection.set_tunnels(tunnels, cx));
+        Some(connection)
     }
 
     pub(crate) fn make_shortcut(&self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,6 +1015,10 @@ impl Workspace {
 
     pub fn is_opening(&self, cx: &App) -> bool {
         !self.intro.read(cx).is_over()
+    }
+
+    pub(crate) fn server_list(&self) -> &Entity<ServerList> {
+        &self.server_list
     }
 
     pub fn sidebar(&self) -> &Entity<Sidebar> {

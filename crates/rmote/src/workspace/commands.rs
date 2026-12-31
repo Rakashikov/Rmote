@@ -291,7 +291,18 @@ impl Workspace {
 
     pub(crate) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connection = self.connection(cx).filter(|_| self.has_tab()).cloned();
-        if let Some(connection) = connection.filter(|one| !one.read(cx).is_over()) {
+        if let Some(connection) = connection {
+            self.disconnect_from(connection, window, cx);
+        }
+    }
+
+    pub(crate) fn disconnect_from(
+        &mut self,
+        connection: gpui_kit::Entity<crate::connection::Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !connection.read(cx).is_over() {
             let end = End::Connection(connection);
             if self.may_end(end.clone(), window, cx) {
                 self.end(end, window, cx);

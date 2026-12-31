@@ -148,6 +148,11 @@ pub const QUICK_MOST: usize = 4;
 pub const START_LOGO: Pixels = px(64.);
 pub const RECENT_HEIGHT: Pixels = px(74.);
 pub const PORT_WIDTH: Pixels = px(116.);
+/// The servers below the first button of the toolbar.
+pub const SERVER_LIST_WIDTH: Pixels = px(400.);
+pub const SERVER_LIST_HEIGHT: Pixels = px(420.);
+pub const SERVER_ADDRESS: Pixels = px(150.);
+pub const SERVER_KIND: Pixels = px(34.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// The window with the commands of the past.

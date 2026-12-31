@@ -5,6 +5,7 @@
 mod server;
 mod window;
 
+use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::{Action, MenuItem, TestAppContext, test::TestWindowExt as _};
 use rmote::terminal::State;
 use rmote::{actions, settings};
@@ -110,9 +111,84 @@ async fn the_first_button_opens_a_server(cx: &mut TestAppContext) {
     before.host("web-01", None);
     let window = before.open(cx).await;
     window.click("servers", cx);
-    window.let_time_pass(cx);
-    window.click_label("web-01", cx);
+    window.click(("server in list", 0_usize), cx);
     assert_eq!(window.count(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn the_list_of_servers_finds_and_begins_with_what_is_connected(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    before.host("web-01", None);
+    before.host("db-main", Some("Production"));
+    let window = before.open(cx).await;
+    window.befriend();
+    window.click("servers", cx);
+    window.until_seen("server list", cx);
+    window.fill("find server", "db", cx);
+    window.keys("enter", cx);
+    window.shells(1, cx);
+    window.until("the end of the list", cx, |cx| {
+        !window.sees("server list", cx)
+    });
+    let name = window.view.read_with(cx, |view, cx| view.name(cx)).unwrap();
+    assert_eq!(name.as_ref(), "db-main");
+    // Now it stands above the others, and Enter goes there.
+    window.click("servers", cx);
+    window.let_time_pass(cx);
+    window.keys("enter", cx);
+    assert_eq!(window.count(cx), 1, "its tab came into sight");
+    window.click("servers", cx);
+    window.let_time_pass(cx);
+    window.keys("down enter", cx);
+    assert_eq!(window.count(cx), 2, "web-01 is the next one");
+    window.click("servers", cx);
+    window.let_time_pass(cx);
+    window.keys("escape", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("server list", cx));
+}
+
+#[gpui_kit::test]
+async fn a_server_has_its_tools_in_its_menu(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let host = before.host("web-01", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    let has = |label: &str, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| window.try_find_by_label(label).is_some())
+    };
+    window.right_click(("host", host.id), cx);
+    assert!(!has("Show Its Tab", cx) && !has("Statistics…", cx) && !has("Reconnect", cx));
+    // They can be prepared before anybody connects.
+    window.click_label("Tunnels…", cx);
+    window.until_seen("tunnels", cx);
+    window.let_time_pass(cx);
+    window.fill("tunnel there", "5432", cx);
+    window.fill("tunnel here", "45432", cx);
+    window.click("add tunnel", cx);
+    let tunnels = |cx: &mut TestAppContext| {
+        let hosts = window.hosts(cx);
+        hosts.host(host.id).unwrap().options.tunnels.list.clone()
+    };
+    assert_eq!(tunnels(cx)[0].here.port, 45432);
+    assert_eq!(window.count(cx), 0, "nothing was opened");
+    window.keys("escape", cx);
+    window.let_time_pass(cx);
+    window.click(("host", host.id), cx);
+    window.prompt(cx);
+    window.right_click(("host", host.id), cx);
+    assert!(has("Show Its Tab", cx) && has("Statistics…", cx));
+    window.keys("escape", cx);
+    // In a small window the toolbar has no words, so only the menu says this.
+    window.resize(860., 800., cx);
+    window.right_click(("host", host.id), cx);
+    window.click_label("Disconnect", cx);
+    window.until("the end", cx, |cx| {
+        let status = window.view.read_with(cx, |view, cx| view.status(cx));
+        matches!(status, Some(Status::Closed))
+    });
 }
 
 #[gpui_kit::test]

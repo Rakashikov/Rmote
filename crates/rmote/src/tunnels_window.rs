@@ -65,9 +65,20 @@ pub(crate) struct TunnelsWindow {
 impl Workspace {
     pub(crate) fn show_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connection = self.connection(cx).filter(|_| self.has_tab()).cloned();
-        let Some(connection) = connection.filter(|_| !window.has_active_dialog(cx)) else {
+        if let Some(connection) = connection {
+            self.show_tunnels_of(connection, window, cx);
+        }
+    }
+
+    pub(crate) fn show_tunnels_of(
+        &mut self,
+        connection: Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
             return;
-        };
+        }
         let workspace = cx.weak_entity();
         let shown = cx.new(|cx| TunnelsWindow::new(workspace, connection, window, cx));
         let first = shown.read(cx).there.clone();
@@ -731,6 +742,13 @@ impl Render for TunnelsWindow {
         let list = &self.tunnels(cx).list;
         let rows: Vec<_> = list.iter().map(|one| self.render_row(one, cx)).collect();
         let has_rows = !rows.is_empty();
+        let about = if self.connection.read(cx).works() {
+            "Safe ways through the connection that you have already"
+        } else if self.tunnels(cx).starts {
+            "Not connected. What is on here opens when you connect"
+        } else {
+            "Not connected. You can prepare them here"
+        };
         let colors = cx.theme();
         v_flex()
             .id("tunnels")
@@ -744,7 +762,7 @@ impl Render for TunnelsWindow {
                         IconName::Route,
                         colors.link,
                         format!("Tunnels of {name}").into(),
-                        "Safe ways through the connection that you have already".into(),
+                        about.into(),
                         cx,
                     ))
                     .child(self.render_kinds(cx))
