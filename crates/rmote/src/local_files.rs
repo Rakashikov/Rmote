@@ -11,8 +11,8 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Pixels, Point, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
@@ -39,8 +39,9 @@ use crate::{
     file_panel::{FilePanel, bytes, day_of},
     loading,
     motion::Entrance,
+    news::{self, News},
     theme,
-    transfer_list::Moved,
+    transfer_list::{self, Moved},
 };
 
 /// Files of this computer on their way to a server, under the mouse.
@@ -104,6 +105,7 @@ pub struct LocalFiles {
     is_stale: bool,
     /// Downloads that the list shows already.
     arrived: HashSet<u64>,
+    news: News,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -141,12 +143,16 @@ impl LocalFiles {
                     let arrived = transfers.filter(|one| {
                         matches!(one.state, State::Done { .. }) && one.direction == Direction::Down
                     });
-                    let arrived: HashSet<u64> = arrived.map(|one| one.id).collect();
-                    let is_news = arrived.iter().any(|id| !this.arrived.contains(id));
-                    this.arrived = arrived;
-                    if is_news {
+                    let arrived: Vec<_> = arrived.collect();
+                    let new = arrived.iter().filter(|one| !this.arrived.contains(&one.id));
+                    let new: HashSet<String> = new.map(|one| one.name.clone()).collect();
+                    this.arrived = arrived.iter().map(|one| one.id).collect();
+                    if !new.is_empty() {
+                        this.news.tell(new, cx);
                         this.look_again(window, cx);
                     }
+                    // What comes in is seen here as well.
+                    cx.notify();
                 },
             ),
         ];
@@ -165,6 +171,7 @@ impl LocalFiles {
             entrance: Entrance::default(),
             is_stale: false,
             arrived: HashSet::new(),
+            news: News::default(),
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -174,6 +181,12 @@ impl LocalFiles {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Where the row with this name is in the window.
+    pub(crate) fn place_of(&self, name: &str) -> Option<Point<Pixels>> {
+        let mut items = self.items.iter();
+        news::place(&self.scroll, items.position(|item| item.name == name))
     }
 
     pub fn picked(&self) -> Vec<PathBuf> {
@@ -369,6 +382,9 @@ impl LocalFiles {
             .w_full()
             .px_3()
             .gap_2()
+            .bg(colors
+                .primary
+                .opacity(self.news.light(&item.name) * theme::NEWS))
             .when(is_picked, |row| row.bg(colors.list_active))
             .hover(|row| row.bg(colors.list_hover))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -466,6 +482,9 @@ impl Focusable for LocalFiles {
 impl Render for LocalFiles {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.entrance.update(self.path.clone(), window, cx);
+        self.news.update(window);
+        let coming = self.server.read(cx).transfers(cx);
+        let coming = transfer_list::render_coming(coming, cx);
         let is_waiting = self.reading.is_some() && self.items.is_empty();
         let loading = is_waiting.then(|| loading::rows(self.began, window, cx));
         let colors = cx.theme();
@@ -550,6 +569,7 @@ impl Render for LocalFiles {
                     .child(rows)
                     .child(Scrollbar::vertical(&self.scroll)),
             )
+            .children(coming)
             .children(
                 (!self.items.is_empty()).then(|| controls::foot("foot here", self.foot(), cx)),
             )

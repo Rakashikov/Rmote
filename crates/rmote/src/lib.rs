@@ -29,6 +29,7 @@ pub mod loading;
 pub mod local_files;
 mod logo;
 pub mod motion;
+mod news;
 pub mod opener;
 mod palette;
 pub mod panes;

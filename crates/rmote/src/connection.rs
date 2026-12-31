@@ -53,7 +53,10 @@ pub struct Connection {
 }
 
 /// Something has gone this way as a whole.
-pub struct Arrived(pub Direction);
+pub struct Arrived {
+    pub direction: Direction,
+    pub name: String,
+}
 
 impl EventEmitter<Arrived> for Connection {}
 
@@ -115,8 +118,11 @@ impl Connection {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Ok(transfers) = changes.recv().await {
                     let seen = this.update(cx, |this, cx| {
-                        if let Some(direction) = arrived(&this.transfers, &transfers) {
-                            cx.emit(Arrived(direction));
+                        if let Some(one) = arrived(&this.transfers, &transfers) {
+                            cx.emit(Arrived {
+                                direction: one.direction,
+                                name: one.name.clone(),
+                            });
                         }
                         this.transfers = transfers;
                         cx.emit(Moved);
@@ -641,12 +647,11 @@ pub fn seconds_until(next: Instant) -> u64 {
 }
 
 /// Whether something is done that was not before. One answer for all that end together.
-fn arrived(before: &[Transfer], now: &[Transfer]) -> Option<Direction> {
+fn arrived<'a>(before: &[Transfer], now: &'a [Transfer]) -> Option<&'a Transfer> {
     let is_done = |one: &&Transfer| matches!(one.state, State::Done { .. });
     let before: HashSet<u64> = before.iter().filter(is_done).map(|one| one.id).collect();
     let mut done = now.iter().filter(is_done);
     done.find(|one| !before.contains(&one.id))
-        .map(|one| one.direction)
 }
 
 #[cfg(test)]
@@ -674,7 +679,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(arrived(&before, &now), None);
         now.push(one(20_000));
-        assert_eq!(arrived(&before, &now), Some(Direction::Down));
+        assert_eq!(arrived(&before, &now).unwrap().id, 20_000);
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "{:?}",

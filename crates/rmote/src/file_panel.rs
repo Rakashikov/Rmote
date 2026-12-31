@@ -13,9 +13,9 @@ use std::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    Modifiers, MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, WeakEntity, Window,
+    Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, h_flex,
@@ -49,6 +49,7 @@ use crate::{
     file_questions, loading,
     local_files::{Carried, Fetched, LocalFiles, load},
     motion::Entrance,
+    news::{self, News},
     opener::How,
     settings::{self, Held},
     terminal_view::{OpenPath, Reveal},
@@ -70,6 +71,7 @@ pub struct FilePanel {
     pub(crate) downloads: Entity<Downloads>,
     /// Uploads into this folder that it shows already.
     pub(crate) arrived: HashSet<u64>,
+    pub(crate) news: News,
     pub(crate) asking: Option<Asking>,
     /// The user closed these questions without an answer.
     pub(crate) postponed: HashSet<(u64, String)>,
@@ -183,6 +185,7 @@ impl FilePanel {
             connection,
             downloads,
             arrived: HashSet::new(),
+            news: News::default(),
             drop: None,
             asking: None,
             postponed: HashSet::new(),
@@ -235,6 +238,15 @@ impl FilePanel {
     pub fn picked(&self) -> Vec<&Item> {
         let picked = self.picked.iter();
         picked.filter_map(|ix| self.items.get(*ix)).collect()
+    }
+
+    /// Where the row with this name is in the window.
+    pub(crate) fn place_of(&self, name: &str) -> Option<Point<Pixels>> {
+        let mut items = self.items.iter();
+        news::place(
+            &self.scroll,
+            items.position(|item| shown(&item.name) == name),
+        )
     }
 
     /// Something can be done with them now.
@@ -707,6 +719,7 @@ impl FilePanel {
             .w_full()
             .px_3()
             .gap_2()
+            .bg(colors.primary.opacity(self.news.light(&name) * theme::NEWS))
             .when(self.picked.contains(&ix), |row| row.bg(colors.list_active))
             .hover(|row| row.bg(colors.list_hover))
             .tooltip(move |window, cx| controls::hint(said.clone(), window, cx))
@@ -942,6 +955,7 @@ impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         effects::forget_place(Spot::Transfers);
         self.entrance.update(self.path.clone(), window, cx);
+        self.news.update(window);
         let is_waiting = self.reading.is_some() && self.items.is_empty();
         let loading = is_waiting.then(|| loading::rows(self.began, window, cx));
         let colors = cx.theme();

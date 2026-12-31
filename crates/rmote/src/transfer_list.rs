@@ -56,9 +56,12 @@ impl FilePanel {
             let is_done = matches!(one.state, State::Done { .. });
             is_done && one.direction == Direction::Up && Some(&one.there) == self.path.as_ref()
         });
-        let arrived: HashSet<u64> = arrived.map(|one| one.id).collect();
-        let is_news = arrived.iter().any(|id| !self.arrived.contains(id));
-        self.arrived = arrived;
+        let arrived: Vec<_> = arrived.collect();
+        let new = arrived.iter().filter(|one| !self.arrived.contains(&one.id));
+        let new: HashSet<String> = new.map(|one| one.name.clone()).collect();
+        let is_news = !new.is_empty();
+        self.arrived = arrived.iter().map(|one| one.id).collect();
+        self.news.tell(new, cx);
         let transfers = self.connection.read(cx).transfers();
         self.speeds.retain(|id, _| {
             let one = transfers.iter().find(|one| one.id == *id);
@@ -400,6 +403,67 @@ impl FilePanel {
             .child(list);
         Some(section.into_any_element())
     }
+}
+
+/// What is on its way to this computer, below its files. It stays quiet: sparks fly only when a file
+/// is there as a whole.
+pub(crate) fn render_coming(transfers: &[Transfer], cx: &App) -> Option<AnyElement> {
+    let coming = transfers.iter().filter(|one| {
+        one.direction == Direction::Down && matches!(one.state, State::Runs { .. } | State::Waits)
+    });
+    let coming: Vec<_> = coming.collect();
+    if coming.is_empty() {
+        return None;
+    }
+    let colors = cx.theme();
+    let note = |text: String| {
+        div()
+            .flex_none()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(colors.muted_foreground)
+            .child(text)
+    };
+    let rows = coming.iter().take(theme::COMING_MOST).map(|one| {
+        let part = match one.state {
+            State::Runs { done, total, .. } => percent(done, total),
+            _ => 0,
+        };
+        #[allow(clippy::cast_precision_loss, reason = "not more than a hundred")]
+        let width = relative(part as f32 / 100.);
+        v_flex()
+            .id(("coming", one.id))
+            .test_support()
+            .child(
+                h_flex()
+                    .h(theme::row_height())
+                    .px_3()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::ArrowDown)
+                            .flex_none()
+                            .text_color(colors.primary),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(one.name.clone()))
+                    .child(note(said(&one.state))),
+            )
+            .child(
+                div()
+                    .h(theme::MARK_WIDTH)
+                    .w_full()
+                    .bg(colors.border)
+                    .child(div().h_full().w(width).bg(colors.primary)),
+            )
+    });
+    let more = coming.len().saturating_sub(theme::COMING_MOST);
+    let section = v_flex()
+        .id("coming here")
+        .test_support()
+        .flex_none()
+        .border_t_1()
+        .border_color(colors.border)
+        .children(rows.collect::<Vec<_>>())
+        .children((more > 0).then(|| note(format!("{more} more")).px_3().py_1()));
+    Some(section.into_any_element())
 }
 
 /// The name that is taken.

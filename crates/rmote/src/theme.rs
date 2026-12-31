@@ -63,8 +63,12 @@ pub const MIDDLE_LEAST: Pixels = px(200.);
 /// How far a page goes in a list.
 pub const FILES_PAGE: isize = 15;
 /// A transfer: its line, and the bar below.
+/// How strong the light in the row of a file is that has just arrived.
+pub const NEWS: f32 = 0.42;
 pub const TRANSFER_HEIGHT: Pixels = px(36.);
 /// More of them scroll.
+/// Files that are seen on their way to this computer.
+pub const COMING_MOST: usize = 3;
 pub const TRANSFERS_MOST: usize = 5;
 /// So many speeds of a transfer are drawn, in so much room.
 pub const SPEEDS: usize = 16;

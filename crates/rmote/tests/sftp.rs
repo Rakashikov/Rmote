@@ -9,12 +9,13 @@
 mod server;
 mod window;
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use gpui_kit::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     TestAppContext, component::WindowExt as _, test::TestWindowExt as _,
 };
+use rmote::{motion::Motion, settings};
 use rmote_core::{Change, Color, Entry, Host, What};
 use server::sftp::Tree;
 use window::{Before, Fixture, prepare};
@@ -180,6 +181,40 @@ async fn files_are_dragged_to_both_sides(cx: &mut TestAppContext) {
     window.until("the site", cx, |_| {
         window.here.path().join("folder/site/index.html").exists()
     });
+}
+
+#[gpui_kit::test]
+async fn sparks_fly_when_a_file_is_there_and_not_before(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    let lights = |cx: &mut TestAppContext| {
+        let effects = window.view.read_with(cx, |view, _| view.effects().clone());
+        effects.read_with(cx, |effects, _| effects.count())
+    };
+    let wait = |cx: &mut TestAppContext| cx.executor().advance_clock(Duration::from_millis(20));
+    cx.update(|cx| settings::change(cx, |choices| choices.animations = Motion::Vivid));
+    window.until("dark", cx, |cx| lights(cx) == 0);
+    window.tree.file("/home/me/big.bin", "x".repeat(600_000));
+    window.click("refresh files", cx);
+    window.until_seen("file big.bin", cx);
+    window
+        .tree
+        .quirk(|quirks| quirks.pause = Duration::from_millis(60));
+    window.click("file big.bin", cx);
+    window.click("fetch", cx);
+    window.until("a file on its way", cx, |cx| {
+        wait(cx);
+        assert_eq!(lights(cx), 0, "it is not there yet");
+        window.sees("coming here", cx)
+    });
+    window.tree.quirk(|quirks| quirks.pause = Duration::ZERO);
+    window.until("sparks", cx, |cx| {
+        wait(cx);
+        lights(cx) > 0
+    });
+    assert!(window.here.path().join("big.bin").exists());
+    window.until_seen("here big.bin", cx);
+    window.until("a quiet list", cx, |cx| !window.sees("coming here", cx));
+    window.until("dark again", cx, |cx| lights(cx) == 0);
 }
 
 #[gpui_kit::test]

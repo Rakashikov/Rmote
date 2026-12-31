@@ -1436,13 +1436,14 @@ impl Workspace {
             Source::Server(connection) => {
                 subscriptions.push(cx.observe(connection, |_, _, cx| cx.notify()));
                 subscriptions.push(cx.subscribe(connection, |_, connection, arrived, cx| {
-                    let is_down = matches!(arrived, Arrived(Direction::Down));
+                    let Arrived { direction, name } = arrived;
+                    let (is_down, name) = (*direction == Direction::Down, name.clone());
                     cx.spawn(async move |this, cx| {
                         // A small file is there before its row was drawn once.
                         cx.background_executor().timer(motion::BEAT * 2).await;
                         let _ = this.update(cx, |this, cx| {
                             if this.is_in_sight(&connection, cx) {
-                                let ends = [Spot::Server, Spot::Transfers].map(effects::place);
+                                let ends = this.ends_of_transfers(&name, cx);
                                 let [from, to] = if is_down { ends } else { [ends[1], ends[0]] };
                                 effects::play(Cue::Arrived(from, to), cx);
                             }
@@ -2501,6 +2502,18 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+
+    /// The server and this computer, as places in the window. With the files of both sides in sight
+    /// these are the rows of the file.
+    fn ends_of_transfers(&self, name: &str, cx: &App) -> [Option<Point<Pixels>>; 2] {
+        let tab = self.tabs.get(self.active);
+        match tab.map(|tab| (&tab.files, &tab.local)) {
+            Some((Some(files), Some(local))) => {
+                [files.read(cx).place_of(name), local.read(cx).place_of(name)]
+            }
+            _ => [Spot::Server, Spot::Transfers].map(effects::place),
+        }
     }
 
     /// This computer, the server, and what goes between them.
