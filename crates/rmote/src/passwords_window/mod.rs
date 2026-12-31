@@ -356,6 +356,9 @@ impl PasswordsWindow {
                 let [first, user, place] = table::cells(entry, rules);
                 match entry {
                     Entry::Password { .. } => format!("Delete the password of {user} on {place}?"),
+                    Entry::Root { .. } => {
+                        format!("Delete the password of {user} for sudo on {place}?")
+                    }
                     Entry::Passphrase { .. } => "Delete this passphrase?".to_owned(),
                     Entry::Credential(_) => format!("Delete the {} {place}?", first.to_lowercase()),
                 }

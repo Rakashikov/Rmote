@@ -120,6 +120,10 @@ pub const DIALOG_FRAME: Pixels = px(190.);
 pub const SETTINGS_WIDTH: Pixels = px(760.);
 pub const SETTINGS_HEIGHT: Pixels = px(430.);
 pub const SETTINGS_NAV: Pixels = px(148.);
+/// For a number of a port.
+pub const PORT_FIELD: Pixels = px(96.);
+/// How strong the colour of root is below what belongs to it.
+pub const ROOT_GROUND: f32 = 0.09;
 /// A part of the statistics bar, in the settings.
 pub const PART_HEIGHT: Pixels = px(34.);
 pub const SETTING_HEIGHT: Pixels = px(54.);

@@ -48,7 +48,7 @@ use crate::{
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
     effects::{self, Backdrop, Cue, Effects, Spot},
-    file_panel::{FilePanel, Leave, OpenShell, bytes},
+    file_panel::{FilePanel, Leave, OpenShell, RootWish, bytes},
     file_questions::{self, Stop},
     intro::Intro,
     keeper::{self, Keeper},
@@ -58,7 +58,7 @@ use crate::{
     motion::{self, Entrance, Motion, Slider},
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
-    questions, remembering,
+    questions, raise_dialog, remembering,
     server_list::ServerList,
     session_dialog, settings,
     settings_window::{self, Section},
@@ -852,6 +852,73 @@ impl Workspace {
         }
     }
 
+    /// The files of this server become those of root.
+    fn raise_rights(
+        &mut self,
+        connection: &Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if connection.read(cx).ftp().is_some() {
+            raise_dialog::over_ssh(connection, &cx.entity(), window, cx);
+            return;
+        }
+        let (of, view) = (connection.clone(), cx.entity().downgrade());
+        let attempt = move |raised, cx: &mut App| {
+            let raising = of.update(cx, |it, cx| it.raise(raised, cx));
+            let (view, of) = (view.clone(), of.clone());
+            cx.spawn(async move |cx| {
+                raising.await?;
+                // The button above the files is enough from now on.
+                let _ = view.update(cx, |this, cx| this.never_offer_root(&of, cx));
+                Ok(())
+            })
+        };
+        let why = "You can see and change every file on the server, through sudo. The terminal \
+                   stays as it is.";
+        raise_dialog::raise(connection, why, std::rc::Rc::new(attempt), window, cx);
+    }
+
+    /// Whoever came over SSH only for that is asked for nothing more, if the password fits.
+    fn raise_when_wanted(
+        &mut self,
+        connection: &Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_time =
+            connection.update(cx, |it, _| it.works() && std::mem::take(&mut it.wants_root));
+        if is_time {
+            self.raise_rights(connection, window, cx);
+        }
+    }
+
+    fn never_offer_root(&mut self, connection: &Entity<Connection>, cx: &mut Context<Self>) {
+        let id = connection.read(cx).host();
+        let host = id.and_then(|id| self.library.read(cx).hosts().host(id));
+        if let Some(mut host) = host.filter(|host| host.options.ssh.offers_root).cloned() {
+            host.options.ssh.offers_root = false;
+            self.library
+                .update(cx, |library, cx| library.change(Change::Put(host), cx));
+        }
+    }
+
+    /// The same machine, as somebody who signs in over SSH. The files are those of root there.
+    pub(crate) fn open_as_root(
+        &mut self,
+        name: &str,
+        address: Address,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut host = Host::new(format!("{name} as root"), address);
+        host.what = What::Sftp;
+        self.open_new(host, window, cx);
+        if let Some(connection) = self.connection(cx).cloned() {
+            connection.update(cx, |it, _| it.wants_root = true);
+        }
+    }
+
     /// The one that is there, or one that never connects: only its tunnels are looked at.
     fn connection_for_tunnels(
         &self,
@@ -1514,6 +1581,7 @@ impl Workspace {
                     window,
                     |this, connection, _: &StatusChanged, window, cx| {
                         this.greet(connection, cx);
+                        this.raise_when_wanted(connection, window, cx);
                         this.withdraw(connection, window, cx);
                         this.tell_of_loss(connection, window, cx);
                         this.look_for_sessions(connection, window, cx);
@@ -1546,6 +1614,18 @@ impl Workspace {
                             this.open_source(source.clone(), window, cx);
                         };
                     cx.subscribe_in(&panel, window, wants_shell).detach();
+                    let wants_root = |this: &mut Self,
+                                      panel: &Entity<FilePanel>,
+                                      wish: &RootWish,
+                                      window: &mut Window,
+                                      cx: &mut Context<Self>| {
+                        let connection = panel.read(cx).connection.clone();
+                        match wish {
+                            RootWish::Raise => this.raise_rights(&connection, window, cx),
+                            RootWish::Never => this.never_offer_root(&connection, cx),
+                        }
+                    };
+                    cx.subscribe_in(&panel, window, wants_root).detach();
                     panel
                 });
                 subscriptions.push(cx.subscribe_in(
@@ -2358,6 +2438,10 @@ impl Workspace {
                     "Never for this server",
                 )
             }
+            Entry::Root { user, .. } => (
+                format!("password of {user} for sudo"),
+                "Never for this server",
+            ),
             Entry::Passphrase { file } => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 (format!("passphrase of {name}"), "Never for this key")

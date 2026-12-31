@@ -39,6 +39,7 @@ pub mod place;
 mod popup;
 mod properties;
 mod questions;
+mod raise_dialog;
 mod recording;
 pub mod remembering;
 mod server_list;

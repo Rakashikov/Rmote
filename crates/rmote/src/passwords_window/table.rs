@@ -29,13 +29,17 @@ pub(super) struct Row {
 /// What it is, who, and where. For the table and for the exported file.
 pub(super) fn cells(entry: &Entry, rules: &Passwords) -> [String; 3] {
     match entry {
-        Entry::Password { user, host, port } => {
+        Entry::Password { user, host, port } | Entry::Root { user, host, port } => {
             let server = match (*port, host.contains(':')) {
                 (22, _) => host.clone(),
                 (port, true) => format!("[{host}]:{port}"),
                 (port, false) => format!("{host}:{port}"),
             };
-            ["SSH".to_owned(), user.clone(), server]
+            let kind = match entry {
+                Entry::Root { .. } => "sudo",
+                _ => "SSH",
+            };
+            [kind.to_owned(), user.clone(), server]
         }
         Entry::Passphrase { file } => [
             "SSH key".to_owned(),
@@ -158,6 +162,10 @@ impl PasswordsWindow {
                 let used = self.last_used(&row.entry, cx).unwrap_or_default();
                 let about = ["Server password".to_owned(), used];
                 (IconName::Server, colors.primary, second, third, about)
+            }
+            Entry::Root { .. } => {
+                let about = ["For root, through sudo".to_owned(), String::new()];
+                (IconName::Shield, colors.warning, second, third, about)
             }
             Entry::Passphrase { file } => {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();

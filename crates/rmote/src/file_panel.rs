@@ -18,7 +18,9 @@ use gpui_kit::{
     TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, h_flex,
+        ActiveTheme as _, Icon,
+        button::ButtonVariants as _,
+        h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
@@ -29,7 +31,7 @@ use gpui_kit::{
     uniform_list,
 };
 use jiff::{Timestamp, tz::TimeZone};
-use rmote_core::{Editing, FileError, Files, Item, Kind, RemotePath, shown};
+use rmote_core::{Editing, FileError, Files, Item, Kind, RemotePath, Unraised, shown};
 
 use self::{
     edits::Edited,
@@ -42,7 +44,7 @@ use crate::{
         FilePageDown, FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileRename,
         FileUp, FilesLeave,
     },
-    connection::{Connection, StatusChanged},
+    connection::{Connection, RightsChanged, StatusChanged},
     controls,
     effects::{self, Spot},
     file_kind::{self, FileKind},
@@ -107,6 +109,8 @@ pub struct FilePanel {
     doing: Option<SharedString>,
     /// The server knows nothing of files.
     is_unsupported: bool,
+    /// The user may not see the folder of root that was in sight.
+    is_lowered: bool,
     /// Nobody needs the files of a panel that is out of sight.
     is_shown: bool,
     /// Which round of the connection the files are from.
@@ -134,6 +138,21 @@ impl EventEmitter<Leave> for FilePanel {}
 pub struct OpenShell(pub RemotePath);
 
 impl EventEmitter<OpenShell> for FilePanel {}
+
+/// About the rights of root.
+pub enum RootWish {
+    Raise,
+    /// Nobody shall ask for this server any more.
+    Never,
+}
+
+impl EventEmitter<RootWish> for FilePanel {}
+
+/// The servers whose user does not want root until RMote is started again.
+#[derive(Default)]
+struct Declined(HashSet<u64>);
+
+impl gpui_kit::Global for Declined {}
 
 /// Which folder is wanted.
 enum Goal {
@@ -163,6 +182,19 @@ impl FilePanel {
                     this.follow(window, cx);
                     // With another session the old ones are gone.
                     this.follow_transfers(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &connection,
+                window,
+                |this, connection, _: &RightsChanged, window, cx| {
+                    let why = connection.update(cx, |it, _| it.take_refusal());
+                    this.files = None;
+                    this.is_lowered = !connection.read(cx).is_raised();
+                    this.refresh(window, cx);
+                    this.complaint = why.map(|why| {
+                        format!("These are your own files again, not those of root. {why}.").into()
+                    });
                 },
             ),
             cx.subscribe_in(&connection, window, |this, _, _: &Moved, window, cx| {
@@ -210,6 +242,7 @@ impl FilePanel {
             complaint: None,
             doing: None,
             is_unsupported: false,
+            is_lowered: false,
             is_shown,
             round: 0,
             reading: None,
@@ -247,6 +280,11 @@ impl FilePanel {
             &self.scroll,
             items.position(|item| shown(&item.name) == name),
         )
+    }
+
+    /// How these files became those of root.
+    pub(crate) fn raised(&self) -> Option<&rmote_core::Raised> {
+        self.files.as_ref().and_then(Files::raised)
     }
 
     /// Something can be done with them now.
@@ -382,12 +420,24 @@ impl FilePanel {
             Goal::Home | Goal::Typed(_) => None,
         };
         let known = self.files.clone();
-        let opening = known.is_none().then(|| self.connection.read(cx).files());
+        let connection = self.connection.clone();
+        let opening = known
+            .is_none()
+            .then(|| connection.update(cx, |it, _| it.open_files()));
         self.reading = Some(cx.spawn_in(window, async move |this, cx| {
             let read = async {
                 let files = match (known, opening) {
                     (Some(files), _) => files,
-                    (None, Some(opening)) => opening.await?,
+                    (None, Some(opening)) => match opening.await {
+                        Ok(files) => files,
+                        Err(Unraised::Files(error)) => return Err(error),
+                        Err(why) => {
+                            // Better the files of the user than none.
+                            connection.update(cx, |it, cx| it.lower(Some(why.clone()), cx));
+                            // The panel has begun anew by now, and this one ends here.
+                            return std::future::pending().await;
+                        }
+                    },
                     (None, None) => return Err(FileError::Lost),
                 };
                 let path = match goal {
@@ -400,7 +450,15 @@ impl FilePanel {
             };
             let read = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let was_lowered = std::mem::take(&mut this.is_lowered);
                 match read {
+                    Err(FileError::Denied) if was_lowered => {
+                        this.path = None;
+                        let complaint = this.complaint.take();
+                        this.go(Goal::Home, None, window, cx);
+                        this.complaint = complaint;
+                        return;
+                    }
                     Ok((files, path, items)) => {
                         this.ask_for_room(&files, &path, cx);
                         this.files = Some(files);
@@ -814,7 +872,109 @@ impl FilePanel {
         }
     }
 
+    /// The user is root already, or there is nobody to ask.
+    fn needs_no_root(&self, cx: &App) -> bool {
+        let connection = self.connection.read(cx);
+        !connection.works() || connection.user_name() == "root"
+    }
+
+    fn render_shield(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.needs_no_root(cx) {
+            return None;
+        }
+        let is_raised = self.connection.read(cx).is_raised();
+        let button = controls::icon("root rights");
+        Some(if is_raised {
+            button
+                .icon(IconName::ShieldOff)
+                .tooltip("Back to your own rights")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.connection.update(cx, |it, cx| it.lower(None, cx));
+                }))
+        } else {
+            button
+                .icon(IconName::Shield)
+                .tooltip("Work with the files as root")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Raise)))
+        })
+    }
+
+    /// Once for every server that the user has in the list.
+    fn render_root_offer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let connection = self.connection.read(cx);
+        let host = connection.host()?;
+        let is_declined = cx.try_global::<Declined>();
+        let is_declined = is_declined.is_some_and(|all| all.0.contains(&host));
+        let is_wanted = connection.options().offers_root && !is_declined;
+        if !is_wanted || connection.is_raised() || self.files.is_none() || self.needs_no_root(cx) {
+            return None;
+        }
+        let colors = cx.theme();
+        let offer = v_flex()
+            .id("root offer")
+            .test_support()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.warning.opacity(theme::ROOT_GROUND))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Shield)
+                            .flex_none()
+                            .text_color(colors.warning),
+                    )
+                    .child(div().min_w_0().child("Work with files as root?")),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        controls::action("raise rights")
+                            .label("Raise rights…")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Raise))),
+                    )
+                    .child(
+                        controls::action("no root now")
+                            .ghost()
+                            .label("Not now")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.default_global::<Declined>().0.insert(host);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        controls::action("never root")
+                            .ghost()
+                            .label("Never for this server")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Never))),
+                    ),
+            );
+        Some(offer.into_any_element())
+    }
+
     fn render_path(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let is_raised = self.connection.read(cx).is_raised();
+        let root = is_raised.then(|| {
+            h_flex()
+                .id("as root")
+                .test_support()
+                .flex_none()
+                .px_2()
+                .rounded(theme::CHIP_RADIUS)
+                .border_1()
+                .border_color(colors.warning.opacity(0.4))
+                .bg(colors.warning.opacity(theme::ROOT_GROUND))
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.warning)
+                .child("root")
+        });
         h_flex()
             .key_context(FILE_PATH)
             .flex_none()
@@ -824,6 +984,10 @@ impl FilePanel {
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(is_raised, |path| {
+                path.bg(colors.warning.opacity(theme::ROOT_GROUND))
+            })
+            .children(root)
             .child(
                 controls::icon("up")
                     .icon(IconName::ArrowUp)
@@ -846,6 +1010,7 @@ impl FilePanel {
                     ),
             )
             .children(self.render_secrecy(cx))
+            .children(self.render_shield(cx))
             .child(self.render_buttons(cx))
     }
 
@@ -1034,6 +1199,7 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &FileRefresh, window, cx| this.refresh(window, cx)))
             .child(wakes_for_drops())
             .child(self.render_path(cx))
+            .children(self.render_root_offer(cx))
             .children(complaint.map(|complaint| {
                 div()
                     .id("files complaint")

@@ -80,6 +80,12 @@ pub enum Entry {
     },
     /// By its number.
     Credential(u64),
+    /// What `sudo` asks this user for.
+    Root {
+        user: String,
+        host: String,
+        port: u16,
+    },
 }
 
 impl Entry {
@@ -96,9 +102,17 @@ impl Entry {
         }
     }
 
+    pub fn root_of(user: &str, address: &Address) -> Self {
+        Self::Root {
+            user: user.to_owned(),
+            host: address.host.to_lowercase(),
+            port: address.port,
+        }
+    }
+
     /// Whether it is a password for this server, whoever signs in.
     pub fn is_at(&self, address: &Address) -> bool {
-        matches!(self, Self::Password { host, port, .. }
+        matches!(self, Self::Password { host, port, .. } | Self::Root { host, port, .. }
             if *port == address.port && *host == address.host.to_lowercase())
     }
 
@@ -107,6 +121,7 @@ impl Entry {
             Self::Password { user, host, port } => format!("password/{user}@{host}:{port}"),
             Self::Passphrase { file } => format!("passphrase/{}", file.display()),
             Self::Credential(id) => format!("credential/{id}"),
+            Self::Root { user, host, port } => format!("root/{user}@{host}:{port}"),
         }
     }
 }

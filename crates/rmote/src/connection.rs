@@ -8,10 +8,10 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Encryption, Error, FileError, Files, FtpSettings, Health, Helper,
-    Hold, Host, KeptSession, Offer, Question, RemotePath, Route, Said, Session, Settings, Shell,
-    ShellKind, SshOptions, Start, State, Status, Transfer, Transfers, TunnelList, TunnelState,
-    What, pulse::Pulse,
+    Address, Answer, Direction, Encryption, Entry, Error, FileError, Files, FtpSettings, Health,
+    Helper, Hold, Host, KeptSession, Offer, Policy, Question, Raised, RemotePath, Route, Said,
+    Secret, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status, Transfer,
+    Transfers, TunnelList, TunnelState, Unraised, What, With, pulse::Pulse,
 };
 use rmote_terminal::Size;
 
@@ -50,7 +50,24 @@ pub struct Connection {
     tunnels: TunnelList,
     ways: HashMap<u64, TunnelState>,
     leading: Option<Task<()>>,
+    /// The files are those of root.
+    raised: Option<Raised>,
+    /// How it became root before, for the next time.
+    known: Option<Raised>,
+    /// Opened as root just now, for whoever wants files next.
+    fresh: Option<Files>,
+    /// Why the rights are gone.
+    refusal: Option<Unraised>,
+    /// The password that the user has typed to sign in. It is mostly that of `sudo` as well.
+    typed: Option<Secret>,
+    /// As soon as it works.
+    pub(crate) wants_root: bool,
 }
+
+/// The files belong to somebody else now: to root, or to the user again.
+pub struct RightsChanged;
+
+impl EventEmitter<RightsChanged> for Connection {}
 
 /// Something has gone this way as a whole.
 pub struct Arrived {
@@ -107,6 +124,12 @@ impl Connection {
             tunnels,
             ways: HashMap::new(),
             leading: None,
+            raised: None,
+            known: None,
+            fresh: None,
+            refusal: None,
+            typed: None,
+            wants_root: false,
         }
     }
 
@@ -397,6 +420,7 @@ impl Connection {
         self.ways.clear();
         self.offers.clear();
         self.transfers.clear();
+        self.forget_root();
         self.session = None;
         self.is_expected = true;
         self.hear(Status::Closed, cx);
@@ -428,7 +452,16 @@ impl Connection {
         if self.question().is_some() {
             match &answer {
                 Answer::User(user) if self.asked_by().is_none() => self.user = Some(user.clone()),
-                Answer::Else => self.user = None,
+                Answer::Else => {
+                    self.user = None;
+                    self.typed = None;
+                }
+                Answer::Secret(secret)
+                    if self.asked_by().is_none()
+                        && matches!(self.question(), Some(Question::Password { .. })) =>
+                {
+                    self.typed = Some(secret.clone());
+                }
                 _ => {}
             }
             if let Some(session) = &self.session {
@@ -495,6 +528,7 @@ impl Connection {
         if let Some(session) = self.session.as_ref().filter(|_| !self.is_over()) {
             session.close();
             self.is_expected = true;
+            self.forget_root();
             self.hear(Status::Closed, cx);
         }
     }
@@ -549,6 +583,119 @@ impl Connection {
                 Some(files) => files.await,
                 None => Err(FileError::Lost),
             }
+        }
+    }
+
+    /// As root, if the user wants that. After a loss it becomes root again by itself.
+    pub(crate) fn open_files(
+        &mut self,
+    ) -> impl Future<Output = Result<Files, Unraised>> + Send + use<> {
+        let fresh = self.fresh.take();
+        let raising = self.raised.as_ref().filter(|_| fresh.is_none());
+        let raising = raising.and_then(|raised| self.asks(|session| session.raise(raised)));
+        let is_plain = fresh.is_none() && raising.is_none();
+        let plain = is_plain.then(|| self.files());
+        async move {
+            match (fresh, raising, plain) {
+                (Some(files), _, _) => Ok(files),
+                (_, Some(raising), _) => raising.await,
+                (_, _, Some(plain)) => plain.await.map_err(Unraised::Files),
+                _ => Err(Unraised::Files(FileError::Lost)),
+            }
+        }
+    }
+
+    pub fn is_raised(&self) -> bool {
+        self.raised.is_some()
+    }
+
+    /// How it became root the last time.
+    pub(crate) fn known_root(&self) -> Option<Raised> {
+        self.known.clone()
+    }
+
+    /// Who signs in there, by whatever name.
+    pub(crate) fn user_name(&self) -> String {
+        let user = self.user().map(str::to_owned);
+        user.unwrap_or_else(|| self.address.user_name())
+    }
+
+    /// From now on the files are those of root.
+    pub(crate) fn raise(&self, raised: Raised, cx: &Context<Self>) -> Task<Result<(), Unraised>> {
+        let raising = self.asks(|session| session.raise(&raised));
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let files = match raising {
+                Some(raising) => raising.await?,
+                None => return Err(Unraised::Files(FileError::Lost)),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.fresh = Some(files);
+                this.known = Some(raised.clone());
+                this.raised = Some(raised);
+                this.refusal = None;
+                cx.emit(RightsChanged);
+                cx.notify();
+            });
+            Ok(())
+        })
+    }
+
+    /// Back to the files of the user. `why` when nobody has asked for it.
+    pub(crate) fn lower(&mut self, why: Option<Unraised>, cx: &mut Context<Self>) {
+        self.fresh = None;
+        self.refusal = why;
+        if self.raised.take().is_some() {
+            cx.emit(RightsChanged);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn take_refusal(&mut self) -> Option<Unraised> {
+        self.refusal.take()
+    }
+
+    fn forget_root(&mut self) {
+        (self.raised, self.known, self.fresh) = (None, None, None);
+        self.typed = None;
+    }
+
+    /// The saved password of root there, and else the one that signs in. Looks into the vault, so
+    /// it takes a moment.
+    pub(crate) fn root_secrets(&self) -> impl FnOnce() -> [Option<Secret>; 2] + Send + use<> {
+        let (vault, user) = (self.settings.vault.clone(), self.user_name());
+        let root = Entry::root_of(&user, &self.address);
+        let own = Entry::password_of(&user, &self.address);
+        let (typed, credential) = (self.typed.clone(), self.settings.credential);
+        move || {
+            // Without the vault, or behind a master password, the user simply types it.
+            let get = |entry: &Entry| vault.get(entry).ok().flatten();
+            let of_credential = || {
+                let id = credential?;
+                let is_password = vault.rules().ok()?.credential(id)?.with == With::Password;
+                is_password.then(|| get(&Entry::Credential(id)))?
+            };
+            let signs_in = typed.or_else(of_credential).or_else(|| get(&own));
+            [get(&root), signs_in]
+        }
+    }
+
+    /// Writes down what `sudo` has taken.
+    pub(crate) fn save_root(&self, secret: Secret) -> impl FnOnce() + Send + use<> {
+        let vault = self.settings.vault.clone();
+        let entry = Entry::root_of(&self.user_name(), &self.address);
+        move || {
+            // It is only typed again next time.
+            let _ = vault.put(&entry, &secret);
+        }
+    }
+
+    /// Whether anything may be saved at all.
+    pub(crate) fn may_save(&self) -> impl FnOnce() -> bool + Send + use<> {
+        let vault = self.settings.vault.clone();
+        move || {
+            vault
+                .rules()
+                .is_ok_and(|rules| rules.policy != Policy::Never)
         }
     }
 

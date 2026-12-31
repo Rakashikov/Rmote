@@ -253,3 +253,35 @@ async fn a_server_that_becomes_ftp_leaves_its_old_tab(cx: &mut TestAppContext) {
     window.let_time_pass(cx);
     assert_eq!(window.count(cx), count + 1);
 }
+
+#[gpui_kit::test]
+async fn root_comes_over_ssh(cx: &mut TestAppContext) {
+    let site = Site::open(Safety::Explicit, cx).await;
+    site.before.server.rule(|rules| {
+        rules.files = Some(site.tree.clone());
+        rules.sudo = Some(server::Sudo {
+            password: Some("right"),
+            ..server::Sudo::default()
+        });
+    });
+    site.enters(cx);
+    site.click("root rights", cx);
+    site.until_seen("root over ssh", cx);
+    site.fill("ssh port", "0", cx);
+    site.click("connect as root", cx);
+    assert!(site.sees("wrong ssh", cx));
+    let port = site.before.server.port.to_string();
+    site.fill("ssh port", &port, cx);
+    site.click("connect as root", cx);
+    // The usual questions of a new server, in a tab of its own.
+    site.until_seen("fingerprint", cx);
+    site.click("ok", cx);
+    site.until_seen("password", cx);
+    site.types("right", cx);
+    site.keys("enter", cx);
+    // The password that has just signed in is tried once, when the user says so.
+    site.until_seen("become root", cx);
+    site.click("become root", cx);
+    site.until_seen("as root", cx);
+    site.until_seen("file index.php", cx);
+}

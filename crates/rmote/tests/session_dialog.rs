@@ -202,6 +202,7 @@ async fn a_change_brings_everything_back(cx: &mut TestAppContext) {
     host.way = Way::Key("C:/keys/one".into());
     host.options = Options {
         ssh: SshOptions {
+            offers_root: false,
             keeps: None,
             compression: true,
             command: Some("top".to_owned()),

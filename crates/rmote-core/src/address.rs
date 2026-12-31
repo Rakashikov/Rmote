@@ -47,7 +47,7 @@ impl From<Address> for String {
 
 impl Address {
     /// Without a name it is the one of Windows, as with ssh.
-    pub(crate) fn user_name(&self) -> String {
+    pub fn user_name(&self) -> String {
         self.user
             .clone()
             .unwrap_or_else(|| env::var("USERNAME").unwrap_or_default().to_lowercase())
