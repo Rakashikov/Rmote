@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,7 @@ use rmote_core::{
 
 use crate::{
     connection::{Connection, StatusChanged},
-    graph::Points,
+    graph::{self, Points},
     settings::{self, Part},
 };
 
@@ -57,6 +58,8 @@ pub enum Sight {
     Unknown,
     /// It has stopped answering.
     Silent,
+    /// It allows no session more.
+    Full,
 }
 
 /// One moment of all graphs. Percent, and bytes in a second.
@@ -71,6 +74,12 @@ struct Point {
     traffic: Option<[f64; 2]>,
     disks: Option<[f64; 2]>,
     load: Option<f64>,
+}
+
+impl Point {
+    fn is_busy(&self) -> bool {
+        self.cpu.is_some_and(|cpu| cpu >= 90.)
+    }
 }
 
 /// Which line of a graph.
@@ -92,6 +101,8 @@ pub enum Track {
 pub struct Told<T> {
     /// `Some(None)` when it is not to be had there.
     pub said: Option<Option<T>>,
+    /// The last question got no answer. What was known before still stands.
+    pub is_late: bool,
     asked: Option<Instant>,
     asking: Option<Task<()>>,
 }
@@ -100,6 +111,7 @@ impl<T> Default for Told<T> {
     fn default() -> Self {
         Self {
             said: None,
+            is_late: false,
             asked: None,
             asking: None,
         }
@@ -109,6 +121,15 @@ impl<T> Default for Told<T> {
 impl<T> Told<T> {
     pub fn known(&self) -> Option<&T> {
         self.said.as_ref()?.as_ref()
+    }
+
+    /// Why nothing is known.
+    pub fn why(&self, absent: &'static str) -> &'static str {
+        match (&self.said, self.is_late) {
+            (Some(_), _) => absent,
+            (None, true) => "The server did not answer. RMote asks again.",
+            (None, false) => "Looking…",
+        }
     }
 }
 
@@ -136,7 +157,9 @@ pub struct Statistics {
     moment: Option<Moment>,
     rooms: Option<Rooms>,
     rooms_asked: Option<Instant>,
-    programs: Option<Programs>,
+    programs: Option<Rc<Programs>>,
+    /// When they were seen, by the clock of the server.
+    programs_at: f64,
     history: VecDeque<Point>,
     last: Option<SharedString>,
     pub services: Told<Services>,
@@ -166,6 +189,7 @@ impl Statistics {
             rooms: None,
             rooms_asked: None,
             programs: None,
+            programs_at: 0.,
             history: VecDeque::new(),
             last: None,
             services: Told::default(),
@@ -209,7 +233,8 @@ impl Statistics {
         self.rooms.as_ref()
     }
 
-    pub fn programs(&self) -> Option<&Programs> {
+    /// Those of now. Who worked an hour ago says nothing.
+    pub fn programs(&self) -> Option<&Rc<Programs>> {
         self.programs.as_ref()
     }
 
@@ -288,7 +313,10 @@ impl Statistics {
             rooms: self
                 .rooms_asked
                 .is_none_or(|asked| asked.elapsed() >= ROOMS),
-            programs: self.cards > 0 || self.page.is_some_and(|page| pages.contains(&page)),
+            programs: self.cards > 0
+                || self.page.is_some_and(|page| pages.contains(&page))
+                // Somebody wants to know who it is.
+                || self.history.back().is_some_and(Point::is_busy),
         }
     }
 
@@ -344,6 +372,8 @@ impl Statistics {
                 if looks.rooms {
                     self.rooms_asked = Some(Instant::now());
                 }
+                // Two looks at the programs tell what each of them works.
+                let is_first = is_first || looks.programs && self.programs.is_none();
                 self.keep(moment);
                 self.ask_details(cx);
                 if self.looks().programs && !looks.programs {
@@ -365,6 +395,11 @@ impl Statistics {
                 self.sight = Sight::Silent;
                 every
             }
+            Err(Quiet::Full) => {
+                self.sight = Sight::Full;
+                self.pulse = None;
+                REST
+            }
             Err(Quiet::Lost) => {
                 self.sight = Sight::Silent;
                 self.pulse = None;
@@ -385,7 +420,10 @@ impl Statistics {
             self.rooms = Some(rooms);
         }
         if let Some(programs) = moment.programs.take() {
-            self.programs = Some(programs);
+            self.programs = Some(Rc::new(programs));
+            self.programs_at = at;
+        } else if !(0. ..LONG).contains(&(at - self.programs_at)) {
+            self.programs = None;
         }
         let percent = |room: rmote_core::Room| real(room.used) * 100. / real(room.total.max(1));
         let cores = moment.cores.iter();
@@ -413,8 +451,11 @@ impl Statistics {
         self.history.back().map_or(0., |last| last.at)
     }
 
-    pub fn track(&self, track: Track) -> Points {
-        let points = self.history.iter().map(|point| {
+    /// The last seconds, in so many points at most.
+    pub fn track(&self, track: Track, span: f64, most: usize) -> Points {
+        let from = self.end() - span;
+        let first = self.history.partition_point(|point| point.at < from);
+        let points = self.history.range(first..).map(|point| {
             let how = match track {
                 Track::Cpu => point.cpu,
                 Track::Waiting => point.waiting,
@@ -432,13 +473,13 @@ impl Statistics {
             };
             (point.at, how)
         });
-        points.collect()
+        graph::thinned(points, span, most)
     }
 
     /// The processor has had no rest for a while.
     pub fn is_overloaded(&self) -> bool {
-        let is_busy = |point: &&Point| point.cpu.is_some_and(|cpu| cpu >= 90.);
-        let run = self.history.iter().rev().take_while(is_busy);
+        let run = self.history.iter().rev();
+        let run = run.take_while(|point| point.is_busy());
         run.last()
             .is_some_and(|first| self.end() - first.at >= LONG)
     }
@@ -527,7 +568,7 @@ impl Statistics {
             this: &mut Statistics,
             of: fn(&mut Statistics) -> &mut Told<T>,
             every: Duration,
-            asks: impl FnOnce(&Session) -> futures_lite::future::Boxed<Option<T>>,
+            asks: impl FnOnce(&Session) -> futures_lite::future::Boxed<Option<Option<T>>>,
             cx: &mut Context<Statistics>,
         ) {
             let told = of(this);
@@ -546,9 +587,9 @@ impl Statistics {
                     let told = of(this);
                     told.asked = Some(Instant::now());
                     told.asking = None;
-                    // What is known stays when the line breaks meanwhile.
-                    if said.is_some() || works {
-                        told.said = Some(said);
+                    told.is_late = said.is_none() && works;
+                    if said.is_some() {
+                        told.said = said;
                     }
                     cx.notify();
                 });

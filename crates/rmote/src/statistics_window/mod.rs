@@ -21,14 +21,14 @@ use gpui_kit::{
 
 use crate::{
     controls::{self, Segment},
-    graph::{Graph, Line},
+    graph::{Graph, Line, MOST},
     motion::{Entrance, Slider},
     settings::Held,
     statistics::{Page, Sight, Statistics, Track},
     theme,
 };
 
-use processes::Order;
+use processes::{Listed, Order};
 
 impl Page {
     pub const ALL: [Self; 9] = [
@@ -114,6 +114,8 @@ pub struct StatisticsWindow {
     search: Entity<InputState>,
     order: Order,
     only_mine: bool,
+    /// The programs that fit, in their order, until something changes.
+    listed: Option<Listed>,
     /// Its number, and when it began.
     chosen: Option<(u32, u64)>,
     /// What came of the last order.
@@ -147,6 +149,7 @@ impl StatisticsWindow {
             itself: window.window_handle(),
             order: Order::Processor,
             only_mine: false,
+            listed: None,
             chosen: None,
             notice: None,
             scroll: UniformListScrollHandle::new(),
@@ -188,7 +191,7 @@ impl StatisticsWindow {
         Line {
             name,
             color,
-            points: self.known(cx).track(track),
+            points: self.known(cx).track(track, self.span.seconds(), MOST),
         }
     }
 
@@ -267,6 +270,7 @@ impl StatisticsWindow {
             }
             .to_owned(),
             (true, Sight::Silent) => "The server is slow to answer".to_owned(),
+            (true, Sight::Full) => "The server allows no more sessions".to_owned(),
             (true, Sight::Unknown) => String::new(),
         };
         let spans = Span::ALL.map(|(span, label)| {

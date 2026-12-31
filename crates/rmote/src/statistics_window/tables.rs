@@ -131,17 +131,33 @@ pub(super) fn table(columns: &[Column], rows: &[Row], cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Many rows. Only those in sight are drawn.
-pub(super) fn long_table(
+/// The same for rows that are there already.
+pub(super) fn rows_in_sight(
     id: &'static str,
     columns: &'static [Column],
     rows: Vec<Row>,
     scroll: &UniformListScrollHandle,
 ) -> AnyElement {
-    let rows = Rc::new(rows);
-    uniform_list(id, rows.len(), move |range, _, cx| {
-        let rows = rows.get(range).unwrap_or_default().iter();
-        rows.map(|one| row(one, columns, cx)).collect::<Vec<_>>()
+    long_table(
+        id,
+        columns,
+        rows.len(),
+        move |ix| rows.get(ix).cloned(),
+        scroll,
+    )
+}
+
+/// Many rows. Only those in sight are made and drawn.
+pub(super) fn long_table(
+    id: &'static str,
+    columns: &'static [Column],
+    count: usize,
+    make: impl Fn(usize) -> Option<Row> + 'static,
+    scroll: &UniformListScrollHandle,
+) -> AnyElement {
+    uniform_list(id, count, move |range, _, cx| {
+        let rows = range.filter_map(&make);
+        rows.map(|one| row(&one, columns, cx)).collect::<Vec<_>>()
     })
     .track_scroll(scroll)
     .flex_1()

@@ -38,6 +38,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("Commands of the past", "Ctrl+Shift+R"),
             ("Snippets", "Ctrl+Shift+S"),
             ("Tunnels of the server", "Ctrl+Shift+L"),
+            ("Statistics of the server", "Ctrl+Shift+Y"),
             ("Type into several servers at once", "Ctrl+Shift+I"),
             ("Open a link or a path", "Ctrl+Click"),
             ("More for a link or a path", "Ctrl+Right Click"),

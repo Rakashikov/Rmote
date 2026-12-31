@@ -72,7 +72,7 @@ async fn with(pulse: Option<server::Pulses>, cx: &mut TestAppContext) -> (Before
                 "@listening\ntcp LISTEN 0 1 *:80 *:*\n@connections\nstate 2 ESTAB\npeer 2 10.0.0.5\n",
             ),
             ("s vendor;", "@name\nweb-01\n@vendor\nDell\n@last\nme pts/0\n"),
-            ("kill -s TERM 7 ", "done\n"),
+            ("kill -s TERM 7 ", "\n@ended\ndone\n"),
         ];
     });
     let host = before.host("web-01", None);
@@ -225,6 +225,73 @@ async fn a_processor_without_rest_is_told(cx: &mut TestAppContext) {
     assert!(!window.knows(cx, Statistics::is_overloaded));
     window.waits("the warning", cx, Statistics::is_overloaded);
     assert!(window.knows(cx, |this| this.end()) >= 112.);
+}
+
+/// Calm for ten looks, then without rest, then calm again.
+fn strained(count: usize, line: &str) -> Option<String> {
+    let said = beat(count, line)?;
+    let hard = count.clamp(10, 25) - 10;
+    let (busy, idle) = (count * 10 + hard * 200, count * 20);
+    let of_beat = format!("cpu {0} 0 0 {0} 0", count * 100);
+    Some(said.replace(&of_beat, &format!("cpu {busy} 0 0 {idle} 0")))
+}
+
+#[gpui_kit::test]
+async fn the_line_names_who_gives_no_rest(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(strained), cx).await;
+    window.waits("the warning", cx, Statistics::is_overloaded);
+    window.waits("the name", cx, |this| {
+        let needs = this.needs();
+        needs
+            .iter()
+            .any(|need| need.text == "The processor has no rest. web works most")
+    });
+    // What was then says nothing about later.
+    window.waits("the calm", cx, |this| this.programs().is_none());
+}
+
+#[gpui_kit::test]
+async fn a_double_click_opens_one_window(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    let count = cx.windows().len();
+    window.in_window(cx, |window, cx| {
+        window.click("bar CPU", cx);
+        window.click("bar Memory", cx);
+    });
+    let works = window.works(cx);
+    window.let_time_pass(cx);
+    assert_eq!(cx.windows().len(), count + 1);
+    works
+        .view
+        .read_with(cx, |view, _| assert_eq!(view.page(), Page::Memory));
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    assert_eq!(before.server.pulses()[1], 1);
+}
+
+#[gpui_kit::test]
+async fn a_server_without_room_is_asked_again(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    // The line has the only one.
+    before.server.rule(|rules| rules.most_sessions = 1);
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    window.waits("no answer", cx, |this| this.services.is_late);
+    window.knows(cx, |this| assert!(this.services.said.is_none()));
+    works
+        .window
+        .in_window(cx, |window, _| window.remove_window());
+    drop(works);
+    before.server.rule(|rules| rules.most_sessions = 0);
+    for is_shown in [false, true] {
+        cx.update(|cx| settings::change(cx, move |choices| choices.shows_statistics = is_shown));
+        window.let_time_pass(cx);
+    }
+    window.waits("the refusal", cx, |this| this.sight() == Sight::Full);
+    window.until_seen("bar note", cx);
+    before.server.rule(|rules| rules.most_sessions = usize::MAX);
+    window.waits("the figures", cx, |this| this.sight() == Sight::Known);
 }
 
 #[gpui_kit::test]

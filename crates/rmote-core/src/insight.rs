@@ -160,25 +160,26 @@ pub enum Ended {
 }
 
 impl Session {
-    /// `None` when there is no systemd, or no answer.
-    pub fn services(&self) -> impl Future<Output = Option<Services>> + Send + use<> {
+    /// `None` when there is no answer, and `Some(None)` when there is no systemd. The same goes for
+    /// the others.
+    pub fn services(&self) -> impl Future<Output = Option<Option<Services>>> + Send + use<> {
         let said = self.run(include_str!("services.sh").to_owned(), PATIENCE);
-        async move { services(&said.await?) }
+        async move { Some(services(&said.await?)) }
     }
 
-    pub fn containers(&self) -> impl Future<Output = Option<Containers>> + Send + use<> {
+    pub fn containers(&self) -> impl Future<Output = Option<Option<Containers>>> + Send + use<> {
         let said = self.run(include_str!("containers.sh").to_owned(), LONG_PATIENCE);
-        async move { containers(&said.await?) }
+        async move { Some(containers(&said.await?)) }
     }
 
-    pub fn sockets(&self) -> impl Future<Output = Option<Sockets>> + Send + use<> {
+    pub fn sockets(&self) -> impl Future<Output = Option<Option<Sockets>>> + Send + use<> {
         let said = self.run(include_str!("sockets.sh").to_owned(), PATIENCE);
-        async move { sockets(&said.await?) }
+        async move { Some(sockets(&said.await?)) }
     }
 
-    pub fn machine(&self) -> impl Future<Output = Option<Machine>> + Send + use<> {
+    pub fn machine(&self) -> impl Future<Output = Option<Option<Machine>>> + Send + use<> {
         let said = self.run(include_str!("machine.sh").to_owned(), PATIENCE);
-        async move { machine(&said.await?) }
+        async move { Some(machine(&said.await?)) }
     }
 
     /// Only the program that began at that moment. Its number may belong to another one by now.
@@ -191,11 +192,12 @@ impl Session {
         let said = self.run(ending(pid, started, force), PATIENCE);
         async move {
             let said = said.await.unwrap_or_default();
-            match said.trim() {
-                "" => Ended::Unknown,
-                "gone" => Ended::Gone,
-                "done" => Ended::Told,
-                other => Ended::Refused(why(other)),
+            // A shell may greet first.
+            match parts(&said).get("ended").and_then(|said| said.last()) {
+                None => Ended::Unknown,
+                Some(&"gone") => Ended::Gone,
+                Some(&"done") => Ended::Told,
+                Some(other) => Ended::Refused(why(other)),
             }
         }
     }
@@ -209,6 +211,7 @@ fn ending(pid: u32, started: u64, force: Force) -> String {
     };
     format!(
         "export LC_ALL=C\n\
+         printf '\\n@ended\\n'\n\
          began=$(sed 's/.*) //' /proc/{pid}/stat 2>/dev/null | cut -d' ' -f{STARTED})\n\
          [ \"$began\" = {started} ] || {{ echo gone; exit; }}\n\
          kill -s {signal} {pid} 2>&1 && echo done\n"

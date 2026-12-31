@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     insight::{Ended, Force},
-    pulse::Program,
+    pulse::{Program, Programs},
 };
 
 use super::{
@@ -110,6 +110,65 @@ fn time(time: std::time::Duration) -> String {
     }
 }
 
+/// What is shown of the programs. To seek and to sort thousands of them takes too long for every
+/// movement of the mouse.
+pub(super) struct Listed {
+    of: Rc<Programs>,
+    order: Order,
+    sought: String,
+    /// Only those of this user.
+    user: Option<String>,
+    shown: Rc<Vec<usize>>,
+}
+
+impl Listed {
+    fn new(of: Rc<Programs>, order: Order, sought: String, user: Option<String>) -> Self {
+        let fits = |one: &&Program| {
+            let words = || format!("{} {} {} {}", one.pid, one.name, one.user, one.command);
+            user.as_ref().is_none_or(|user| *user == one.user)
+                && (sought.is_empty() || words().to_lowercase().contains(&sought))
+        };
+        let mut shown: Vec<_> = of.all.iter().filter(fits).collect();
+        sort(&mut shown, order);
+        let places: std::collections::HashMap<_, _> = of
+            .all
+            .iter()
+            .enumerate()
+            .map(|(ix, one)| (one.pid, ix))
+            .collect();
+        let shown = shown.iter().filter_map(|one| places.get(&one.pid).copied());
+        let shown = Rc::new(shown.collect());
+        Self {
+            of,
+            order,
+            sought,
+            user,
+            shown,
+        }
+    }
+
+    fn is_of(&self, of: &Rc<Programs>, order: Order, sought: &str, user: Option<&str>) -> bool {
+        Rc::ptr_eq(&self.of, of)
+            && self.order == order
+            && self.sought == sought
+            && self.user.as_deref() == user
+    }
+}
+
+fn cells(one: &Program) -> [String; 8] {
+    [
+        one.name.clone(),
+        one.user.clone(),
+        one.pid.to_string(),
+        state(one.state).to_owned(),
+        one.cpu
+            .map_or_else(|| "–".to_owned(), |cpu| percent(cpu.into())),
+        bytes(one.memory),
+        one.threads.to_string(),
+        time(one.worked),
+    ]
+}
+
 impl StatisticsWindow {
     /// The chosen one, while it is there.
     fn chosen<'a>(&self, cx: &'a App) -> Option<&'a Program> {
@@ -148,26 +207,31 @@ impl StatisticsWindow {
             .children(titles.collect::<Vec<_>>())
     }
 
-    pub(super) fn render_processes(&self, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.theme();
+    /// The programs that fit, and where they stand among all.
+    fn list(&mut self, cx: &App) -> Option<(Rc<Programs>, Rc<Vec<usize>>)> {
         let statistics = self.known(cx);
-        let Some(programs) = statistics.programs() else {
+        let programs = statistics.programs()?;
+        let me = statistics.rooms().and_then(|rooms| rooms.me.as_deref());
+        let user = self.only_mine.then(|| me.unwrap_or_default());
+        let (order, sought) = (self.order, self.sought(cx));
+        let known = self.listed.take();
+        let known = known.filter(|one| one.is_of(programs, order, &sought, user));
+        let listed = known.unwrap_or_else(|| {
+            Listed::new(programs.clone(), order, sought, user.map(str::to_owned))
+        });
+        let shown = listed.shown.clone();
+        self.listed = Some(listed);
+        Some((programs.clone(), shown))
+    }
+
+    pub(super) fn render_processes(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((programs, shown)) = self.list(cx) else {
             return nothing("no processes", "Looking…", cx);
         };
-        let sought = self.sought(cx);
-        let me = statistics.rooms().and_then(|rooms| rooms.me.as_deref());
-        let fits = |one: &&Program| {
-            let words = format!("{} {} {} {}", one.pid, one.name, one.user, one.command);
-            words.to_lowercase().contains(&sought) && (!self.only_mine || me == Some(&*one.user))
-        };
-        let mut shown: Vec<_> = programs.all.iter().filter(fits).collect();
-        sort(&mut shown, self.order);
+        let colors = cx.theme();
         let count_of = |letter| {
-            programs
-                .all
-                .iter()
-                .filter(|one| one.state == letter)
-                .count()
+            let all = programs.all.iter();
+            all.filter(|one| one.state == letter).count()
         };
         let mut summary = format!(
             "{} of {}, {} work now",
@@ -178,12 +242,14 @@ impl StatisticsWindow {
         if count_of('Z') > 0 {
             summary += &format!(", {} dead", count_of('Z'));
         }
-        let view = cx.entity();
-        let rows = shown.into_iter().map(|one| {
+        let (view, chosen, count) = (cx.entity(), self.chosen, shown.len());
+        let is_empty = count == 0;
+        let make = move |ix: usize| {
+            let one = programs.all.get(*shown.get(ix)?)?;
             let key = (one.pid, one.started);
             let view = view.clone();
-            Row {
-                is_chosen: self.chosen == Some(key),
+            Some(Row {
+                is_chosen: chosen == Some(key),
                 click: Some(Rc::new(move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.chosen = Some(key);
@@ -191,24 +257,9 @@ impl StatisticsWindow {
                         cx.notify();
                     });
                 })),
-                ..Row::new(
-                    format!("process {}", one.pid),
-                    [
-                        one.name.clone(),
-                        one.user.clone(),
-                        one.pid.to_string(),
-                        state(one.state).to_owned(),
-                        one.cpu
-                            .map_or_else(|| "–".to_owned(), |cpu| percent(cpu.into())),
-                        bytes(one.memory),
-                        one.threads.to_string(),
-                        time(one.worked),
-                    ],
-                )
-            }
-        });
-        let rows: Vec<_> = rows.collect();
-        let is_empty = rows.is_empty();
+                ..Row::new(format!("process {}", one.pid), cells(one))
+            })
+        };
         v_flex()
             .size_full()
             .gap_3()
@@ -242,7 +293,7 @@ impl StatisticsWindow {
                         list.child(nothing("nothing fits", "Nothing fits.", cx))
                     })
                     .when(!is_empty, |list| {
-                        list.child(long_table("processes", &COLUMNS, rows, &self.scroll))
+                        list.child(long_table("processes", &COLUMNS, count, make, &self.scroll))
                     }),
             )
             .child(self.render_chosen(cx))

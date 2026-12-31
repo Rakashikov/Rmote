@@ -54,7 +54,10 @@ pub struct Rules {
     /// How it works: what the unseen script says to the question of this number, and to this line.
     pub pulse: Option<Pulses>,
     /// What the other scripts say. The first one with these words in it.
+    /// `hangs` never ends by itself.
     pub scripts: Vec<(&'static str, &'static str)>,
+    /// So many channels at once, and no more.
+    pub most_sessions: usize,
     /// What it says when RMote asks for its shell. Then it can mark its commands as well.
     pub shell: Option<&'static str>,
     /// What the unseen shell answers, a letter for the kind before each. Without it there is no bash.
@@ -97,6 +100,7 @@ impl Default for Rules {
             health: None,
             pulse: None,
             scripts: Vec::new(),
+            most_sessions: usize::MAX,
             shell: None,
             completes: None,
             helper_thinks: Duration::ZERO,
@@ -144,6 +148,8 @@ struct Shared {
     asked: Mutex<Vec<Vec<String>>>,
     pulses: AtomicUsize,
     open_pulses: AtomicUsize,
+    /// Scripts and pulses that have not ended.
+    sessions: AtomicUsize,
     looks: AtomicUsize,
     /// Those that were neither about its health nor its pulse.
     scripts: Mutex<Vec<String>>,
@@ -189,6 +195,7 @@ impl Server {
             asked: Mutex::default(),
             pulses: AtomicUsize::new(0),
             open_pulses: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
             looks: AtomicUsize::new(0),
             scripts: Mutex::default(),
             helpers: AtomicUsize::new(0),
@@ -297,6 +304,11 @@ impl Server {
     pub fn pulses(&self) -> [usize; 3] {
         let shared = &self.shared;
         [&shared.pulses, &shared.open_pulses, &shared.looks].map(|it| it.load(Ordering::SeqCst))
+    }
+
+    /// Scripts and pulses that have not ended.
+    pub fn sessions(&self) -> usize {
+        self.shared.sessions.load(Ordering::SeqCst)
     }
 
     pub fn scripts(&self) -> Vec<String> {
@@ -537,6 +549,11 @@ impl server::Handler for Guest {
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
+        let most = self.shared.rules.lock().unwrap().most_sessions;
+        if self.shared.sessions.load(Ordering::SeqCst) >= most {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -770,6 +787,7 @@ async fn pulse(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Option<Pu
         return;
     };
     shared.open_pulses.fetch_add(1, Ordering::SeqCst);
+    shared.sessions.fetch_add(1, Ordering::SeqCst);
     let (mut heard, mut is_ready) = (String::new(), false);
     while let Some(message) = channel.wait().await {
         match message {
@@ -798,9 +816,11 @@ async fn pulse(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Option<Pu
         }
     }
     shared.open_pulses.fetch_sub(1, Ordering::SeqCst);
+    shared.sessions.fetch_sub(1, Ordering::SeqCst);
 }
 
 async fn script(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
+    shared.sessions.fetch_add(1, Ordering::SeqCst);
     let mut heard = String::new();
     while let Some(message) = channel.wait().await {
         match message {
@@ -817,6 +837,13 @@ async fn script(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
         let known = scripts.find(|(words, _)| heard.contains(words));
         known.map(|(_, said)| *said)
     };
+    while said == Some("hangs") {
+        match channel.wait().await {
+            Some(ChannelMsg::Close | ChannelMsg::Signal { .. }) | None => break,
+            Some(_) => {}
+        }
+    }
+    shared.sessions.fetch_sub(1, Ordering::SeqCst);
     let _ = channel
         .data_bytes(said.unwrap_or_default().as_bytes().to_vec())
         .await;

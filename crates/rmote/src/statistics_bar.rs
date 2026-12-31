@@ -16,7 +16,7 @@ use rmote_core::pulse::{Moment, Place, Program};
 use crate::{
     controls,
     file_panel::bytes,
-    graph::{Graph, Line, spark},
+    graph::{Graph, Line, MOST, MOST_SMALL, spark},
     settings::{self, Part},
     statistics::{DISK, MEMORY, Page, Sight, Statistics, Track, page_of},
     theme,
@@ -108,16 +108,15 @@ impl StatisticsBar {
                 let is_hot = statistics.is_overloaded();
                 let color = is_hot.then_some(colors.danger);
                 let line = spark(
-                    &statistics.track(Track::Cpu),
+                    statistics.track(Track::Cpu, 120., MOST_SMALL),
                     statistics.end(),
                     120.,
                     color.unwrap_or(colors.primary),
                 );
                 let share = moment.cpu.map(|cpu| percent(cpu.busy().into()));
-                let busiest = statistics
-                    .first(1, false)
-                    .first()
-                    .map(|one| one.name.clone());
+                let busiest = statistics.first(1, false);
+                let busiest = busiest.first().filter(|one| one.cpu.is_some());
+                let busiest = busiest.map(|one| one.name.clone());
                 vec![
                     label("CPU").into_any_element(),
                     line.into_any_element(),
@@ -250,6 +249,9 @@ impl Render for StatisticsBar {
                 "This server does not tell its statistics. RMote reads them on Linux".to_owned(),
             ),
             (true, Sight::Silent) => Some("The server is slow to tell its statistics".to_owned()),
+            (true, Sight::Full) => {
+                Some("The server allows no more sessions, so there are no statistics".to_owned())
+            }
             (true, Sight::Known) => None,
         };
         let hidden = &settings::get(cx).hidden_parts;
@@ -371,7 +373,7 @@ impl Card {
         let track = |name, color, track| Line {
             name,
             color,
-            points: statistics.track(track),
+            points: statistics.track(track, 120., MOST),
         };
         let head = |text: &'static str| {
             div()
@@ -400,7 +402,8 @@ impl Card {
                 }
                 lines.push(head("Works most, of one core"));
                 lines.extend(programs(false, |one| {
-                    percent(one.cpu.unwrap_or_default().into())
+                    let cpu = one.cpu.map(f64::from);
+                    cpu.map_or_else(|| "–".to_owned(), percent)
                 }));
                 lines
             }
@@ -429,7 +432,7 @@ impl Card {
                     None,
                     speed,
                 )];
-                for wire in moment.wires.iter().filter(|wire| wire.leads_out()) {
+                for wire in moment.ways_out() {
                     let all = format!("{} in, {} out", bytes(wire.received), bytes(wire.sent));
                     lines.push(line(wire.name.clone(), all));
                 }

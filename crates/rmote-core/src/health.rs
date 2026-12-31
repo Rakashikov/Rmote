@@ -12,7 +12,7 @@ use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::session::Server;
+use crate::{errand::Errand, remote_path::is_trick, session::Server};
 
 const SCRIPT: &str = include_str!("health.sh");
 /// Nobody waits longer for it. What has come by then counts.
@@ -115,40 +115,50 @@ impl Health {
     }
 }
 
-/// Runs a script there and gives what it has said until then. It always ends in time.
-pub(crate) async fn run(server: Arc<Server>, script: &str, patience: Duration) -> Vec<u8> {
+/// Runs a script there. It always ends in time, and gives what it has said until then, and whether
+/// that is all.
+pub(crate) async fn run(server: Arc<Server>, script: &str, patience: Duration) -> (Vec<u8>, bool) {
     let mut said = Vec::new();
     let asking = async {
-        let mut channel = server.channel_open_session().await.ok()?;
-        // Whoever closes the connection meanwhile must be able to.
-        drop(server);
         // As its input: every shell understands the one word.
-        channel.exec(true, "sh").await.ok()?;
-        channel.data(script.as_bytes()).await.ok()?;
-        channel.eof().await.ok()?;
-        while let Some(message) = channel.wait().await {
-            match message {
+        let mut errand = Errand::begin(server, "sh").await.ok()?;
+        errand.tell(script).await.ok()?;
+        errand.finish().await.ok()?;
+        loop {
+            match errand.hear().await? {
                 ChannelMsg::Data { data } => {
                     let room = SAID.saturating_sub(said.len()).min(data.len());
                     said.extend(data.iter().take(room));
                 }
-                ChannelMsg::Close | ChannelMsg::Failure => break,
+                ChannelMsg::Close => return Some(()),
+                ChannelMsg::Failure => return None,
                 _ => {}
             }
         }
-        Some(())
     };
-    let _ = timeout(patience, asking).await;
-    said
+    let is_whole = matches!(timeout(patience, asking).await, Ok(Some(())));
+    (said, is_whole)
 }
 
 /// `None` when it runs no scripts, as a router, or says nothing.
 pub(crate) async fn ask(server: Arc<Server>) -> Option<Health> {
-    let said = run(server, SCRIPT, PATIENCE).await;
+    let (said, _) = run(server, SCRIPT, PATIENCE).await;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs().try_into().unwrap_or(0));
-    let health = read(&String::from_utf8_lossy(&said), now);
+    let health = read(&text(&said), now);
     (health != Health::default()).then_some(health)
+}
+
+/// What a script has said. A program there may be called anything: a name must not turn the text
+/// around, nor hide in it.
+pub(crate) fn text(said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    let letters = said.chars().map(|letter| match letter {
+        '\n' | '\t' | '\r' => letter,
+        _ if is_trick(letter) => '\u{fffd}',
+        _ => letter,
+    });
+    letters.collect()
 }
 
 /// What a script says, by the names above each part.

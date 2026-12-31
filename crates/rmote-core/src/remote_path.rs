@@ -73,7 +73,7 @@ pub fn shown(name: &[u8]) -> String {
 }
 
 /// Would do something, or turn the direction around: `exe.txt` may be a program.
-fn is_trick(letter: char) -> bool {
+pub(crate) fn is_trick(letter: char) -> bool {
     letter.is_control()
         || matches!(
             letter,

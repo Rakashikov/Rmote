@@ -8,6 +8,7 @@ s load; cat /proc/loadavg
 s memory; cat /proc/meminfo
 s swapping; grep -E '^(pswpin|pswpout|pgmajfault|oom_kill) ' /proc/vmstat
 s net; cat /proc/net/dev
+s cards; for one in /sys/class/net/*/device; do one=${one%/device}; [ -e "$one/device" ] && echo "${one##*/}"; done
 s tcp; grep '^Tcp:' /proc/net/snmp
 s drives; grep -vE ' (loop|ram|sr|fd|zram)[0-9]+ ' /proc/diskstats
 s pressure; grep some /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io
@@ -15,10 +16,10 @@ s files; cat /proc/sys/fs/file-nr
 }
 rooms() {
 s rooms; echo yes
-s disks; df -klP
-s nodes; df -ilP
+s disks; said=$(df -klP); [ -n "$said" ] || said=$(df -kP); echo "$said"
+s nodes; said=$(df -ilP); [ -n "$said" ] || said=$(df -iP); echo "$said"
 s mounts; grep '^/dev/' /proc/mounts | cut -d' ' -f1-4 | cut -c1-300
-s who; who -u
+s who; who -u || who
 s me; id -un
 s root; [ "$(id -u)" = 0 ] && echo yes
 }

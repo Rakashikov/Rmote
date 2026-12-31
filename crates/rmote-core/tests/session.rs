@@ -1987,6 +1987,54 @@ fn a_server_without_scripts_has_no_pulse() {
 }
 
 #[test]
+fn a_script_that_hangs_does_not_stay_there() {
+    let server = Server::start(Rules {
+        scripts: vec![("s services;", "hangs"), ("docker podman", "hangs")],
+        ..Rules::default()
+    });
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    talk.works();
+    // Nobody wants to know any more.
+    let asking = talk.session.containers();
+    waits_for("the question", || server.sessions() == 1);
+    drop(asking);
+    waits_for("the end of it", || server.sessions() == 0);
+    // It took too long.
+    assert!(futures_lite::future::block_on(talk.session.services()).is_none());
+    waits_for("the end of it", || server.sessions() == 0);
+}
+
+#[test]
+fn a_server_with_no_room_for_a_session_can_be_asked_later() {
+    let (server, talk, pulse) =
+        beating(|count, _| Some(if count == 0 { FIRST } else { SECOND }.to_owned()));
+    drop(pulse);
+    server.rule(|rules| rules.most_sessions = 0);
+    let ask = || futures_lite::future::block_on(talk.session.pulse()).unwrap();
+    assert_eq!(look(&ask(), Looks::default()), Err(Quiet::Full));
+    server.rule(|rules| rules.most_sessions = 1);
+    assert!(look(&ask(), Looks::default()).is_ok());
+}
+
+#[test]
+fn a_look_right_after_another_one_knows_the_speeds() {
+    let (_server, _talk, pulse) = beating(|count, _| {
+        let second = SECOND.to_owned();
+        Some(match count {
+            0 => FIRST.to_owned(),
+            1 => second,
+            _ => second.replace("102.00", "102.05"),
+        })
+    });
+    look(&pulse, Looks::default()).unwrap();
+    for _ in 0..2 {
+        let moment = look(&pulse, Looks::default()).unwrap();
+        assert!((moment.cpu.unwrap().busy() - 50.).abs() < 0.1);
+    }
+}
+
+#[test]
 fn a_pulse_ends_with_the_connection() {
     let (server, mut talk, pulse) = beating(|_, _| Some(FIRST.to_owned()));
     look(&pulse, Looks::default()).unwrap();
@@ -2000,9 +2048,13 @@ fn a_pulse_ends_with_the_connection() {
 fn a_program_is_ended_only_when_it_is_the_same() {
     let server = Server::start(Rules {
         scripts: vec![
-            ("kill -s TERM 7 ", "done\n"),
-            ("kill -s KILL 7 ", "gone\n"),
-            ("kill -s TERM 8 ", "sh: 4: kill: Operation not permitted\n"),
+            // Whatever the shell of that server greets with.
+            ("kill -s TERM 7 ", "Welcome to web-1\n\n@ended\ndone\n"),
+            ("kill -s KILL 7 ", "Welcome to web-1\n\n@ended\ngone\n"),
+            (
+                "kill -s TERM 8 ",
+                "\n@ended\nsh: 4: kill: Operation not permitted\n",
+            ),
         ],
         ..Rules::default()
     });

@@ -3,18 +3,19 @@
 //! answers, by the clock that runs there since the start: no other one is as even.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Weak,
     time::Duration,
 };
 
-use russh::{ChannelMsg, Sig};
+use russh::ChannelMsg;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
 
 use crate::{
+    errand::Errand,
     health::{self, Room, parts},
     session::Server,
 };
@@ -48,6 +49,8 @@ pub enum Quiet {
     Unknown,
     /// It did not answer, though it knows how.
     Silent,
+    /// It has as many sessions as it allows, and may have room later.
+    Full,
     /// There is no connection.
     Lost,
 }
@@ -108,11 +111,13 @@ pub struct Wire {
     pub sent: u64,
     pub errors: u64,
     pub dropped: u64,
+    /// There is hardware behind it, and not only other interfaces.
+    pub is_card: bool,
 }
 
 impl Wire {
     /// It leads to other computers, and not to a container or to itself.
-    pub fn leads_out(&self) -> bool {
+    fn leads_out(&self) -> bool {
         const INSIDE: [&str; 9] = [
             "lo", "veth", "docker", "br-", "virbr", "cni", "flannel", "cali", "vnet",
         ];
@@ -241,8 +246,20 @@ pub struct Moment {
 impl Moment {
     /// What came from other computers and went to them, in a second.
     pub fn traffic(&self) -> Option<[f64; 2]> {
-        let wires = self.wires.iter().filter(|wire| wire.leads_out());
-        sum(wires.map(|wire| Some([wire.down?, wire.up?])))
+        sum(self.ways_out().map(|wire| Some([wire.down?, wire.up?])))
+    }
+
+    /// Those that lead to other computers. What stands on a card, such as a bond, a bridge or a
+    /// tunnel, would count every byte once more.
+    pub fn ways_out(&self) -> impl Iterator<Item = &Wire> {
+        let knows_cards = self.wires.iter().any(|wire| wire.is_card);
+        self.wires.iter().filter(move |wire| {
+            if knows_cards {
+                wire.is_card
+            } else {
+                wire.leads_out()
+            }
+        })
     }
 
     /// Read and written in a second.
@@ -284,6 +301,7 @@ impl Moment {
                 sent: wire[8],
                 errors: wire[2].saturating_add(wire[10]),
                 dropped: wire[3].saturating_add(wire[11]),
+                is_card: now.cards.contains(name),
             }
         });
         let drives = now.drives.iter().map(|(name, drive)| {
@@ -387,6 +405,7 @@ struct Reading {
     memory: Option<Memory>,
     pressure: [Option<f32>; 3],
     wires: BTreeMap<String, [u64; 16]>,
+    cards: HashSet<String>,
     drives: BTreeMap<String, [u64; 11]>,
     open_files: Option<Room>,
     rooms: Option<Rooms>,
@@ -471,6 +490,8 @@ fn read(said: &str) -> Option<Reading> {
             reading.wires.insert(name.trim().to_owned(), counts);
         }
     }
+    let cards = lines("cards").iter();
+    reading.cards = cards.map(|name| (*name).to_owned()).collect();
     let mut drives = Vec::new();
     for line in lines("drives") {
         let mut words = line.split_whitespace();
@@ -605,8 +626,25 @@ fn places(disks: &[&str], nodes: &[&str], mounts: &[&str]) -> Vec<Place> {
         .collect()
 }
 
-/// Of `who -u`: `me pts/0 2026-12-31 10:43 00:12 4711 (10.0.0.5)`
+/// Of `who -u`: `me pts/0 2026-12-31 10:43 00:12 4711 (10.0.0.5)`, and of the one in BusyBox:
+/// `me pts/0 00:12 Dec 31 10:43:12 10.0.0.5`
 fn person(line: &str) -> Option<Person> {
+    let words: Vec<_> = line.split_whitespace().collect();
+    if let [name, terminal, _, month, day, time, from @ ..] = &words[..]
+        && month.len() == 3
+        && month.starts_with(|letter: char| letter.is_ascii_uppercase())
+    {
+        let time = time.get(..5).unwrap_or(time);
+        return Some(Person {
+            name: (*name).to_owned(),
+            terminal: (*terminal).to_owned(),
+            since: format!("{month} {day} {time}"),
+            from: from.first().map(|from| (*from).to_owned()),
+        });
+    }
+    if words.get(..2) == Some(&["USER", "TTY"]) {
+        return None;
+    }
     let from = line.rsplit_once('(').map(|(_, from)| from);
     let from = from.and_then(|from| from.strip_suffix(')'));
     let mut words = line.split_whitespace();
@@ -726,7 +764,7 @@ impl Pulse {
 
 async fn serve(server: Weak<Server>, mut asks: mpsc::UnboundedReceiver<(Looks, Answer)>) {
     let mut there: Option<There> = None;
-    let mut before: Option<Reading> = None;
+    let (mut before, mut older): (Option<Reading>, Option<Reading>) = (None, None);
     let (mut failed, mut knows) = (0, false);
     while let Some((looks, mut answer)) = asks.recv().await {
         let asking = async {
@@ -742,17 +780,20 @@ async fn serve(server: Weak<Server>, mut asks: mpsc::UnboundedReceiver<(Looks, A
             said = timeout(PATIENCE, asking) => said.unwrap_or(Err(Quiet::Silent)),
             // Nobody waits for it any more. What it still says would be taken for the next answer.
             () = answer.closed() => {
-                if let Some(there) = there.take() {
-                    there.end().await;
-                }
+                there = None;
                 continue;
             }
         };
         let told = match said {
-            Ok(Some(said)) => match read(&String::from_utf8_lossy(&said)) {
+            Ok(Some(said)) => match read(&health::text(&said)) {
                 Some(now) => {
                     (failed, knows) = (0, true);
-                    let moment = Moment::between(before.as_ref(), &now);
+                    // Two that are too close say nothing. The one before them does.
+                    let is_close = |before: &Reading| now.up - before.up < SHORTEST;
+                    if !before.as_ref().is_some_and(is_close) {
+                        older = before.take();
+                    }
+                    let moment = Moment::between(older.as_ref(), &now);
                     before = Some(now);
                     Ok(moment)
                 }
@@ -763,9 +804,7 @@ async fn serve(server: Weak<Server>, mut asks: mpsc::UnboundedReceiver<(Looks, A
             Err(why) => Err(why),
         };
         if told.is_err() {
-            if let Some(there) = there.take() {
-                there.end().await;
-            }
+            there = None;
             failed += 1;
         }
         let is_over = failed == TRIES || told.as_ref().is_err_and(|why| *why != Quiet::Silent);
@@ -774,29 +813,24 @@ async fn serve(server: Weak<Server>, mut asks: mpsc::UnboundedReceiver<(Looks, A
             return;
         }
     }
-    if let Some(there) = there {
-        there.end().await;
-    }
 }
 
 struct There {
-    channel: russh::Channel<russh::client::Msg>,
+    errand: Errand,
 }
 
 impl There {
     /// `None` when it runs no scripts.
     async fn open(server: &Weak<Server>) -> Result<Option<Self>, Quiet> {
         let server = server.upgrade().ok_or(Quiet::Lost)?;
-        let channel = match server.channel_open_session().await {
-            Ok(channel) => channel,
-            Err(russh::Error::ChannelOpenFailure(_)) => return Ok(None),
-            Err(_) => return Err(Quiet::Lost),
+        let errand = Errand::begin(server, COMMAND).await;
+        let mut there = Self {
+            errand: errand.map_err(|why| match why {
+                russh::Error::ChannelOpenFailure(_) => Quiet::Full,
+                _ => Quiet::Lost,
+            })?,
         };
-        // Whoever closes the connection meanwhile must be able to.
-        drop(server);
-        channel.exec(true, COMMAND).await.map_err(|_| Quiet::Lost)?;
-        let mut there = Self { channel };
-        let sent = there.channel.data(SCRIPT.as_bytes()).await;
+        let sent = there.errand.tell(SCRIPT).await;
         sent.map_err(|_| Quiet::Lost)?;
         // A shell reads ahead. What comes before it is ready would be lost.
         let ready = there.hear().await?;
@@ -807,7 +841,7 @@ impl There {
     async fn hear(&mut self) -> Result<Option<Vec<u8>>, Quiet> {
         let mut said = Vec::new();
         loop {
-            match self.channel.wait().await {
+            match self.errand.hear().await {
                 Some(ChannelMsg::Data { data }) => {
                     said.extend_from_slice(&data);
                     if said.ends_with(END) {
@@ -833,15 +867,9 @@ impl There {
             line.push('p');
         }
         line.push('\n');
-        let sent = self.channel.data(line.as_bytes()).await;
+        let sent = self.errand.tell(&line).await;
         sent.map_err(|_| Quiet::Lost)?;
         self.hear().await?.ok_or(Quiet::Silent)
-    }
-
-    async fn end(self) {
-        // Whatever hangs there must not stay.
-        let _ = self.channel.signal(Sig::KILL).await;
-        let _ = self.channel.close().await;
     }
 }
 
@@ -884,6 +912,50 @@ eth0: 3000 30 1 2 0 0 0 0 6000 24 3 4 0 0 0 0\n\
 
     fn both(first: &str, second: &str) -> Moment {
         Moment::between(Some(&read(first).unwrap()), &read(second).unwrap())
+    }
+
+    #[test]
+    fn a_byte_is_counted_once() {
+        let net = |count: u64| {
+            let mut said = format!("@up\n{count}.0 1\n@stat\ncpu 1 0 0 {count} 0 0 0 0\n@net\n");
+            for name in ["bond0", "eth0", "eth1", "br0", "eth0.100", "wg0"] {
+                said += &format!("{name}: {0} 1 0 0 0 0 0 0 {0} 1 0 0 0 0 0 0\n", count * 100);
+            }
+            said
+        };
+        let cards = "@cards\neth0\neth1\n";
+        let [first, second] = [10, 11].map(|count| net(count) + cards);
+        assert_eq!(both(&first, &second).traffic(), Some([200., 200.]));
+        // A container knows no cards. Then the names have to do.
+        let net = |up| {
+            format!(
+                "@up\n{up}.0 1\n@stat\ncpu 1 0 0 {up} 0 0 0 0\n@net\neth0: {up}0 1 0 0 0 0 0 0 {up}0 1 0 0 0 0 0 0\nlo: {up}0 1 0 0 0 0 0 0 {up}0 1 0 0 0 0 0 0\n"
+            )
+        };
+        assert_eq!(both(&net(10), &net(11)).traffic(), Some([10., 10.]));
+    }
+
+    #[test]
+    fn the_who_of_a_small_system() {
+        let one = person("root   pts/0   00:03   Dec 31 10:43:12  10.0.0.5").unwrap();
+        assert_eq!((&*one.name, &*one.since), ("root", "Dec 31 10:43"));
+        assert_eq!(one.from.as_deref(), Some("10.0.0.5"));
+        assert_eq!(person("root tty1 . Dec 31 10:43:12").unwrap().from, None);
+        assert_eq!(person("USER  TTY  IDLE  TIME  HOST"), None);
+        // The tools there know fewer letters.
+        assert!(SCRIPT.contains("df -kP") && SCRIPT.contains("|| who"));
+    }
+
+    #[test]
+    fn a_name_cannot_play_tricks() {
+        let said = format!(
+            "{FIRST}@programs\nyes\n@states\n7 (we\u{202e}b\u{1b}) S 1 7 7 0 -1 0 0 0 0 0 1 0 0 0 20 0 3 0 5 0 2 9\n"
+        );
+        let known = read(&health::text(said.as_bytes()))
+            .unwrap()
+            .programs
+            .unwrap();
+        assert_eq!(known.all[0].name, "we\u{fffd}b\u{fffd}");
     }
 
     #[test]

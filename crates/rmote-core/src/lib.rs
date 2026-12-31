@@ -4,6 +4,7 @@ mod address;
 mod completion;
 mod confirm;
 mod editing;
+mod errand;
 mod file_work;
 mod files;
 mod health;

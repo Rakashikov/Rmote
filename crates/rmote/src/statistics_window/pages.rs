@@ -17,12 +17,12 @@ use super::{
     tables::{
         Column, Row,
         Width::{Number, Rest, Word},
-        column, facts, figures, head, long_table, nothing, part, table,
+        column, facts, figures, head, nothing, part, rows_in_sight, table,
     },
 };
 use crate::{
     file_panel::bytes,
-    graph::spark,
+    graph::{MOST_SMALL, spark},
     statistics::{DISK, Track, real},
     statistics_bar::{level, meter, percent, speed, uptime},
     theme,
@@ -269,7 +269,7 @@ impl StatisticsWindow {
                     h_flex()
                         .gap_2()
                         .child(spark(
-                            &statistics.track(Track::Core(ix)),
+                            statistics.track(Track::Core(ix), self.span.seconds(), MOST_SMALL),
                             statistics.end(),
                             self.span.seconds(),
                             colors.primary,
@@ -399,7 +399,11 @@ impl StatisticsWindow {
         let colors = cx.theme();
         let places = self.known(cx).rooms().map_or(&[][..], |it| &it.places);
         if places.is_empty() {
-            return nothing("no disks", LOOKING, cx);
+            let text = match self.known(cx).rooms() {
+                None => LOOKING,
+                Some(_) => "The server does not tell its disks.",
+            };
+            return nothing("no disks", text, cx);
         }
         let places = places.iter().map(|one| {
             let percent = one.room.percent();
@@ -540,10 +544,8 @@ impl StatisticsWindow {
             part("Interfaces since the start", table(&WIRES, &wires, cx), cx),
         ];
         let Some(sockets) = statistics.sockets.known() else {
-            let text = match statistics.sockets.said {
-                None => LOOKING,
-                Some(_) => "The server does not tell its connections: it has no `ss`.",
-            };
+            let absent = "The server does not tell its connections: it has no `ss`.";
+            let text = statistics.sockets.why(absent);
             parts.push(nothing("no sockets", text, cx));
             return parts;
         };
@@ -595,10 +597,8 @@ impl StatisticsWindow {
     pub(super) fn system(&self, cx: &App) -> Vec<AnyElement> {
         let statistics = self.known(cx);
         let Some(machine) = statistics.machine.known() else {
-            let text = match statistics.machine.said {
-                None => LOOKING,
-                Some(_) => "The server does not tell what it is made of.",
-            };
+            let absent = "The server does not tell what it is made of.";
+            let text = statistics.machine.why(absent);
             return vec![nothing("no machine", text, cx)];
         };
         let known = |all: &[(&'static str, String)]| {
@@ -695,10 +695,8 @@ impl StatisticsWindow {
         let colors = cx.theme();
         let statistics = self.known(cx);
         let Some(services) = statistics.services.known() else {
-            let text = match statistics.services.said {
-                None => LOOKING,
-                Some(_) => "The server does not tell its services: it does not use systemd.",
-            };
+            let absent = "The server does not tell its services: it does not use systemd.";
+            let text = statistics.services.why(absent);
             return nothing("no services", text, cx);
         };
         let sought = self.sought(cx);
@@ -771,7 +769,7 @@ impl StatisticsWindow {
                     .flex_1()
                     .min_h_0()
                     .child(head(&COLUMNS, cx))
-                    .child(long_table("services", &COLUMNS, rows, &self.scroll)),
+                    .child(rows_in_sight("services", &COLUMNS, rows, &self.scroll)),
             )
             .children(errors)
             .into_any_element()
@@ -789,22 +787,22 @@ impl StatisticsWindow {
         ];
         let colors = cx.theme();
         let told = &self.known(cx).containers;
-        let all = match (told.known(), &told.said) {
-            (Some(Containers::All(tool, all)), _) if all.is_empty() => {
+        let all = match told.known() {
+            Some(Containers::All(tool, all)) if all.is_empty() => {
                 return nothing("no containers", format!("{tool} has no containers."), cx);
             }
-            (Some(Containers::All(_, all)), _) => all,
-            (Some(Containers::None), _) => {
+            Some(Containers::All(_, all)) => all,
+            Some(Containers::None) => {
                 let text = "There is neither Docker nor Podman on this server.";
                 return nothing("no containers", text, cx);
             }
-            (Some(Containers::Refused(tool, why)), _) => {
+            Some(Containers::Refused(tool, why)) => {
                 let text = format!("{tool} does not tell its containers to you: {why}");
                 return nothing("no containers", text, cx);
             }
-            (None, None) => return nothing("no containers", LOOKING, cx),
-            (None, Some(_)) => {
-                return nothing("no containers", "The server did not answer.", cx);
+            None => {
+                let text = told.why("The server does not tell its containers.");
+                return nothing("no containers", text, cx);
             }
         };
         let rows = all.iter().map(|one| {
@@ -836,7 +834,7 @@ impl StatisticsWindow {
         v_flex()
             .size_full()
             .child(head(&COLUMNS, cx))
-            .child(long_table("containers", &COLUMNS, rows, &self.scroll))
+            .child(rows_in_sight("containers", &COLUMNS, rows, &self.scroll))
             .into_any_element()
     }
 }

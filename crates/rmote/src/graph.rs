@@ -14,8 +14,9 @@ use gpui_kit::{
 
 use crate::theme;
 
-/// More points than this are not told apart.
-const MOST: usize = 240;
+/// More points than these are not told apart, in a graph and in a small one.
+pub const MOST: usize = 240;
+pub const MOST_SMALL: usize = 48;
 
 /// When by the clock of the server, and how much.
 pub type Points = Vec<(f64, Option<f64>)>;
@@ -56,21 +57,21 @@ pub fn edge(lines: &[Line], from: f64) -> f64 {
 }
 
 /// The highest of every bit of time, so that no peak is lost.
-pub fn thinned(points: &Points, from: f64, span: f64) -> Points {
+pub fn thinned(points: impl Iterator<Item = (f64, Option<f64>)>, span: f64, most: usize) -> Points {
     #[allow(clippy::cast_precision_loss, reason = "a few hundred")]
-    let step = span / MOST as f64;
+    let step = span / most as f64;
     let mut thin: Points = Vec::new();
     let mut last = f64::NEG_INFINITY;
-    for (at, how) in points.iter().filter(|(at, _)| *at >= from) {
+    for (at, how) in points {
         // By its place in all time: the others do not dance when a new one comes.
         let bit = (at / step).floor();
         match thin.last_mut() {
             Some(before) if bit <= last => {
-                if *how > before.1 {
-                    *before = (*at, *how);
+                if how > before.1 {
+                    *before = (at, how);
                 }
             }
-            _ => thin.push((*at, *how)),
+            _ => thin.push((at, how)),
         }
         last = bit;
     }
@@ -182,10 +183,10 @@ impl Picture {
 }
 
 /// Only the line, for a bar.
-pub fn spark(points: &Points, end: f64, span: f64, color: Hsla) -> impl IntoElement + use<> {
+pub fn spark(points: Points, end: f64, span: f64, color: Hsla) -> impl IntoElement + use<> {
     let from = end - span;
     let picture = Picture {
-        lines: vec![(color, thinned(points, from, span))],
+        lines: vec![(color, points)],
         from,
         span,
         most: 100.,
@@ -211,18 +212,17 @@ impl RenderOnce for Graph {
         let quiet = colors.muted_foreground;
         let most = self.most.unwrap_or_else(|| edge(&self.lines, from));
         let tell = self.tell;
-        let lines: Vec<_> = self
+        let (names, lines): (Vec<_>, Vec<_>) = self
             .lines
-            .iter()
-            .map(|line| (line.color, thinned(&line.points, from, self.span)))
-            .collect();
+            .into_iter()
+            .map(|line| (line.name, (line.color, line.points)))
+            .unzip();
         let found = at.and_then(|at| lines.iter().find_map(|line| nearest(&line.1, at)));
         let found = found.map(|(at, _)| at);
-        let words = self
-            .lines
-            .iter()
+        let words = names
+            .into_iter()
             .zip(&lines)
-            .map(|(line, (color, points))| {
+            .map(|(name, (color, points))| {
                 let how = match (found, part) {
                     (Some(at), _) => nearest(points, at),
                     (None, Some(_)) => None,
@@ -231,7 +231,7 @@ impl RenderOnce for Graph {
                 h_flex()
                     .gap_1p5()
                     .child(div().size(theme::METER_HEIGHT).rounded_full().bg(*color))
-                    .child(line.name)
+                    .child(name)
                     .child(
                         div()
                             .text_color(colors.foreground)
@@ -311,7 +311,7 @@ mod tests {
     fn a_peak_is_never_lost_and_a_gap_stays() {
         let mut points: Points = (0..1800).map(|ix| (f64::from(ix) * 2., Some(1.))).collect();
         points[777].1 = Some(99.);
-        let thin = thinned(&points, 0., 3600.);
+        let thin = thinned(points.into_iter(), 3600., MOST);
         assert!(thin.len() <= MOST + 1, "{}", thin.len());
         assert!(thin.contains(&(1554., Some(99.))));
         let broken = vec![

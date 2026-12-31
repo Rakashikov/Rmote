@@ -435,8 +435,8 @@ impl Session {
         async move { pulse.await.ok() }
     }
 
-    /// Lets the plainest shell do it, and gives what it has said in that time. `None` without a
-    /// connection.
+    /// Lets the plainest shell do it, and gives what it has said. `None` when it did not come to an
+    /// end in that time, or there is no connection.
     pub(crate) fn run(
         &self,
         script: String,
@@ -450,7 +450,7 @@ impl Session {
         });
         async move {
             let said = saying.await.ok()?;
-            Some(String::from_utf8_lossy(&said).into_owned())
+            Some(health::text(&said))
         }
     }
 
@@ -1203,10 +1203,17 @@ impl Worker {
                     Some(Order::Pulse { begun }) => {
                         let _ = begun.send(Pulse::begin(Arc::downgrade(&server)));
                     }
-                    Some(Order::Run { script, patience, said }) => {
+                    Some(Order::Run { script, patience, mut said }) => {
                         let server = server.clone();
                         tokio::spawn(async move {
-                            let _ = said.send(health::run(server, &script, patience).await);
+                            tokio::select! {
+                                (all, is_whole) = health::run(server, &script, patience) => {
+                                    if is_whole {
+                                        let _ = said.send(all);
+                                    }
+                                }
+                                () = said.closed() => {}
+                            }
                         });
                     }
                     Some(Order::Helper { begun }) => {

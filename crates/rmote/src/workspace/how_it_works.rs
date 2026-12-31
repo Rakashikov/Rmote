@@ -22,6 +22,8 @@ pub(super) struct Works {
     /// By the connection.
     bars: HashMap<EntityId, Entity<StatisticsBar>>,
     windows: HashMap<EntityId, (AnyWindowHandle, WeakEntity<StatisticsWindow>)>,
+    /// Windows on their way, and the page that was asked for last.
+    opening: HashMap<EntityId, Page>,
 }
 
 impl Workspace {
@@ -115,6 +117,10 @@ impl Workspace {
         let Some(bar) = self.works.bars.get(&id) else {
             return;
         };
+        // A second click comes before the window does.
+        if self.works.opening.insert(id, page).is_some() {
+            return;
+        }
         let statistics = bar.read(cx).statistics().clone();
         let name = statistics.read(cx).name(cx);
         let options = WindowOptions {
@@ -127,11 +133,17 @@ impl Workspace {
             cx.new(|cx| StatisticsWindow::new(statistics, page, window, cx))
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok((there, view)) = opening.await {
-                let _ = this.update(cx, |this, _| {
-                    this.works.windows.insert(id, (there, view.downgrade()));
-                });
-            }
+            let opened = opening.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let wanted = this.works.opening.remove(&id);
+                let Ok((there, view)) = opened else {
+                    return;
+                };
+                this.works.windows.insert(id, (there, view.downgrade()));
+                if let Some(wanted) = wanted.filter(|wanted| *wanted != page) {
+                    this.show_works(id, wanted, window, cx);
+                }
+            });
         })
         .detach();
     }
