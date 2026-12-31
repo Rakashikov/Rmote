@@ -7,7 +7,8 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
@@ -526,10 +527,16 @@ pub fn stop(
                             1 => "1 file is".to_owned(),
                             count => format!("{count} files are"),
                         };
-                        div().text_color(colors.warning).child(format!(
+                        let label = format!("{files} open in a program here");
+                        div()
+                            .id("still open")
+                            .aria_label(label)
+                            .test_support()
+                            .text_color(colors.warning)
+                            .child(format!(
                             "{files} open in a program here. What you save there from now on \
                              reaches the server no more, and the copy here is deleted."
-                        ))
+                            ))
                     }))
                     .child(div().text_color(colors.muted_foreground).child(if held.at_work > 0 {
                         "What it copies, moves, packs or deletes may stay half done."

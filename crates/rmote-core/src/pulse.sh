@@ -2,6 +2,7 @@ export LC_ALL=C PATH="$PATH:/usr/sbin:/sbin"
 exec 2>/dev/null
 s() { printf '\n@%s\n' "$1"; }
 fast() {
+s units; echo "$units"
 s up; cat /proc/uptime
 s stat; grep -v '^softirq' /proc/stat | cut -c1-160
 s load; cat /proc/loadavg
@@ -24,7 +25,6 @@ s me; id -un
 s root; [ "$(id -u)" = 0 ] && echo yes
 }
 programs() {
-s units; getconf CLK_TCK; getconf PAGESIZE
 s self; echo $$
 s speed; cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq || sed -n 's/^cpu MHz[^:]*: /MHz /p' /proc/cpuinfo
 s heat
@@ -39,6 +39,7 @@ s states; cat /proc/[0-9]*/stat
 s commands; { ps -ewwo pid=,user:32=,args= || ps -o pid,user,args; } | cut -c1-400
 }
 serve() {
+units=$(getconf CLK_TCK; getconf PAGESIZE)
 s ready; s end
 while read -r what; do
 fast </dev/null

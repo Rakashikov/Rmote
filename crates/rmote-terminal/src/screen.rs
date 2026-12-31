@@ -25,6 +25,7 @@ use alacritty_terminal::{
 };
 
 use crate::blocks::{Block, Blocks, HISTORY, SPARE};
+use crate::frame::Frame;
 use crate::limits::{Commands, Limited, Part};
 use crate::line::Line;
 use crate::{
@@ -157,6 +158,8 @@ pub struct Screen {
     commands: Commands,
     blocks: Blocks,
     folder: Option<Vec<u8>>,
+    /// The last one that was drawn.
+    frame: Option<Frame>,
     size: Size,
     colors: Colors,
 }
@@ -171,6 +174,7 @@ impl Screen {
             commands: Commands::default(),
             blocks: Blocks::default(),
             folder: None,
+            frame: None,
             size,
             colors,
         }
@@ -418,18 +422,42 @@ impl Screen {
         events.into_iter().filter_map(known).collect()
     }
 
+    /// A frame of ours, drawn with lines.
+    pub fn feed_frame(&mut self, bytes: &[u8]) {
+        let first = self.here();
+        self.feed(bytes);
+        let lines = first..self.here();
+        self.frame = Frame::find(&self.term, &self.blocks, lines);
+    }
+
+    /// The line of the cursor, counted from the first one of all.
+    fn here(&self) -> i64 {
+        self.blocks.top(&self.term) + i64::from(self.term.grid().cursor.point.line.0)
+    }
+
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             let is_hidden = self.term.mode().contains(TermMode::ALT_SCREEN);
             // Behind another screen the places are marked already, until it goes.
             let moves = size.columns != self.size.columns && !is_hidden;
+            if is_hidden {
+                // Nobody can reach it there.
+                self.frame = None;
+            }
             if moves {
-                self.blocks.mark(&mut self.term);
+                if let Some(frame) = &mut self.frame {
+                    frame.squeeze(&mut self.term, &self.blocks, size.columns.into());
+                }
+                let first = self.frame.map(|frame| frame.first);
+                self.blocks.mark(&mut self.term, first);
             }
             self.size = size;
             self.term.resize(size);
             if moves {
-                self.blocks.find_again(&mut self.term);
+                let first = self.blocks.find_again(&mut self.term);
+                self.frame = self
+                    .frame
+                    .and_then(|frame| first.map(|first| frame.at(first)));
             }
             self.blocks.trim(&mut self.term);
         }

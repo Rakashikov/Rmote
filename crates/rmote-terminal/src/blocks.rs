@@ -102,6 +102,8 @@ pub struct Blocks {
     has_right_prompt: bool,
     /// The places that are marked while another screen hides them.
     marked: Vec<Place>,
+    /// A line that is not of a block, and is marked as well.
+    other: Option<i64>,
     /// Lines above the usual screen when another one came before it.
     hidden: usize,
 }
@@ -322,13 +324,14 @@ impl Blocks {
     }
 
     /// Marks every place in the text, before the lines move against each other.
-    pub fn mark<T>(&mut self, term: &mut Term<T>) {
+    pub fn mark<T>(&mut self, term: &mut Term<T>, other: Option<i64>) {
+        self.other = other;
         self.hidden = term.grid().history_size();
         let mut places: Vec<_> = self
             .all
             .iter()
             .flat_map(|block| [Some(block.prompt), Some(block.output), block.end])
-            .chain([self.prompt])
+            .chain([self.prompt, other])
             .flatten()
             .map(|line| (line, 0))
             .chain(self.typing)
@@ -345,11 +348,12 @@ impl Blocks {
         self.marked = places;
     }
 
-    /// Takes the marks out again and corrects the numbers.
-    pub fn find_again<T>(&mut self, term: &mut Term<T>) {
+    /// Takes the marks out again and corrects the numbers. Tells where the other place is now.
+    pub fn find_again<T>(&mut self, term: &mut Term<T>) -> Option<i64> {
         let marked = std::mem::take(&mut self.marked);
+        let other = self.other.take();
         if marked.is_empty() {
-            return;
+            return None;
         }
         let private = self.link(0).uri().to_owned();
         let (top, columns) = (self.top(term), term.columns());
@@ -381,9 +385,11 @@ impl Blocks {
         }
         self.prompt = self.prompt.and_then(moved);
         self.typing = self.typing.and_then(|place| found.get(&place).copied());
+        let other = other.and_then(moved);
         self.prune();
         // Every place was just looked up, however many lines another width has made.
         self.cut(term, true);
+        other
     }
 
     /// The lines of the output of a block. The next prompt may stand on the last one.

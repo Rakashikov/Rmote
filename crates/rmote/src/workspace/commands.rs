@@ -100,8 +100,10 @@ impl Workspace {
         .on_action(cx.listener(|this, _: &ShowSnippets, window, cx| {
             this.show_snippets(None, window, cx);
         }))
-        .on_action(cx.listener(|this, _: &SaveCommand, _, cx| {
-            this.with_terminal(cx, |view, cx| view.act_on_block(BlockAct::Save, None, cx));
+        .on_action(cx.listener(|this, _: &SaveCommand, window, cx| {
+            this.with_terminal(cx, |view, cx| {
+                view.act_on_block(BlockAct::Save, None, window, cx)
+            });
         }))
         .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| {
             this.with_terminal(cx, |view, cx| view.go_to_command(Way::Older, cx));
@@ -109,21 +111,25 @@ impl Workspace {
         .on_action(cx.listener(|this, _: &NextCommand, _, cx| {
             this.with_terminal(cx, |view, cx| view.go_to_command(Way::Newer, cx));
         }))
-        .on_action(cx.listener(|this, _: &CopyOutput, _, cx| {
+        .on_action(cx.listener(|this, _: &CopyOutput, window, cx| {
             this.with_terminal(cx, |view, cx| {
-                view.act_on_block(BlockAct::CopyOutput, None, cx)
+                view.act_on_block(BlockAct::CopyOutput, None, window, cx)
             });
         }))
-        .on_action(cx.listener(|this, _: &CopyCommand, _, cx| {
+        .on_action(cx.listener(|this, _: &CopyCommand, window, cx| {
             this.with_terminal(cx, |view, cx| {
-                view.act_on_block(BlockAct::CopyCommand, None, cx)
+                view.act_on_block(BlockAct::CopyCommand, None, window, cx)
             });
         }))
-        .on_action(cx.listener(|this, _: &RepeatCommand, _, cx| {
-            this.with_terminal(cx, |view, cx| view.act_on_block(BlockAct::Repeat, None, cx));
+        .on_action(cx.listener(|this, _: &RepeatCommand, window, cx| {
+            this.with_terminal(cx, |view, cx| {
+                view.act_on_block(BlockAct::Repeat, None, window, cx)
+            });
         }))
-        .on_action(cx.listener(|this, _: &FoldOutput, _, cx| {
-            this.with_terminal(cx, |view, cx| view.act_on_block(BlockAct::Fold, None, cx));
+        .on_action(cx.listener(|this, _: &FoldOutput, window, cx| {
+            this.with_terminal(cx, |view, cx| {
+                view.act_on_block(BlockAct::Fold, None, window, cx)
+            });
         }))
         .on_action(cx.listener(|this, _: &HookHere, _, cx| {
             this.with_terminal(cx, |view, cx| view.terminal().read(cx).hook_here());

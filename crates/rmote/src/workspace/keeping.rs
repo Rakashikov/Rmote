@@ -53,19 +53,36 @@ pub(super) struct Keeping {
 }
 
 /// Its session ends on the server, if the user wished so.
-pub(super) fn end_session(pane: &Pane, cx: &mut App) {
+pub(super) fn end_session(pane: &Pane, window: &Window, cx: &mut App) {
     let word = pane.terminal.read(cx).ending().map(str::to_owned);
     if let Some((word, connection)) = word.zip(pane.connection(cx).cloned()) {
-        end_there(&word, connection, cx);
+        end_there(&word, connection, window, cx);
     }
 }
 
 /// The connection stays until it is done.
-fn end_there(word: &str, connection: Entity<Connection>, cx: &mut App) {
+fn end_there(word: &str, connection: Entity<Connection>, window: &Window, cx: &mut App) {
     let ending = connection.read(cx).end_kept(word);
     let ending = cx.background_executor().spawn(ending);
+    let (there, word) = (window.window_handle(), word.to_owned());
     cx.spawn(async move |cx| {
-        ending.await;
+        if !ending.await {
+            let (name, works, left) = cx.update(|cx| {
+                let one = connection.read(cx);
+                let left = cx.background_executor().spawn(one.left());
+                (one.name(), one.works(), left)
+            });
+            // It may have ended before by itself.
+            if !works || left.await.iter().any(|one| one.word == word) {
+                let text = format!(
+                    "The session on {name} was not ended, and its programs may still run. You \
+                     find it in Terminal > Waiting Sessions when the server is connected."
+                );
+                let _ = there.update(cx, |_, window, cx| {
+                    window.push_notification(Notification::warning(text), cx);
+                });
+            }
+        }
         cx.update(|_| drop(connection));
     })
     .detach();
@@ -302,7 +319,7 @@ impl Workspace {
         if let Some(terminal) = fresh.map(|pane| pane.terminal.clone()) {
             let before = terminal.update(cx, |terminal, cx| terminal.switch_to(word, cx));
             if let Some(before) = before {
-                end_there(&before, connection.clone(), cx);
+                end_there(&before, connection.clone(), window, cx);
             }
             if let Some((ix, pane)) = self.find_pane(&terminal) {
                 self.go_to(ix, pane, window, cx);
@@ -467,7 +484,7 @@ impl Waiting {
     }
 
     fn end(&mut self, word: &str, window: &mut Window, cx: &mut Context<Self>) {
-        end_there(word, self.connection.clone(), cx);
+        end_there(word, self.connection.clone(), window, cx);
         self.left.retain(|one| one.word != word);
         self.sure = None;
         if self.left.is_empty() {

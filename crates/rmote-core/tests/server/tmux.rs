@@ -23,6 +23,8 @@ pub struct Tmux {
     pub windows: BTreeMap<String, Window>,
     /// The scripts that have begun one.
     pub scripts: Vec<String>,
+    /// None of them lets itself be ended.
+    pub is_stubborn: bool,
 }
 
 pub type Tmuxes = Arc<Mutex<Tmux>>;
@@ -87,7 +89,8 @@ pub async fn run(
         .or_else(|| between(command, "kill-session -t '=", "'"))
     {
         let is_there = tmux.lock().unwrap().windows.contains_key(name);
-        if is_there {
+        let is_stubborn = tmux.lock().unwrap().is_stubborn;
+        if is_there && !is_stubborn {
             tmux.lock().unwrap().exit(name);
             let _ = channel.data_bytes(b"done\n".to_vec()).await;
         }

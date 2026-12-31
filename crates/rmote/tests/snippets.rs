@@ -370,3 +370,48 @@ async fn the_form_fits_into_its_window(cx: &mut TestAppContext) {
     });
     assert!(save.bottom() < keys.top(), "{save:?} {keys:?}");
 }
+
+#[gpui_kit::test]
+async fn an_unfinished_one_is_not_thrown_away(cx: &mut TestAppContext) {
+    let kept = vec![snippet("first", "echo 1"), snippet("second", "echo 2")];
+    let (before, window) = with(kept, cx).await;
+    window.show(cx);
+    window.click("snippet first", cx);
+    window.click("edit snippet", cx);
+    window.let_time_pass(cx);
+    // Without a change there is nothing to ask.
+    window.click("snippet second", cx);
+    window.let_time_pass(cx);
+    assert!(window.sees("run snippet", cx));
+    window.click("edit snippet", cx);
+    window.let_time_pass(cx);
+    window.fill("snippet name", "other", cx);
+    window.click("snippet first", cx);
+    window.until_seen("unsaved snippet", cx);
+    assert!(window.sees("snippet name", cx));
+    window.click("go on editing", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("unsaved snippet", cx) && window.sees("snippet name", cx));
+    window.presses("escape", cx);
+    window.let_time_pass(cx);
+    assert!(window.is_open(cx) && window.sees("unsaved snippet", cx));
+    window.click("save first", cx);
+    window.until("the end", cx, |cx| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        !window.is_open(cx)
+    });
+    window.until("it on the disk", cx, |_| {
+        let all = store(&before).read().unwrap();
+        all.all().iter().any(|one| one.name == "other")
+    });
+    window.show(cx);
+    window.click("new snippet", cx);
+    window.let_time_pass(cx);
+    window.fill("snippet name", "third", cx);
+    window.click("snippet first", cx);
+    window.until_seen("unsaved snippet", cx);
+    window.click("throw away", cx);
+    window.let_time_pass(cx);
+    assert!(window.sees("run snippet", cx));
+}

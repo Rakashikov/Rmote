@@ -21,6 +21,9 @@ pub const HOSTS: &str = "Hosts";
 /// The key context of the files of a server.
 pub const FILES: &str = "Files";
 
+/// The key context of the lists in the statistics.
+pub const STATISTICS: &str = "Statistics";
+
 /// The key context of the bar with their folder.
 pub const FILE_PATH: &str = "FilePath";
 
@@ -62,6 +65,15 @@ actions!(
         ShowPalette,
         ShowPasswords,
         ShowSettings,
+        LineUp,
+        LineDown,
+        LinePageUp,
+        LinePageDown,
+        LineFirst,
+        LineLast,
+        LineOpen,
+        LineEnd,
+        LineLeave,
         HostUp,
         HostDown,
         HostFold,
@@ -191,6 +203,22 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("left", HostFold, hosts),
         KeyBinding::new("right", HostUnfold, hosts),
         KeyBinding::new("escape", HostLeave, hosts),
+    ]);
+    let lines = Some(STATISTICS);
+    let seeking = Some("Statistics > Input");
+    cx.bind_keys([
+        KeyBinding::new("up", LineUp, lines),
+        KeyBinding::new("down", LineDown, lines),
+        KeyBinding::new("pageup", LinePageUp, lines),
+        KeyBinding::new("pagedown", LinePageDown, lines),
+        KeyBinding::new("home", LineFirst, lines),
+        KeyBinding::new("end", LineLast, lines),
+        KeyBinding::new("enter", LineOpen, lines),
+        KeyBinding::new("delete", LineEnd, lines),
+        KeyBinding::new("escape", LineLeave, lines),
+        KeyBinding::new("up", LineUp, seeking),
+        KeyBinding::new("down", LineDown, seeking),
+        KeyBinding::new("escape", LineLeave, seeking),
     ]);
     let files = Some(FILES);
     cx.bind_keys([

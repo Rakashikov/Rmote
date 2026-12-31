@@ -30,6 +30,11 @@ struct Talk {
 }
 
 fn connect(server: &Server) -> Talk {
+    connect_patiently(server, Duration::from_millis(100))
+}
+
+/// `alive`: how long the server may be silent before it is asked whether it is still there.
+fn connect_patiently(server: &Server, alive: Duration) -> Talk {
     let folder = tempfile::tempdir().unwrap();
     let known_hosts = KnownHosts::new(folder.path().join("known_hosts"));
     known_hosts
@@ -41,7 +46,7 @@ fn connect(server: &Server) -> Talk {
         agent: Agent::None,
         times: Times {
             connect: Duration::from_secs(5),
-            alive: Duration::from_millis(100),
+            alive,
             files: Duration::from_secs(30),
             again: vec![Duration::from_millis(100)],
         },
@@ -434,6 +439,34 @@ fn switching_off_frees_the_port() {
     };
     talk.opens(&other);
     talks(go(here));
+}
+
+#[test]
+fn a_port_that_was_just_opening_is_closed_again() {
+    let server = Server::start(Rules::default());
+    let talk = connect_patiently(&server, PATIENCE);
+    server.rule(|rules| rules.opens_after = Duration::from_millis(500));
+    let there = free();
+    let one = tunnel(Course::Remote, echo(), there);
+    talk.session.tunnels().set(vec![one.clone()]);
+    talk.until(|state| *state == TunnelState::Waits);
+    let start = Instant::now();
+    while server.ways().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "nobody has asked");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The user changes their mind before the server has said anything.
+    talk.session.tunnels().set(vec![Tunnel {
+        is_on: false,
+        ..one
+    }]);
+    talk.until(|state| *state == TunnelState::Off);
+    thread::sleep(Duration::from_millis(700));
+    assert!(
+        TcpStream::connect((Ipv4Addr::LOCALHOST, there)).is_err(),
+        "{:?}",
+        server.ways()
+    );
 }
 
 #[test]

@@ -482,21 +482,23 @@ impl Way {
                 open = None;
                 let mut again = None;
                 if let Some(server) = server {
+                    // It may open the port after nobody waits for it any more.
+                    open = Some(server.clone());
                     let asked = server.tcpip_forward(address, port);
                     match timeout(self.shared.wait, asked).await {
                         Ok(Ok(_)) => {
-                            open = Some(server);
                             self.fails(None);
                             self.is_ready(true);
                         }
                         Ok(Err(russh::Error::RequestDenied)) => {
+                            open = None;
                             self.fails(Some(Obstacle::Forbidden(self.tunnel.there.port)));
                             // Our own lost connection may have it, until the server sees that.
                             again = Some(rest);
                             rest = (rest * 2).min(LONGEST);
                         }
                         // The connection is lost, and the next one is asked again.
-                        Ok(Err(_)) => {}
+                        Ok(Err(_)) => open = None,
                         Err(_) => {
                             let why = "The server did not answer in time".to_owned();
                             self.fails(Some(Obstacle::Other(why)));

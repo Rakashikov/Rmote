@@ -345,6 +345,10 @@ impl Workspace {
                     motion::touch(cx);
                 }
             }),
+            // A small window at the bottom of the screen asks no server how it works.
+            cx.observe_window_visibility(window, |this, _, window, cx| {
+                this.follow_statistics(window, cx);
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, wish, window, cx| {
                 this.fulfil(wish, window, cx);
             }),
@@ -488,6 +492,14 @@ impl Workspace {
         is_asleep: bool,
         cx: &mut Context<Self>,
     ) -> Option<(Source, Option<u64>)> {
+        // Tabs of one server share a connection, as they did before.
+        if is_asleep {
+            let mut panes = self.panes();
+            let there = panes.find(|pane| pane.local.is_none() && self.place_of(pane, cx) == tab);
+            if let Some(connection) = there.and_then(|pane| pane.connection(cx)) {
+                return Some((Source::Server(connection.clone()), None));
+            }
+        }
         let (address, host) = match tab {
             TabPlace::Shell(program) => return Some((Source::Program(program), None)),
             TabPlace::Host(id) => {
@@ -1919,7 +1931,14 @@ impl Workspace {
             }
             _ => self.is_ended(end, pane, cx),
         });
+        // Panes on one connection show the same files.
+        let mut counted = Vec::new();
         ended.fold(AtStake::default(), |all, pane| {
+            let files = pane.files.as_ref().map(Entity::entity_id);
+            if files.is_some_and(|files| counted.contains(&files)) {
+                return all;
+            }
+            counted.extend(files);
             let one = AtStake::of(pane, cx);
             AtStake {
                 open: all.open + one.open,
@@ -2076,7 +2095,7 @@ impl Workspace {
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = self.tabs.get(ix).map(|tab| self.whole_place_of(tab, cx));
         for pane in self.tabs.remove(ix).panes {
-            keeping::end_session(&pane, cx);
+            keeping::end_session(&pane, window, cx);
         }
         self.follow_together(window, cx);
         if let Some(closed) = closed {

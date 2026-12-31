@@ -60,6 +60,8 @@ pub struct Rules {
     pub scripts: Vec<(&'static str, &'static str)>,
     /// So many channels at once, and no more.
     pub most_sessions: usize,
+    /// So long it takes to open a port.
+    pub opens_after: Duration,
     /// What it says when RMote asks for its shell. Then it can mark its commands as well.
     pub shell: Option<&'static str>,
     /// What the unseen shell answers, a letter for the kind before each. Without it there is no bash.
@@ -121,6 +123,7 @@ impl Default for Rules {
             pulse: None,
             scripts: Vec::new(),
             most_sessions: usize::MAX,
+            opens_after: Duration::ZERO,
             shell: None,
             completes: None,
             helper_thinks: Duration::ZERO,
@@ -737,6 +740,8 @@ impl server::Handler for Guest {
             .unwrap()
             .push(format!("open {address}:{port}"));
         let number = u16::try_from(*port).unwrap();
+        let pause = self.shared.rules.lock().unwrap().opens_after;
+        tokio::time::sleep(pause).await;
         if !self.rules.tunnels {
             return Ok(false);
         }

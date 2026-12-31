@@ -172,7 +172,7 @@ fn cells(one: &Program) -> [String; 8] {
 
 impl StatisticsWindow {
     /// The chosen one, while it is there.
-    fn chosen<'a>(&self, cx: &'a App) -> Option<&'a Program> {
+    pub(super) fn chosen<'a>(&self, cx: &'a App) -> Option<&'a Program> {
         let (pid, started) = self.chosen?;
         let all = &self.known(cx).programs()?.all;
         all.iter()
@@ -209,7 +209,7 @@ impl StatisticsWindow {
     }
 
     /// The programs that fit, and where they stand among all.
-    fn list(&mut self, cx: &App) -> Option<(Rc<Programs>, Rc<Vec<usize>>)> {
+    pub(super) fn list(&mut self, cx: &App) -> Option<(Rc<Programs>, Rc<Vec<usize>>)> {
         let statistics = self.known(cx);
         let programs = statistics.programs()?;
         let me = statistics.rooms().and_then(|rooms| rooms.me.as_deref());
@@ -252,11 +252,7 @@ impl StatisticsWindow {
             Some(Row {
                 is_chosen: chosen == Some(key),
                 click: Some(Rc::new(move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        this.chosen = Some(key);
-                        this.notice = None;
-                        cx.notify();
-                    });
+                    view.update(cx, |this, cx| this.choose(key, cx));
                 })),
                 menu: Some(menus::of_program(&view_of_menu, one)),
                 ..Row::new(format!("process {}", one.pid), cells(one))
@@ -307,7 +303,11 @@ impl StatisticsWindow {
         let statistics = self.known(cx);
         let quiet = |text: SharedString| {
             div()
-                .id("about process")
+                .id(if self.notice.is_some() {
+                    "process notice"
+                } else {
+                    "about process"
+                })
                 .test_support()
                 .flex_1()
                 .min_w_0()
@@ -487,7 +487,7 @@ impl StatisticsWindow {
                 format!("The server did not answer. {name} may still run.")
             }
         };
-        self.notice = Some(notice.into());
+        self.tell(notice, matches!(ended, Ended::Told | Ended::Gone), cx);
         self.statistics.update(cx, |this, cx| this.look_now(cx));
         cx.notify();
     }

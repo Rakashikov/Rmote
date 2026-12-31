@@ -1376,6 +1376,21 @@ async fn a_tab_with_an_open_file_asks_before_it_closes(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+async fn two_panes_do_not_count_an_open_file_twice(cx: &mut TestAppContext) {
+    let (_before, window, _) = edited(&home(), cx).await;
+    window.in_window(cx, |window, cx| {
+        window.dispatch_action(Box::new(rmote::actions::SplitRight), cx);
+    });
+    window.shells(2, cx);
+    window.in_window(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
+    window.until_seen("still open", cx);
+    let says = |label: &str, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| window.try_find_by_label(label).is_some())
+    };
+    assert!(says("1 file is open in a program here", cx));
+}
+
+#[gpui_kit::test]
 async fn what_was_not_sent_is_not_thrown_away_by_one_click(cx: &mut TestAppContext) {
     let tree = home();
     let (_before, window, file) = edited(&tree, cx).await;

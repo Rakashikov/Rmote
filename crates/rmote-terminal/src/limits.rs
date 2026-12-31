@@ -103,7 +103,7 @@ impl<T: EventListener> Handler for Limited<'_, T> {
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
         if mode == OTHER_SCREEN && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            self.blocks.mark(self.term);
+            self.blocks.mark(self.term, None);
         }
         self.term.set_private_mode(mode);
     }

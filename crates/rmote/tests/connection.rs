@@ -328,6 +328,10 @@ async fn a_password_after_a_loss_waits_for_a_click(cx: &mut TestAppContext) {
     window.keys("enter", cx);
     window.prompt(cx);
     window.let_time_pass(cx);
+    // The one that was typed is not right any more.
+    window
+        .server
+        .rule(|rules| rules.password = Some("new".to_owned()));
     window.server.hang_up();
     window.until_seen("sign in", cx);
     assert!(!window.sees("password", cx));
@@ -338,7 +342,7 @@ async fn a_password_after_a_loss_waits_for_a_click(cx: &mut TestAppContext) {
     assert!(!window.sees("password", cx));
     window.click("sign in", cx);
     window.until_seen("password", cx);
-    window.types("right", cx);
+    window.types("new", cx);
     window.keys("enter", cx);
     window.prompt(cx);
     window.command("echo here", cx);

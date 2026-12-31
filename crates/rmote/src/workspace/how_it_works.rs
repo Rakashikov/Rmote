@@ -69,7 +69,7 @@ impl Workspace {
             .filter_map(|tab| Some(tab.connection(cx)?.entity_id()))
             .collect();
         self.works.bars.retain(|id, _| held.contains(id));
-        let is_wanted = settings::get(cx).shows_statistics;
+        let is_wanted = settings::get(cx).shows_statistics && window.visibility().is_visible();
         let shown = self.server_in_sight(cx).filter(|_| is_wanted);
         if let Some(connection) = &shown {
             self.bar_of(connection, window, cx);

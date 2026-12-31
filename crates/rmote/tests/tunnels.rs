@@ -273,3 +273,32 @@ async fn wrong_ports_are_named(cx: &mut TestAppContext) {
     assert!(window.sees("wrong tunnel", cx), "the same port twice");
     assert_eq!(window.kept(&host, cx).len(), 1);
 }
+
+#[gpui_kit::test]
+async fn two_tabs_of_a_server_share_them_after_a_restart(cx: &mut TestAppContext) {
+    let (before, _host, window) = open(cx).await;
+    window.shows(cx);
+    let (here, there) = (free(), service());
+    window.adds(here, there, cx);
+    window.works(1, cx);
+    window.click("start tunnels", cx);
+    window.keys("escape", cx);
+    window.let_time_pass(cx);
+    window.keys("ctrl-shift-d", cx);
+    window.until("both tabs", cx, |cx| window.count(cx) == 2);
+    window.let_time_pass(cx);
+    window.in_window(cx, |window, _| window.remove_window());
+    drop(window);
+    cx.update(|_| {});
+    cx.run_until_parked();
+    let window = before.open(cx).await;
+    window.until_seen("not connected", cx);
+    window.click("again", cx);
+    window.works(1, cx);
+    // The other one is connected as well, by the same connection.
+    window.keys("ctrl-tab", cx);
+    window.let_time_pass(cx);
+    assert!(!window.sees("not connected", cx));
+    window.works(1, cx);
+    assert_eq!(says(here), "hello");
+}

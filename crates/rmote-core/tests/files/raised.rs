@@ -238,7 +238,6 @@ fn the_queue_goes_as_root_also_after_a_loss() {
     until("a refusal", is_refused);
     drop(files.clone());
     guest.server.hang_up();
-    guest.signs_in_again();
     guest.works();
     let third = tempfile::tempdir().unwrap();
     queue.download(from, third.path(), files.raised());

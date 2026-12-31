@@ -342,7 +342,6 @@ fn without_encryption_somebody_has_to_agree() {
     server.go_down(true);
     talk.until("a loss", |status| matches!(status, Status::Lost { .. }));
     server.go_down(false);
-    talk.password();
     talk.works();
     // But for the next one.
     assert_eq!(client.connect().question(), open);
@@ -465,7 +464,6 @@ fn a_lost_connection_comes_back() {
     talk.until("a loss", |status| matches!(status, Status::Lost { .. }));
     std::thread::sleep(ms(150));
     server.go_down(false);
-    talk.password();
     talk.works();
     assert_eq!(block_on(talk.files().home()), Ok(path("/home/me")));
 }

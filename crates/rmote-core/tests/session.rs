@@ -1079,7 +1079,7 @@ fn not_now_asks_again_next_time_and_not_after_a_loss() {
     talk.offer().answer(Keep::NotNow).unwrap();
     server.hang_up();
     talk.lost();
-    talk.password();
+    talk.works();
     talk.offers_nothing();
     let mut talk = client.connect();
     talk.password();
@@ -1408,13 +1408,38 @@ fn the_pauses_grow_and_then_stay() {
 }
 
 #[test]
-fn a_password_is_asked_for_again_after_a_loss() {
+fn a_typed_password_lasts_as_long_as_the_connection_comes_back() {
     let server = Server::start(Rules::default());
     let mut talk = Client::friend_of(&server).connect();
     talk.password();
     server.hang_up();
     talk.lost();
+    talk.works();
+    // Also when the user is faster.
+    server.hang_up();
+    talk.lost();
+    talk.session.reconnect();
+    talk.works();
+    // Whoever has closed it may be somebody else afterwards.
+    talk.session.close();
+    talk.until("the end", |status| *status == Status::Closed);
+    talk.session.reconnect();
     assert_eq!(talk.question(), password(false));
+}
+
+#[test]
+fn a_password_that_is_not_right_any_more_is_asked_for_again() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    server.rule(|rules| rules.password = Some("new".to_owned()));
+    server.hang_up();
+    talk.lost();
+    let question = talk.question();
+    assert!(
+        matches!(question, Question::Password { was_kept: true, .. }),
+        "{question:?}"
+    );
     let connections = server.connections();
     assert_eq!(talk.within(ms(600)), None);
     assert_eq!(server.connections(), connections);

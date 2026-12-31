@@ -418,7 +418,7 @@ impl Workspace {
         };
         tab.active = 0;
         let pane = tab.panes.remove(gone);
-        end_session(&pane, cx);
+        end_session(&pane, window, cx);
         tab.active = next.and_then(|id| tab.index(id)).unwrap_or_default();
         tab.is_whole = false;
         self.follow_together(window, cx);

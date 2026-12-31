@@ -48,13 +48,24 @@ enum Question {
     Delete,
 }
 
+/// Where the user wants to go from a form that is not saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Close,
+    Row(usize),
+    New,
+}
+
 enum Page {
     Fill,
     Ask(Question),
-    Edit(Form),
+    Edit(Box<Form>),
 }
 
 struct Form {
+    /// As it was.
+    before: Snippet,
+    leaving: Option<Leave>,
     /// 0 for a new one.
     id: u64,
     name: Entity<InputState>,
@@ -121,6 +132,10 @@ impl Workspace {
                 .p_0()
                 // Enter goes on to the next field.
                 .on_ok(|_, _, _| false)
+                .on_cancel({
+                    let inside = inside.clone();
+                    move |_, _, cx| inside.update(cx, |this, cx| this.may_go(Leave::Close, cx))
+                })
                 .child(inside.clone())
         });
         shown.update(cx, |this, cx| match command {
@@ -352,7 +367,9 @@ impl SnippetsWindow {
         window.defer(cx, move |window, cx| {
             first.update(cx, |name, cx| name.focus(window, cx));
         });
-        self.page = Page::Edit(Form {
+        self.page = Page::Edit(Box::new(Form {
+            before: snippet.clone(),
+            leaving: None,
             id: snippet.id,
             name,
             command,
@@ -360,28 +377,68 @@ impl SnippetsWindow {
             place: snippet.place.clone(),
             asks: snippet.asks,
             _subscriptions: subscriptions,
-        });
+        }));
         cx.notify();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `false` when something would be lost. Then the form asks.
+    fn may_go(&mut self, to: Leave, cx: &mut Context<Self>) -> bool {
+        let Page::Edit(form) = &mut self.page else {
+            return true;
+        };
+        let before = Snippet {
+            name: form.before.name.trim().to_owned(),
+            command: form.before.command.trim().to_owned(),
+            note: form.before.note.trim().to_owned(),
+            ..form.before.clone()
+        };
+        if form.written(cx) == before {
+            return true;
+        }
+        // Escape once more goes back to it.
+        form.leaving = (form.leaving != Some(to)).then_some(to);
+        cx.notify();
+        false
+    }
+
+    /// The question about the form is answered.
+    fn go(&mut self, saves: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Edit(form) = &mut self.page else {
+            return;
+        };
+        let Some(to) = form.leaving.take() else {
+            return;
+        };
+        // Saving sorts the list anew.
+        let aim = match to {
+            Leave::Row(ix) => self.found.get(ix).map(|one| one.id),
+            _ => None,
+        };
+        if saves && !self.save(window, cx) {
+            return;
+        }
+        match to {
+            Leave::Close => window.close_dialog(cx),
+            Leave::New => self.edit(&Snippet::default(), window, cx),
+            Leave::Row(_) => {
+                self.back(window, cx);
+                let ix = self.found.iter().position(|one| Some(one.id) == aim);
+                self.choose(ix.unwrap_or(self.chosen), window, cx);
+            }
+        }
+    }
+
+    /// `false` when something is missing.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Page::Edit(form) = &self.page else {
-            return;
+            return false;
         };
-        let snippet = Snippet {
-            id: if form.id == 0 {
-                Snippet::new_id()
-            } else {
-                form.id
-            },
-            name: form.name.read(cx).value().trim().to_owned(),
-            command: form.command.read(cx).value().trim().to_owned(),
-            note: form.note.read(cx).value().trim().to_owned(),
-            place: form.place.clone(),
-            asks: form.asks,
-        };
+        let mut snippet = form.written(cx);
+        if snippet.id == 0 {
+            snippet.id = Snippet::new_id();
+        }
         if snippet.name.is_empty() || snippet.command.is_empty() {
-            return;
+            return false;
         }
         let id = snippet.id;
         snippets::change(cx, move |all| {
@@ -398,6 +455,7 @@ impl SnippetsWindow {
             self.look(window, cx);
         }
         self.choose(find(self).unwrap_or_default(), window, cx);
+        true
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -534,8 +592,10 @@ impl SnippetsWindow {
                     .child(place)
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.page = Page::Fill;
-                this.choose(ix, window, cx);
+                if this.may_go(Leave::Row(ix), cx) {
+                    this.page = Page::Fill;
+                    this.choose(ix, window, cx);
+                }
             }))
             .into_any_element()
     }
@@ -603,7 +663,9 @@ impl SnippetsWindow {
                             .icon(IconName::Plus)
                             .label("New snippet")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.edit(&Snippet::default(), window, cx);
+                                if this.may_go(Leave::New, cx) {
+                                    this.edit(&Snippet::default(), window, cx);
+                                }
                             })),
                     )
                     .child(div().flex_1())
@@ -927,7 +989,43 @@ impl SnippetsWindow {
                 ),
             )
             .child(div().flex_1())
-            .child(
+            .child(if form.leaving.is_some() {
+                h_flex()
+                    .id("unsaved snippet")
+                    .test_support()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(colors.warning)
+                            .child("Not saved yet"),
+                    )
+                    .child(
+                        controls::action("throw away")
+                            .danger()
+                            .label("Discard")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.go(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        controls::action("go on editing")
+                            .label("Keep editing")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Page::Edit(form) = &mut this.page {
+                                    form.leaving = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        controls::main_action("save first")
+                            .label("Save")
+                            .disabled(!is_whole)
+                            .on_click(cx.listener(|this, _, window, cx| this.go(true, window, cx))),
+                    )
+                    .into_any_element()
+            } else {
                 h_flex()
                     .gap_2()
                     .justify_end()
@@ -940,10 +1038,26 @@ impl SnippetsWindow {
                         controls::main_action("save snippet")
                             .label("Save")
                             .disabled(!is_whole)
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    ),
-            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
             .into_any_element()
+    }
+}
+
+impl Form {
+    fn written(&self, cx: &App) -> Snippet {
+        Snippet {
+            id: self.id,
+            name: self.name.read(cx).value().trim().to_owned(),
+            command: self.command.read(cx).value().trim().to_owned(),
+            note: self.note.read(cx).value().trim().to_owned(),
+            place: self.place.clone(),
+            asks: self.asks,
+        }
     }
 }
 

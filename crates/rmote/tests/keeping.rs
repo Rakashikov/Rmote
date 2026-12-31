@@ -452,3 +452,22 @@ async fn one_that_tmux_let_go_of_comes_back_by_itself(cx: &mut TestAppContext) {
     assert!(text.ends_with("first\n$ one\n$"), "{text}");
     assert_eq!(window.name(), name);
 }
+
+#[gpui_kit::test]
+async fn one_that_does_not_end_is_told(cx: &mut TestAppContext) {
+    let (_before, host, window) = open(true, cx).await;
+    // One tab more, so that the window stays as it is.
+    window.closes(cx);
+    window.click("leave session", cx);
+    window.let_time_pass(cx);
+    window.connect_to(&host, cx);
+    window.until_seen("sessions waiting", cx);
+    window.server.tmux(|tmux| tmux.is_stubborn = true);
+    let notes =
+        |cx: &mut TestAppContext| window.in_window(cx, |window, cx| window.notifications(cx).len());
+    let before = notes(cx);
+    window.click(("trash waiting", 0_usize), cx);
+    window.click(("end waiting", 0_usize), cx);
+    window.until("the news", cx, |cx| notes(cx) == before + 1);
+    assert!(!window.names().is_empty());
+}

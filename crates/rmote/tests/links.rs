@@ -374,3 +374,16 @@ async fn a_file_opens_from_the_menu(cx: &mut TestAppContext) {
     window.click_label("Edit (line 12)", cx);
     window.until("the editor", cx, |_| !window.opened.borrow().is_empty());
 }
+
+#[gpui_kit::test]
+async fn the_menu_listens_to_the_keyboard(cx: &mut TestAppContext) {
+    let window = printed("~/notes.txt", &tree(), cx).await;
+    window.hover((0, 5), cx);
+    window.until_link(cx);
+    window.mouse((0, 5), CONTROL, &[MouseButton::Right], cx);
+    window.let_time_pass(cx);
+    window.keys("down", cx);
+    window.keys("enter", cx);
+    window.until_panel("/home/me", &["notes.txt"], cx);
+    assert_eq!(window.text_of(0, cx), "~/notes.txt\n$", "nothing was typed");
+}

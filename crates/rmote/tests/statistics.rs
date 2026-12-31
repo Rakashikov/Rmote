@@ -11,7 +11,7 @@ mod window;
 
 use std::time::Duration;
 
-use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{Entity, TestAppContext, WindowVisibility, test::TestWindowExt as _};
 use rmote::{
     settings::{self, Kind, Part},
     statistics::{Page, Sight, Statistics},
@@ -580,4 +580,92 @@ async fn a_disk_opens_in_the_files(cx: &mut TestAppContext) {
     works.window.right_click("disk /data", cx);
     works.window.click_label("Open in Files", cx);
     window.until_seen("file backup.tar", cx);
+}
+
+#[gpui_kit::test]
+async fn a_window_that_nobody_sees_asks_nothing(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    cx.simulate_window_visibility_change(window.window, WindowVisibility::Hidden);
+    window.until("the end", cx, |_| before.server.pulses()[1] == 0);
+    cx.simulate_window_visibility_change(window.window, WindowVisibility::Visible);
+    window.until("the pulse", cx, |_| before.server.pulses()[1] == 1);
+    // The other window has eyes of its own.
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    cx.update(|cx| settings::change(cx, |choices| choices.shows_statistics = false));
+    window.let_time_pass(cx);
+    assert_eq!(before.server.pulses()[1], 1);
+    cx.simulate_window_visibility_change(works.window.window, WindowVisibility::Hidden);
+    window.until("the end", cx, |_| before.server.pulses()[1] == 0);
+    cx.simulate_window_visibility_change(works.window.window, WindowVisibility::Visible);
+    window.until("the pulse", cx, |_| before.server.pulses()[1] == 1);
+}
+
+#[gpui_kit::test]
+async fn the_lists_listen_to_the_keyboard(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Processes", cx);
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    works.window.in_window(cx, |_, _| {});
+    // From the field for the search as well.
+    works.window.click("search statistics", cx);
+    works.window.presses("down", cx);
+    works.window.until_seen("end process", cx);
+    works.window.presses("escape", cx);
+    works.window.in_window(cx, |_, _| {});
+    assert!(!works.window.sees("end process", cx));
+    works.window.click("process count", cx);
+    works.window.presses("end", cx);
+    works.window.presses("delete", cx);
+    works.window.until_seen("leave process", cx);
+    works.window.presses("escape", cx);
+    works.window.let_time_pass(cx);
+    // So do services, and what can be done with one stands below.
+    works.window.click("Services", cx);
+    works.window.until_seen("service cron", cx);
+    assert!(!works.window.sees("stop chosen", cx));
+    works.window.presses("down", cx);
+    // Whatever has failed comes first.
+    works.window.until_seen("start chosen", cx);
+    works.window.presses("down", cx);
+    works.window.until_seen("stop chosen", cx);
+    works.window.presses("home", cx);
+    works.window.until_seen("start chosen", cx);
+    works.window.presses("end", cx);
+    works.window.presses("delete", cx);
+    works.window.until_seen("act on it", cx);
+    works.window.presses("escape", cx);
+    works.window.let_time_pass(cx);
+    works.window.presses("enter", cx);
+    works.window.until_seen("log", cx);
+    assert!(
+        !before
+            .server
+            .scripts()
+            .iter()
+            .any(|one| one.contains(" stop "))
+    );
+}
+
+#[gpui_kit::test]
+async fn what_was_done_is_not_told_forever(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(beat), cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Processes", cx);
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    works.window.click("process 7", cx);
+    works.window.click("end process", cx);
+    works.window.let_time_pass(cx);
+    works.window.click("term process", cx);
+    works.window.until_seen("process notice", cx);
+    works.window.until("silence", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        works.window.in_window(cx, |_, _| {});
+        !works.window.sees("process notice", cx)
+    });
+    assert!(works.window.sees("about process", cx));
 }

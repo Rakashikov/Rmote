@@ -69,6 +69,8 @@ pub(crate) struct Secrets {
     /// Those that did not work. They are not used again: servers lock an account after a few wrong
     /// ones.
     wrong: Vec<(Entry, Secret)>,
+    /// Typed, and right. They are known as long as the connection comes back by itself.
+    held: Vec<(Entry, Secret)>,
     /// How often one from the vault was sent since the last success.
     sent: usize,
     /// In use now, but nobody knows whether it is right.
@@ -98,6 +100,7 @@ impl Secrets {
             vault,
             offers,
             wrong: Vec::new(),
+            held: Vec::new(),
             sent: 0,
             open: None,
             right: Vec::new(),
@@ -108,19 +111,24 @@ impl Secrets {
 
     /// `goes_out`: the server will see it, and count wrong ones.
     pub(crate) async fn kept(&mut self, entry: &Entry, goes_out: bool) -> Kept {
-        let (vault, wanted) = (self.vault.clone(), entry.clone());
-        let looking = aside(move || {
-            Ok(match vault.get(&wanted) {
-                Ok(Some(secret)) => Kept::Yes(secret),
-                Err(VaultError::Locked) => Kept::Locked,
-                // Without the vault there is simply a question.
-                Ok(None) | Err(_) => Kept::No,
-            })
-        });
-        let secret = match looking.await.unwrap_or(Kept::No) {
-            Kept::Yes(secret) => secret,
-            Kept::Locked if !self.stays_locked => return Kept::Locked,
-            _ => return Kept::No,
+        let held = self.held.iter().find(|(one, _)| one == entry);
+        let secret = if let Some((_, secret)) = held {
+            secret.clone()
+        } else {
+            let (vault, wanted) = (self.vault.clone(), entry.clone());
+            let looking = aside(move || {
+                Ok(match vault.get(&wanted) {
+                    Ok(Some(secret)) => Kept::Yes(secret),
+                    Err(VaultError::Locked) => Kept::Locked,
+                    // Without the vault there is simply a question.
+                    Ok(None) | Err(_) => Kept::No,
+                })
+            });
+            match looking.await.unwrap_or(Kept::No) {
+                Kept::Yes(secret) => secret,
+                Kept::Locked if !self.stays_locked => return Kept::Locked,
+                _ => return Kept::No,
+            }
         };
         // Somebody may have changed it meanwhile. Then it gets its chance.
         if is_in(&self.wrong, entry, &secret) {
@@ -128,6 +136,7 @@ impl Secrets {
         }
         if goes_out {
             if self.sent >= TRIES {
+                self.held.retain(|(one, _)| one != entry);
                 self.wrong.push((entry.clone(), secret));
                 return Kept::No;
             }
@@ -168,6 +177,7 @@ impl Secrets {
         if let Some(used) = self.open.take()
             && !used.is_typed
         {
+            self.held.retain(|(one, _)| *one != used.entry);
             self.wrong.push((used.entry, used.secret));
         }
     }
@@ -181,6 +191,7 @@ impl Secrets {
     /// The user begins anew, and may think otherwise about the vault.
     pub(crate) fn begin_anew(&mut self) {
         self.stays_locked = false;
+        self.held.clear();
     }
 
     /// The user is in. Secrets are only worth remembering now.
@@ -191,6 +202,8 @@ impl Secrets {
         for used in typed.filter(|used| used.is_typed && !used.secret.text().is_empty()) {
             let Used { entry, secret, .. } = used;
             let is_newer = self.is_wrong(&entry);
+            self.held.retain(|(one, _)| *one != entry);
+            self.held.push((entry.clone(), secret.clone()));
             let (vault, wanted, kept) = (self.vault.clone(), entry.clone(), secret.clone());
             let done = aside(move || {
                 let policy = vault.rules().map(|list| list.policy_for(&wanted));

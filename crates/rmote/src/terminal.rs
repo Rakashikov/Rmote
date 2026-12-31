@@ -938,7 +938,7 @@ async fn greet(
     facts.health = looking.await;
     let _ = this.update(cx, |this, _| {
         let words = greeting(&facts, this.size());
-        this.screen.lock().feed(&words);
+        this.screen.lock().feed_frame(&words);
     });
     facts.health.as_ref().map(Health::seen)
 }

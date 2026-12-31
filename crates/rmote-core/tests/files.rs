@@ -93,7 +93,7 @@ impl Guest {
             status,
             _folder: folder,
         };
-        guest.signs_in_again();
+        guest.signs_in();
         guest.works();
         guest
     }
@@ -111,8 +111,7 @@ impl Guest {
         });
     }
 
-    /// As soon as the loss shows.
-    fn signs_in_again(&self) {
+    fn signs_in(&self) {
         until("a question", || {
             matches!(self.status.try_recv(), Ok(Status::Asks { .. }))
         });
@@ -1054,7 +1053,7 @@ fn a_connection_that_falls_silent_only_delays() {
         |queue| matches!(queue[0].state, State::Runs { done, .. } if done > 1_000_000),
     );
     mover.guest.server.fall_silent();
-    mover.guest.signs_in_again();
+    mover.guest.works();
     assert_eq!(mover.done(), [0]);
     assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);
 }
@@ -1076,7 +1075,7 @@ fn an_answer_outlives_a_loss() {
         |queue| matches!(queue[0].state, State::Runs { done, .. } if done > 1_000_000),
     );
     mover.guest.server.hang_up();
-    mover.guest.signs_in_again();
+    mover.guest.works();
     let end = mover.queue("the end or a question", |queue| {
         queue[0].state.is_over() || asks(&queue[0])
     });
@@ -1118,7 +1117,7 @@ fn a_lost_connection_only_delays() {
     mover.guest.server.hang_up();
     let waits = |one: &Transfer| one.state == State::Waits;
     mover.queue("the wait", |queue| queue.iter().all(waits));
-    mover.guest.signs_in_again();
+    mover.guest.works();
     assert_eq!(mover.done(), [0, 0]);
     assert!(tree.read("/home/me/up") == Some(bytes.clone()));
     assert!(fs::read(mover.here.path().join("down")).unwrap() == bytes);

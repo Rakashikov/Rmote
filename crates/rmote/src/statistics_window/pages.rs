@@ -1,5 +1,7 @@
 //! The pages, except the one of the processes.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, TestSupportExt as _,
@@ -15,7 +17,8 @@ use rmote_core::{
 };
 
 use super::{
-    StatisticsWindow, menus,
+    StatisticsWindow,
+    menus::{self, Subject},
     tables::{
         Column, Row,
         Width::{Number, Rest, Word},
@@ -31,6 +34,11 @@ use crate::{
 };
 
 const LOOKING: &str = "Looking…";
+
+fn fits(one: &Service, sought: &str) -> bool {
+    let words = format!("{} {} {}", one.name, one.about, one.state);
+    words.to_lowercase().contains(sought)
+}
 
 fn count(number: f64) -> String {
     if number >= 10_000. {
@@ -713,6 +721,39 @@ impl StatisticsWindow {
             .child(Input::new(&self.search).aria_label("Search"))
     }
 
+    pub(super) fn services(&self, cx: &App) -> Vec<Subject> {
+        let sought = self.sought(cx);
+        let services = self.known(cx).services.known();
+        let all = services.iter().flat_map(|services| &services.all);
+        all.filter(|one| fits(one, &sought))
+            .map(Subject::service)
+            .collect()
+    }
+
+    pub(super) fn containers(&self, cx: &App) -> Vec<Subject> {
+        match self.known(cx).containers.known() {
+            Some(Containers::All(tool, all)) => {
+                let all = all.iter();
+                all.map(|one| Subject::container(tool, one)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn row_of(&self, subject: &Subject, view: &gpui_kit::Entity<Self>) -> Row {
+        let (view, name) = (view.clone(), subject.name.clone());
+        Row {
+            is_chosen: self.picked.as_ref() == Some(&name),
+            click: Some(Rc::new(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.picked = Some(name.clone());
+                    cx.notify();
+                });
+            })),
+            ..Row::default()
+        }
+    }
+
     pub(super) fn render_services(&self, cx: &Context<Self>) -> AnyElement {
         const COLUMNS: [Column; 5] = [
             column("Service", Word),
@@ -729,42 +770,42 @@ impl StatisticsWindow {
             return nothing("no services", text, cx);
         };
         let sought = self.sought(cx);
-        let fits = |one: &&Service| {
-            let words = format!("{} {} {}", one.name, one.about, one.state);
-            words.to_lowercase().contains(&sought)
-        };
         let view = cx.entity();
-        let rows = services.all.iter().filter(fits).map(|one| {
-            let color = match (&*one.state, &*one.detail) {
-                ("failed", _) => colors.danger,
-                ("active", "running") => colors.success,
-                ("activating" | "deactivating" | "reloading", _) => colors.warning,
-                _ => colors.muted_foreground.opacity(0.5),
-            };
-            let state = match one.restarts {
-                0 if one.state == one.detail => one.state.clone(),
-                0 => format!("{}, {}", one.state, one.detail),
-                times => format!("{}, restarted {times}x", one.detail),
-            };
-            Row {
-                dot: Some(color),
-                menu: Some(menus::of_service(&view, one)),
-                ..Row::new(
-                    format!("service {}", one.name),
-                    [
-                        one.name.clone(),
-                        one.about.clone(),
-                        state,
-                        match one.starts_itself {
-                            Some(true) => "starts".to_owned(),
-                            Some(false) => "does not start".to_owned(),
-                            None => String::new(),
-                        },
-                        one.memory.map(bytes).unwrap_or_default(),
-                    ],
-                )
-            }
-        });
+        let rows = services
+            .all
+            .iter()
+            .filter(|one| fits(one, &sought))
+            .map(|one| {
+                let color = match (&*one.state, &*one.detail) {
+                    ("failed", _) => colors.danger,
+                    ("active", "running") => colors.success,
+                    ("activating" | "deactivating" | "reloading", _) => colors.warning,
+                    _ => colors.muted_foreground.opacity(0.5),
+                };
+                let state = match one.restarts {
+                    0 if one.state == one.detail => one.state.clone(),
+                    0 => format!("{}, {}", one.state, one.detail),
+                    times => format!("{}, restarted {times}x", one.detail),
+                };
+                let cells = [
+                    one.name.clone(),
+                    one.about.clone(),
+                    state,
+                    match one.starts_itself {
+                        Some(true) => "starts".to_owned(),
+                        Some(false) => "does not start".to_owned(),
+                        None => String::new(),
+                    },
+                    one.memory.map(bytes).unwrap_or_default(),
+                ];
+                Row {
+                    id: format!("service {}", one.name).into(),
+                    cells: cells.map(SharedString::from).into(),
+                    dot: Some(color),
+                    menu: Some(menus::of_service(&view, one)),
+                    ..self.row_of(&Subject::service(one), &view)
+                }
+            });
         let rows: Vec<_> = rows.collect();
         let failed = services.all.iter().filter(|one| one.state == "failed");
         let running = services.all.iter().filter(|one| one.detail == "running");
@@ -802,6 +843,7 @@ impl StatisticsWindow {
                     .child(head(&COLUMNS, cx))
                     .child(rows_in_sight("services", &COLUMNS, rows, &self.scroll)),
             )
+            .child(self.render_picked(self.picked(cx), "service", cx))
             .children(errors)
             .into_any_element()
     }
@@ -846,28 +888,35 @@ impl StatisticsWindow {
                 colors.muted_foreground.opacity(0.5)
             };
             let known = |text: &Option<String>| text.clone().unwrap_or_default();
+            let cells = [
+                one.name.clone(),
+                one.image.clone(),
+                one.status.clone(),
+                known(&one.cpu),
+                known(&one.memory),
+                known(&one.traffic),
+                one.ports.clone(),
+            ];
             Row {
+                id: format!("container {}", one.name).into(),
+                cells: cells.map(SharedString::from).into(),
                 dot: Some(color),
                 menu: Some(menus::of_container(&view, tool, one)),
-                ..Row::new(
-                    format!("container {}", one.name),
-                    [
-                        one.name.clone(),
-                        one.image.clone(),
-                        one.status.clone(),
-                        known(&one.cpu),
-                        known(&one.memory),
-                        known(&one.traffic),
-                        one.ports.clone(),
-                    ],
-                )
+                ..self.row_of(&Subject::container(tool, one), &view)
             }
         });
         let rows: Vec<_> = rows.collect();
         v_flex()
             .size_full()
-            .child(head(&COLUMNS, cx))
-            .child(rows_in_sight("containers", &COLUMNS, rows, &self.scroll))
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(head(&COLUMNS, cx))
+                    .child(rows_in_sight("containers", &COLUMNS, rows, &self.scroll)),
+            )
+            .child(self.render_picked(self.picked(cx), "container", cx))
             .into_any_element()
     }
 }

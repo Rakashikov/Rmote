@@ -64,8 +64,14 @@ async fn three(cx: &mut TestAppContext) -> Fixture {
 }
 
 async fn apart(cx: &mut TestAppContext) -> Fixture {
+    apart_with(None, cx).await
+}
+
+async fn apart_with(shell: Option<&'static str>, cx: &mut TestAppContext) -> Fixture {
     prepare(cx);
-    let window = Before::new().open(cx).await;
+    let before = Before::new();
+    before.server.rule(|rules| rules.shell = shell);
+    let window = before.open(cx).await;
     window.befriend();
     cx.update(|cx| rmote::settings::change(cx, |choices| choices.greets = false));
     window.resize(1600., 1000., cx);
@@ -288,4 +294,20 @@ async fn one_that_only_got_the_text_is_told(cx: &mut TestAppContext) {
     window.click("run snippet", cx);
     window.until_ends(&["$ systemctl --failed"; 3], cx);
     assert_eq!(notes(cx), before + 1, "once for all of them");
+}
+
+#[gpui_kit::test]
+async fn a_repeated_command_goes_to_all(cx: &mut TestAppContext) {
+    let bash = "/bin/bash\nGNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n";
+    let window = apart_with(Some(bash), cx).await;
+    window.keys("ctrl-shift-i", cx);
+    window.click("begin together", cx);
+    window.let_time_pass(cx);
+    window.types("echo one", cx);
+    window.keys("enter", cx);
+    window.until("the answers", cx, |cx| {
+        (0..3).all(|pane| window.text_of(pane, cx).ends_with("one\n$"))
+    });
+    window.acts(rmote::actions::RepeatCommand, cx);
+    window.until_ends(&["$ echo one"; 3], cx);
 }

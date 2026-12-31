@@ -1,6 +1,6 @@
 //! What a right click offers in the statistics, and what comes of it.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
@@ -8,7 +8,7 @@ use gpui_kit::{
     Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::DialogFooter,
         h_flex,
@@ -26,6 +26,9 @@ use rmote_core::{
 
 use super::{StatisticsWindow, tables::Menu};
 use crate::{controls, popup, raise_dialog, statistics::Page, theme};
+
+/// So long good news is there.
+const GOOD_NEWS: Duration = Duration::from_secs(8);
 
 /// Something that only the main window can do.
 pub enum Wanted {
@@ -66,6 +69,46 @@ impl Order {
 
 type View = Entity<StatisticsWindow>;
 
+/// A service or a container that something can be done with.
+#[derive(Clone)]
+pub(super) struct Subject {
+    pub thing: Thing,
+    pub name: String,
+    pub about: String,
+    pub runs: bool,
+}
+
+impl Subject {
+    pub fn service(one: &Service) -> Self {
+        Self {
+            thing: Thing::Service(one.name.clone()),
+            name: one.name.clone(),
+            about: one.about.clone(),
+            runs: matches!(&*one.state, "active" | "activating" | "reloading"),
+        }
+    }
+
+    pub fn container(tool: &str, one: &Container) -> Self {
+        Self {
+            thing: Thing::Container {
+                tool: tool.to_owned(),
+                id: one.id.clone(),
+            },
+            name: one.name.clone(),
+            about: format!("{}, {}", one.image, one.status),
+            runs: one.runs(),
+        }
+    }
+
+    pub fn order(&self, act: Act) -> Order {
+        Order {
+            thing: self.thing.clone(),
+            act,
+            name: self.name.clone().into(),
+        }
+    }
+}
+
 fn item(
     view: &View,
     icon: IconName,
@@ -86,23 +129,19 @@ fn copy(label: &'static str, text: impl Into<String>) -> PopupMenuItem {
 }
 
 /// Start, stop and what else both services and containers have.
-fn acts(menu: PopupMenu, view: &View, thing: &Thing, name: &str, runs: bool) -> PopupMenu {
+fn acts(menu: PopupMenu, view: &View, subject: &Subject) -> PopupMenu {
+    let runs = subject.runs;
     let one = |act: Act, icon: IconName, label: &'static str, is_there: bool| {
-        let order = Order {
-            thing: thing.clone(),
-            act,
-            name: name.to_owned().into(),
-        };
+        let order = subject.order(act);
         item(view, icon, label, move |this, window, cx| {
-            if order.act == Act::Start {
-                this.act(order.clone(), window, cx);
-            } else {
-                this.ask_to_act(&order, window, cx);
-            }
+            this.begin(&order, window, cx);
         })
         .disabled(!is_there)
     };
-    let (of, title) = (thing.clone(), SharedString::from(name.to_owned()));
+    let (of, title) = (
+        subject.thing.clone(),
+        SharedString::from(subject.name.clone()),
+    );
     let log = item(
         view,
         IconName::FileText,
@@ -119,21 +158,16 @@ fn acts(menu: PopupMenu, view: &View, thing: &Thing, name: &str, runs: bool) -> 
 }
 
 pub(super) fn of_service(view: &View, service: &Service) -> Menu {
-    let (view, name) = (view.clone(), service.name.clone());
-    let runs = matches!(&*service.state, "active" | "activating" | "reloading");
+    let (view, subject) = (view.clone(), Subject::service(service));
     Rc::new(move |menu, _| {
-        acts(menu, &view, &Thing::Service(name.clone()), &name, runs)
-            .item(copy("Copy Name", name.clone()))
+        acts(menu, &view, &subject).item(copy("Copy Name", subject.name.clone()))
     })
 }
 
 pub(super) fn of_container(view: &View, tool: &str, container: &Container) -> Menu {
     let (view, runs) = (view.clone(), container.runs());
-    let (id, name) = (container.id.clone(), container.name.clone());
-    let thing = Thing::Container {
-        tool: tool.to_owned(),
-        id: id.clone(),
-    };
+    let id = container.id.clone();
+    let subject = Subject::container(tool, container);
     // What the server calls a number goes into a command only if it is one.
     let is_id = !id.is_empty() && id.chars().all(|it| it.is_ascii_hexdigit());
     let command =
@@ -148,7 +182,7 @@ pub(super) fn of_container(view: &View, tool: &str, container: &Container) -> Me
                 cx.emit(Wanted::Shell(command.clone()));
             },
         );
-        acts(menu, &view, &thing, &name, runs)
+        acts(menu, &view, &subject)
             .item(shell.disabled(!runs || !is_id))
             .item(copy("Copy ID", id.clone()))
     })
@@ -235,10 +269,113 @@ pub(super) fn of_listener(view: &View, listener: &Listener) -> Menu {
 }
 
 impl StatisticsWindow {
-    fn choose(&mut self, key: (u32, u64), cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, key: (u32, u64), cx: &mut Context<Self>) {
         self.chosen = Some(key);
-        self.notice = None;
+        self.forget_notice();
         cx.notify();
+    }
+
+    /// What others would notice is asked first.
+    pub(super) fn begin(&mut self, order: &Order, window: &mut Window, cx: &mut Context<Self>) {
+        if order.act == Act::Start {
+            self.act(order.clone(), window, cx);
+        } else {
+            self.ask_to_act(order, window, cx);
+        }
+    }
+
+    pub(super) fn forget_notice(&mut self) {
+        (self.notice, self.root_wish, self.passing) = (None, None, None);
+    }
+
+    /// Good news is read once, and goes. Bad news stays until it is closed.
+    pub(super) fn tell(
+        &mut self,
+        notice: impl Into<SharedString>,
+        is_good: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(notice.into());
+        self.passing = is_good.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(GOOD_NEWS).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = None;
+                    // It was ended, and nobody asks for it any more.
+                    if this.chosen(cx).is_none() {
+                        this.chosen = None;
+                    }
+                    cx.notify();
+                });
+            })
+        });
+        cx.notify();
+    }
+
+    /// What can be done with the chosen one.
+    pub(super) fn render_picked(
+        &self,
+        picked: Option<Subject>,
+        kind: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme();
+        let card = popup::card(cx).flex_none();
+        let Some(subject) = picked else {
+            let text = format!("Click a {kind} to start or to stop it, or to read its log.");
+            let text = div().text_color(colors.muted_foreground).child(text);
+            return card.child(text).into_any_element();
+        };
+        let is_off = !self.known(cx).works(cx) || self.is_acting;
+        let button = |id: &'static str, label: &'static str, icon: IconName, act: Act| {
+            let order = subject.order(act);
+            controls::action(id)
+                .icon(icon)
+                .label(label)
+                .disabled(is_off)
+                .on_click(cx.listener(move |this, _, window, cx| this.begin(&order, window, cx)))
+        };
+        let (thing, name) = (
+            subject.thing.clone(),
+            SharedString::from(subject.name.clone()),
+        );
+        card.child(
+            h_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().font_semibold().child(subject.name.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(colors.muted_foreground)
+                                .child(subject.about.clone()),
+                        ),
+                )
+                .child(
+                    controls::action("log chosen")
+                        .icon(IconName::FileText)
+                        .label("Show log")
+                        .disabled(is_off)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_log(thing.clone(), name.clone(), None, window, cx);
+                        })),
+                )
+                .child(if subject.runs {
+                    button("stop chosen", "Stop…", IconName::Square, Act::Stop)
+                } else {
+                    button("start chosen", "Start", IconName::Play, Act::Start)
+                })
+                .child(button(
+                    "restart chosen",
+                    "Restart…",
+                    IconName::RotateCw,
+                    Act::Restart,
+                )),
+        )
+        .into_any_element()
     }
 
     /// Enter leaves it as it is.
@@ -312,13 +449,12 @@ impl StatisticsWindow {
             return;
         }
         let Some(sending) = self.sends(&order, None, cx) else {
-            self.notice = Some("There is no connection.".into());
-            cx.notify();
+            self.tell("There is no connection.", false, cx);
             return;
         };
         self.is_acting = true;
         self.root_wish = None;
-        self.notice = Some(format!("{} {}…", order.verb(), order.name).into());
+        self.tell(format!("{} {}…", order.verb(), order.name), false, cx);
         cx.spawn_in(window, async move |this, cx| {
             let done = sending.await;
             let _ = this.update(cx, |this, cx| this.hear(order, done, cx));
@@ -336,7 +472,7 @@ impl StatisticsWindow {
             }
             Err(why) => format!("{}: {why}", order.done(false)),
         };
-        self.notice = Some(notice.into());
+        self.tell(notice, done.is_ok(), cx);
         self.root_wish = matches!(done, Err(Undone::NeedsRoot(_))).then_some(order);
         self.statistics.update(cx, |this, cx| this.look_now(cx));
         cx.notify();
@@ -412,7 +548,7 @@ impl StatisticsWindow {
                     .icon(IconName::X)
                     .tooltip("Close")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        (this.notice, this.root_wish) = (None, None);
+                        this.forget_notice();
                         cx.notify();
                     })),
             );
@@ -431,7 +567,7 @@ impl StatisticsWindow {
             .asks(|session| session.written_by(thing, raised))
     }
 
-    fn show_log(
+    pub(super) fn show_log(
         &self,
         thing: Thing,
         name: SharedString,

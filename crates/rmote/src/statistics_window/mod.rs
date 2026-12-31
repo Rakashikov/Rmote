@@ -1,5 +1,6 @@
 //! Everything about how one server works, in a window of its own.
 
+mod keys;
 pub(crate) mod menus;
 mod pages;
 mod processes;
@@ -8,7 +9,7 @@ mod tables;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window,
     assets::IconName,
     component::{
@@ -22,7 +23,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    controls,
+    actions, controls,
     graph::{Graph, Line, MOST},
     motion::{self, Entrance, Slider},
     settings::{self, Held},
@@ -128,13 +129,17 @@ pub struct StatisticsWindow {
     listed: Option<Listed>,
     /// Its number, and when it began.
     chosen: Option<(u32, u64)>,
+    /// The chosen service or container, by its name.
+    picked: Option<String>,
     /// What came of the last order.
     notice: Option<SharedString>,
+    /// Good news goes by itself.
+    passing: Option<Task<()>>,
     /// What root could do instead.
     root_wish: Option<menus::Order>,
     is_acting: bool,
     scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl StatisticsWindow {
@@ -166,13 +171,20 @@ impl StatisticsWindow {
             only_mine: false,
             listed: None,
             chosen: None,
+            picked: None,
             notice: None,
+            passing: None,
             root_wish: None,
             is_acting: false,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: [
                 cx.observe(&statistics, |_, _, cx| cx.notify()),
                 cx.observe_global::<Held>(|_, cx| cx.notify()),
+                cx.observe_window_visibility(window, |this: &mut Self, sight, _, cx| {
+                    let page = sight.is_visible().then_some(this.page);
+                    let statistics = this.statistics.clone();
+                    statistics.update(cx, |this, cx| this.show_page(page, cx));
+                }),
                 cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         cx.notify();
@@ -191,7 +203,8 @@ impl StatisticsWindow {
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
-            (self.notice, self.root_wish) = (None, None);
+            self.forget_notice();
+            self.picked = None;
             self.scroll = UniformListScrollHandle::new();
             let search = self.search.clone();
             search.update(cx, |search, cx| search.set_value("", window, cx));
@@ -423,6 +436,8 @@ impl Render for StatisticsWindow {
         v_flex()
             .id("statistics window")
             .size_full()
+            .key_context(actions::STATISTICS)
+            .map(|window| Self::listen(window, cx))
             .track_focus(&self.focus)
             .bg(colors.background)
             .text_color(colors.foreground)

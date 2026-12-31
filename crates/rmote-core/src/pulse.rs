@@ -348,8 +348,8 @@ impl Moment {
             starts: speed("processes"),
             pressure: now.pressure,
             memory: now.memory,
-            swapped_in: speed("pswpin").map(|pages| pages * 4096.),
-            swapped_out: speed("pswpout").map(|pages| pages * 4096.),
+            swapped_in: speed("pswpin").map(|pages| pages * real(now.page)),
+            swapped_out: speed("pswpout").map(|pages| pages * real(now.page)),
             faults: speed("pgmajfault"),
             killed: count("oom_kill"),
             wires: wires.collect(),
@@ -397,6 +397,8 @@ fn share(before: [u64; 8], now: [u64; 8]) -> Option<Share> {
 #[derive(Clone, Debug, Default)]
 struct Reading {
     up: f64,
+    /// Bytes in a page of memory.
+    page: u64,
     cpu: Vec<[u64; 8]>,
     cores: Vec<[u64; 8]>,
     counts: HashMap<String, u64>,
@@ -436,6 +438,7 @@ fn read(said: &str) -> Option<Reading> {
     let up = first("up")?.split(' ').next()?.parse().ok()?;
     let mut reading = Reading {
         up,
+        page: unit(lines("units"), 1, 4096),
         ..Reading::default()
     };
     for line in lines("stat") {
@@ -669,12 +672,15 @@ fn person(line: &str) -> Option<Person> {
     })
 }
 
+/// How the server counts. Without an answer it does as most do.
+fn unit(lines: &[&str], ix: usize, usual: u64) -> u64 {
+    let unit = lines.get(ix).and_then(|line| line.parse().ok());
+    unit.filter(|unit| *unit > 0).unwrap_or(usual)
+}
+
 fn programs<'a>(lines: &impl Fn(&str) -> &'a [&'a str], up: f64) -> Vec<Program> {
-    let unit = |ix: usize, usual: u64| {
-        let unit = lines("units").get(ix).and_then(|line| line.parse().ok());
-        unit.filter(|unit| *unit > 0).unwrap_or(usual)
-    };
-    let (ticks, page) = (unit(0, 100), unit(1, 4096));
+    let units = lines("units");
+    let (ticks, page) = (unit(units, 0, 100), unit(units, 1, 4096));
     let time = |count: u64| {
         let time = Duration::try_from_secs_f64(real(count) / real(ticks));
         time.unwrap_or_default()
@@ -982,6 +988,10 @@ eth0: 3000 30 1 2 0 0 0 0 6000 24 3 4 0 0 0 0\n\
         assert!(cores[1].busy() < 0.01, "{cores:?}");
         assert!(close(moment.switches, 1000.) && close(moment.interrupts, 100.));
         assert!(close(moment.starts, 5.) && close(moment.swapped_in, 4096.));
+        // An ARM server may count in bigger pages.
+        let big = |said: &str| format!("{said}@units\n100\n65536\n");
+        let of_big = both(&big(FIRST), &big(SECOND));
+        assert!(close(of_big.swapped_in, 65536.), "{:?}", of_big.swapped_in);
         // Without what stays inside.
         assert_eq!(moment.traffic(), Some([1000., 500.]));
         assert_eq!(moment.disk_traffic(), Some([10240., 102_400.]));

@@ -638,7 +638,13 @@ impl TerminalView {
     }
 
     /// Without a block it is the one that the user means most likely.
-    pub(crate) fn act_on_block(&mut self, act: BlockAct, id: Option<u64>, cx: &mut Context<Self>) {
+    pub(crate) fn act_on_block(
+        &mut self,
+        act: BlockAct,
+        id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(id) = id.or_else(|| self.chosen(cx)) else {
             return;
         };
@@ -658,9 +664,14 @@ impl TerminalView {
                 cx.write_to_clipboard(ClipboardItem::new_string(block.command));
             }
             BlockAct::Repeat => {
-                self.terminal.update(cx, |terminal, cx| {
-                    terminal.type_command(&block.command, cx);
-                });
+                if self.is_together {
+                    // To all of them, as the bar says.
+                    self.insert(&block.command, false, window, cx);
+                } else {
+                    self.terminal.update(cx, |terminal, cx| {
+                        terminal.type_command(&block.command, cx);
+                    });
+                }
             }
             BlockAct::Save => cx.emit(SaveSnippet(block.command)),
             BlockAct::Fold => {
@@ -731,7 +742,7 @@ impl TerminalView {
                         .icon(Icon::new(icon).size(theme::BLOCK_ICON))
                         .tooltip(hint)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.act_on_block(act, Some(seen.id), cx);
+                            this.act_on_block(act, Some(seen.id), window, cx);
                             this.focus.focus(window, cx);
                         }))
                 })),
@@ -1041,6 +1052,8 @@ impl TerminalView {
         if is_for_link && self.press_link(spot, cx) {
             if button == Pushed::Right {
                 self.open_link_menu(event.position, window, cx);
+                // Otherwise the terminal would take the keyboard from it.
+                window.prevent_default();
             } else {
                 self.pressed = Some(Pressed::Opens);
             }
