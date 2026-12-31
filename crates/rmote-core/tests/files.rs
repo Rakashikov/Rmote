@@ -8,6 +8,9 @@
 
 mod server;
 
+#[path = "files/raised.rs"]
+mod raised;
+
 use std::{
     fs,
     os::windows::fs::OpenOptionsExt as _,
@@ -791,13 +794,13 @@ impl Mover {
     fn put(&self, names: &[&str], folder: &str) {
         let from = names.iter().map(|name| self.here.path().join(name));
         let transfers = self.guest.session.transfers();
-        transfers.upload(from.collect(), &path(folder));
+        transfers.upload(from.collect(), &path(folder), None);
     }
 
     fn get(&self, from: &[&str]) {
         let from = from.iter().map(path).collect();
         let transfers = self.guest.session.transfers();
-        transfers.download(from, self.here.path());
+        transfers.download(from, self.here.path(), None);
     }
 
     fn below(&self) -> Vec<String> {
@@ -1248,13 +1251,14 @@ fn a_real_server() {
             }
         }
     };
-    transfers.upload(vec![here.join("папка"), here.join("big")], &there);
+    transfers.upload(vec![here.join("папка"), here.join("big")], &there, None);
     done("up", 2);
     let back = folder.path().join("back");
     fs::create_dir(&back).unwrap();
     transfers.download(
         vec![there.join("папка".as_bytes()), there.join(b"big")],
         &back,
+        None,
     );
     done("down", 4);
     assert_eq!(

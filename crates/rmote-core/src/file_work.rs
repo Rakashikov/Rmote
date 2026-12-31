@@ -3,7 +3,7 @@
 
 use std::sync::Weak;
 
-use russh::ChannelMsg;
+use russh::{Channel, ChannelMsg, client::Msg};
 
 use crate::{
     FileError, Files, RemotePath, files::on_net, session::Server, shown, transfer::numbered,
@@ -37,8 +37,11 @@ fn command(start: &str, words: &[&[u8]]) -> Vec<u8> {
     command
 }
 
-async fn run(server: &Weak<Server>, command: Vec<u8>) -> Result<(), FileError> {
-    let (code, said) = answer(server, command, SAID).await?;
+async fn run(files: &Files, command: Vec<u8>) -> Result<(), FileError> {
+    let (code, said) = match files.raised() {
+        Some(raised) => raised.answer(&files.server, &command, SAID).await?,
+        None => answer(&files.server, command, SAID).await?,
+    };
     if code == Some(0) {
         return Ok(());
     }
@@ -57,7 +60,7 @@ pub(crate) async fn answer(
     most: usize,
 ) -> Result<(Option<u32>, Vec<u8>), FileError> {
     let server = server.upgrade().ok_or(FileError::Lost)?;
-    let mut channel = match server.channel_open_session().await {
+    let channel = match server.channel_open_session().await {
         Ok(channel) => channel,
         Err(error @ russh::Error::ChannelOpenFailure(_)) => {
             return Err(FileError::Refused(error.to_string()));
@@ -68,7 +71,16 @@ pub(crate) async fn answer(
     drop(server);
     let asked = channel.exec(true, command).await;
     asked.map_err(|_| FileError::Lost)?;
-    let (mut said, mut code) = (Vec::new(), None);
+    collect(channel, Vec::new(), most).await
+}
+
+/// Until the command ends.
+pub(crate) async fn collect(
+    mut channel: Channel<Msg>,
+    mut said: Vec<u8>,
+    most: usize,
+) -> Result<(Option<u32>, Vec<u8>), FileError> {
+    let mut code = None;
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
@@ -101,12 +113,14 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (storage, path) = (self.storage.clone(), path.clone());
+        let (files, path) = (self.clone(), path.clone());
         on_net(async move {
-            if storage.is_there(&path).await? {
+            if files.storage.is_there(&path).await? {
                 return Err(FileError::Exists);
             }
-            storage.create(&path, None).await?.finish().await
+            files.storage.create(&path, None).await?.finish().await?;
+            files.give(&path).await;
+            Ok(())
         })
     }
 
@@ -137,7 +151,7 @@ impl Files {
                     .free_name(&folder.join(from.name().unwrap_or(b"_")))
                     .await?;
                 let words = [from.as_bytes(), to.as_bytes()];
-                run(&files.server, command("cp -a", &words)).await?;
+                run(&files, command("cp -a", &words)).await?;
             }
             Ok(())
         })
@@ -164,7 +178,7 @@ impl Files {
                     // It may be on another disk, and servers do not say so.
                     Err(FileError::Refused(_)) if files.has_programs() => {
                         let words = [from.as_bytes(), to.as_bytes()];
-                        run(&files.server, command("mv", &words)).await?;
+                        run(&files, command("mv", &words)).await?;
                     }
                     moved => moved?,
                 }
@@ -197,12 +211,13 @@ impl Files {
                 .collect();
             let mut words = vec![archive.as_bytes(), b"-C", folder.as_bytes()];
             words.extend(names.iter().map(Vec::as_slice));
-            let packed = run(&files.server, command("tar -czf", &words)).await;
+            let packed = run(&files, command("tar -czf", &words)).await;
             if packed.is_err() {
                 // Half an archive looks like a whole one.
                 let _ = files.storage.remove_file(&archive).await;
             }
             packed?;
+            files.give(&archive).await;
             Ok(archive.name().unwrap_or_default().to_vec())
         })
     }

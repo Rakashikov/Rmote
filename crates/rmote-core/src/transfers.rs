@@ -19,10 +19,10 @@ use tokio::{
 };
 
 use crate::{
-    Clash, Clashing, FileError, Files, Kind, Outcome, Progress, RemotePath,
+    Clash, Clashing, FileError, Files, Kind, Outcome, Progress, Raised, RemotePath,
     files::{self, items},
     ftp::Ftp,
-    safe_name,
+    raise, safe_name,
     session::{Aborted, Server, aside, net},
     shown,
     storage::Storage,
@@ -100,7 +100,8 @@ pub(crate) struct Shared {
     slots: Semaphore,
     line: watch::Sender<Option<Line>>,
     /// All transfers use one channel, as long as there are any.
-    channel: tokio::sync::Mutex<Option<(Line, Weak<Storage>)>>,
+    /// One more for root.
+    channels: tokio::sync::Mutex<Vec<Open>>,
     wait: Duration,
     answer: Duration,
     /// Whatever may still have to be cleaned up.
@@ -137,6 +138,20 @@ impl Line {
             Self::Ssh(server) => Files::new(storage, server.clone()),
             Self::Ftp(_) => Files::alone(storage),
         }
+    }
+}
+
+struct Open {
+    line: Line,
+    raised: Option<Raised>,
+    storage: Weak<Storage>,
+}
+
+fn is_same(one: Option<&Raised>, other: Option<&Raised>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.is_same(other),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -205,7 +220,7 @@ impl Transfers {
             changed: Notify::new(),
             slots: Semaphore::new(AT_ONCE),
             line: watch::channel(None).0,
-            channel: tokio::sync::Mutex::default(),
+            channels: tokio::sync::Mutex::default(),
             wait,
             answer,
             told: Mutex::default(),
@@ -225,18 +240,20 @@ impl Transfers {
     }
 
     /// Files and whole folders from here into a folder of the server.
-    pub fn upload(&self, from: Vec<PathBuf>, folder: &RemotePath) {
+    /// As root with `raised`.
+    pub fn upload(&self, from: Vec<PathBuf>, folder: &RemotePath, raised: Option<&Raised>) {
         let wanted = from.into_iter().filter_map(|from| {
             // A whole disk has no name.
             let name = from.file_name()?.to_string_lossy().into_owned();
             let to = folder.join(name.as_bytes());
             Some((name, What::Up { from, to }))
         });
-        self.add(Direction::Up, folder, wanted.collect());
+        self.add(Direction::Up, folder, wanted.collect(), raised);
     }
 
     /// Files and whole folders from one folder of the server into one here.
-    pub fn download(&self, from: Vec<RemotePath>, folder: &Path) {
+    /// As root with `raised`.
+    pub fn download(&self, from: Vec<RemotePath>, folder: &Path, raised: Option<&Raised>) {
         let there = from.first().and_then(RemotePath::parent);
         let mut names = Names::default();
         let wanted = from.into_iter().filter_map(|from| {
@@ -246,10 +263,16 @@ impl Transfers {
         });
         let wanted = wanted.collect();
         let there = there.unwrap_or_else(|| RemotePath::new("/"));
-        self.add(Direction::Down, &there, wanted);
+        self.add(Direction::Down, &there, wanted, raised);
     }
 
-    fn add(&self, direction: Direction, there: &RemotePath, wanted: Vec<(String, What)>) {
+    fn add(
+        &self,
+        direction: Direction,
+        there: &RemotePath,
+        wanted: Vec<(String, What)>,
+        raised: Option<&Raised>,
+    ) {
         if self.shared.is_closed.load(Ordering::SeqCst) {
             return;
         }
@@ -262,6 +285,7 @@ impl Transfers {
             let worker = Worker {
                 id,
                 what,
+                raised: raised.cloned(),
                 shared: self.shared.clone(),
                 control: control.clone(),
                 answered,
@@ -379,7 +403,7 @@ impl Shared {
     }
 
     /// Waits for a connection if there is none.
-    async fn files(&self) -> Result<Files, FileError> {
+    async fn files(&self, raised: Option<&Raised>) -> Result<Files, FileError> {
         let mut line = self.line.subscribe();
         loop {
             let now = match line.wait_for(Option::is_some).await {
@@ -387,18 +411,30 @@ impl Shared {
                 Err(_) => return Err(FileError::Lost),
             };
             let Some(now) = now else { continue };
-            let mut channel = self.channel.lock().await;
-            if let Some((of, storage)) = &*channel
-                && of.is_same(&now)
-                && let Some(storage) = storage.upgrade()
-            {
-                return Ok(now.files(storage));
-            }
+            let mut channels = self.channels.lock().await;
             // An old one would keep a connection that is gone.
-            *channel = None;
+            channels.retain(|one| one.line.is_same(&now) && one.storage.strong_count() > 0);
+            let known = channels
+                .iter()
+                .find(|one| is_same(one.raised.as_ref(), raised));
+            if let Some(storage) = known.and_then(|one| one.storage.upgrade()) {
+                let files = now.files(storage);
+                return Ok(match raised {
+                    Some(raised) => files.by(raised.clone()),
+                    None => files,
+                });
+            }
             let opened = match &now {
                 Line::Ssh(server) => match server.upgrade() {
-                    Some(server) => files::open(server, self.wait, self.answer * PATIENCE).await,
+                    Some(server) => {
+                        let answer = self.answer * PATIENCE;
+                        match raised.cloned() {
+                            Some(raised) => raise::open(server, raised, answer)
+                                .await
+                                .map_err(Into::into),
+                            None => files::open(server, self.wait, answer).await,
+                        }
+                    }
                     None => Err(FileError::Lost),
                 },
                 Line::Ftp(ftp) if ftp.is_closed() => Err(FileError::Lost),
@@ -406,12 +442,16 @@ impl Shared {
             };
             match opened {
                 Ok(files) => {
-                    *channel = Some((now, Arc::downgrade(&files.storage)));
+                    channels.push(Open {
+                        line: now,
+                        raised: raised.cloned(),
+                        storage: Arc::downgrade(&files.storage),
+                    });
                     return Ok(files);
                 }
                 // The next connection will do.
                 Err(FileError::Lost) => {
-                    drop(channel);
+                    drop(channels);
                     sleep(PAUSE).await;
                 }
                 Err(error) => return Err(error),
@@ -501,6 +541,7 @@ impl Names {
 struct Worker {
     id: u64,
     what: What,
+    raised: Option<Raised>,
     shared: Arc<Shared>,
     control: Arc<Control>,
     answered: mpsc::UnboundedReceiver<Clash>,
@@ -538,7 +579,7 @@ impl Worker {
             if self.control.told.is_clean() {
                 break;
             }
-            if let Ok(files) = self.shared.files().await {
+            if let Ok(files) = self.shared.files(self.raised.as_ref()).await {
                 let _ = self.control.told.clean(&files).await;
             }
         }
@@ -553,7 +594,8 @@ impl Worker {
             let Ok(slot) = shared.slots.acquire().await else {
                 return Err(FileError::Lost.to_string());
             };
-            let files = shared.files().await.map_err(|error| error.to_string())?;
+            let files = shared.files(self.raised.as_ref()).await;
+            let files = files.map_err(|error| error.to_string())?;
             let before = self.position();
             match self.go(&files).await {
                 Ok(None) => {
@@ -709,7 +751,11 @@ impl Step {
                     Kind::Folder => Ok(Outcome::Done),
                     _ => Err(taken()),
                 },
-                made => made.map(|()| Outcome::Done),
+                made => {
+                    made?;
+                    files.give(path).await;
+                    Ok(Outcome::Done)
+                }
             },
             Self::FolderHere(path) => match tokio::fs::create_dir(path).await {
                 Err(_)

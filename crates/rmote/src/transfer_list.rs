@@ -141,7 +141,7 @@ impl FilePanel {
     ) {
         let folder = folder.or_else(|| self.path.clone());
         if let (Some(folder), Some(queue)) = (folder, self.connection.read(cx).queue()) {
-            queue.upload(from, &folder);
+            queue.upload(from, &folder, None);
             // Its question may come into sight now.
             self.focus_handle(cx).focus(window, cx);
         }
@@ -216,7 +216,7 @@ impl FilePanel {
                     });
                 }
                 if let Some(queue) = this.connection.read(cx).queue() {
-                    queue.download(from, &folder);
+                    queue.download(from, &folder, None);
                 }
                 this.focus_handle(cx).focus(window, cx);
             });

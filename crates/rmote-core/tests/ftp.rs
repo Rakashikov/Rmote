@@ -627,7 +627,9 @@ fn a_circle_of_links_ends() {
         ..Rules::default()
     });
     let from = vec![path("/home/me/a")];
-    talk.session.transfers().download(from, talk.here.path());
+    talk.session
+        .transfers()
+        .download(from, talk.here.path(), None);
     talk.queue("the end", |queue| {
         !queue.is_empty() && queue.iter().all(|one| one.state.is_over())
     });
@@ -674,8 +676,8 @@ fn a_server_with_one_connection_is_enough() {
     }
     let transfers = talk.session.transfers();
     let from = ["a", "b", "c"].map(|name| talk.here.path().join(name));
-    transfers.upload(from.to_vec(), &path("/home/me"));
-    transfers.download(vec![path("/srv")], talk.here.path());
+    transfers.upload(from.to_vec(), &path("/home/me"), None);
+    transfers.download(vec![path("/srv")], talk.here.path(), None);
     assert!(block_on(talk.files().list(&path("/srv"))).is_ok());
     talk.done();
     assert_eq!(tree.paths("/home/me").len(), 3);
@@ -693,7 +695,9 @@ fn looking_around_does_not_wait_for_a_file() {
         ..Rules::default()
     });
     let from = vec![path("/srv/big")];
-    talk.session.transfers().download(from, talk.here.path());
+    talk.session
+        .transfers()
+        .download(from, talk.here.path(), None);
     talk.queue(
         "a start",
         |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
@@ -715,7 +719,9 @@ fn a_file_goes_on_after_a_loss() {
         ..Rules::default()
     });
     let from = vec![path("/srv/big")];
-    talk.session.transfers().download(from, talk.here.path());
+    talk.session
+        .transfers()
+        .download(from, talk.here.path(), None);
     talk.queue(
         "a start",
         |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
@@ -760,7 +766,7 @@ fn whoever_cancels_leaves_nothing() {
     });
     let from = vec![talk.write("a", content(20_000_000))];
     let transfers = talk.session.transfers();
-    transfers.upload(from, &path("/home/me"));
+    transfers.upload(from, &path("/home/me"), None);
     let queue = talk.queue(
         "a start",
         |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
@@ -913,7 +919,9 @@ fn a_file_goes_on_after_silence() {
     talk.works();
     server.change(|rules| rules.ends = Some((1_000_000, End::Silent)));
     let from = vec![path("/srv/big")];
-    talk.session.transfers().download(from, talk.here.path());
+    talk.session
+        .transfers()
+        .download(from, talk.here.path(), None);
     talk.queue(
         "a start",
         |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
@@ -973,7 +981,9 @@ fn a_password_that_is_wrong_now_is_sent_once() {
     server.change(|rules| rules.password = "new");
     let before = server.has_heard("PASS");
     let from = vec![path("/srv/big")];
-    talk.session.transfers().download(from, talk.here.path());
+    talk.session
+        .transfers()
+        .download(from, talk.here.path(), None);
     talk.queue(
         "a start",
         |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),

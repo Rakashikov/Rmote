@@ -31,6 +31,14 @@ pub(crate) struct About {
     pub(crate) has_size: bool,
 }
 
+impl About {
+    /// The numbers of the user and the group.
+    pub(crate) fn numbers(&self) -> Option<(u32, u32)> {
+        let number = |who: &Option<String>| who.as_ref()?.parse().ok();
+        Some((number(&self.owner)?, number(&self.group)?))
+    }
+}
+
 impl Default for About {
     fn default() -> Self {
         Self {
@@ -289,6 +297,28 @@ impl Sink {
             Self::Sftp(file) => file.write_all(piece).await.map_err(far),
             Self::Ftp(up) => up.write(piece).await,
         }
+    }
+
+    /// Whose it is and who may do what, by the open file: its name may lead elsewhere by now.
+    pub(crate) async fn give(
+        &self,
+        (user, group): (u32, u32),
+        mode: Option<u32>,
+    ) -> Result<(), FileError> {
+        let Self::Sftp(file) = self else {
+            return Ok(());
+        };
+        let owner = FileAttributes {
+            uid: Some(user),
+            gid: Some(group),
+            ..FileAttributes::empty()
+        };
+        file.set_metadata(owner).await?;
+        if mode.is_some() {
+            // Another owner takes some of them away.
+            file.set_metadata(rights(mode)).await?;
+        }
+        Ok(())
     }
 
     /// Only now the server has confirmed every piece.

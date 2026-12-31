@@ -329,7 +329,7 @@ impl LocalFiles {
         let connection = self.server.read(cx).connection.read(cx);
         let folder = folder.or_else(|| self.path.clone());
         if let (Some(folder), Some(queue)) = (folder, connection.queue()) {
-            queue.download(from.0.clone(), &folder);
+            queue.download(from.0.clone(), &folder, None);
         }
     }
 

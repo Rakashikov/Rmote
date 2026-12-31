@@ -66,6 +66,7 @@ pub(super) struct Inner {
     sessions: usize,
     pub(super) written: usize,
     looks: usize,
+    locked: Vec<Vec<u8>>,
     /// People that no file names: `passwd`, and the line about one.
     directory: Vec<(&'static str, String)>,
 }
@@ -134,6 +135,15 @@ impl Tree {
         if let Some(asked) = command.strip_prefix(b"getent ") {
             return Some(self.lock().tell(&String::from_utf8_lossy(asked)));
         }
+        if let Some(rest) = command.strip_prefix(b"chown -h ") {
+            let words = words(rest);
+            let who = String::from_utf8(words[0].clone()).unwrap();
+            let (user, group) = who.split_once(':').unwrap();
+            let mut inner = self.lock();
+            inner.nodes.get_mut(&words[1]).unwrap().owner =
+                Some((user.parse().unwrap(), group.parse().unwrap()));
+            return Some((0, Vec::new()));
+        }
         let is_known = [&b"cp "[..], b"mv ", b"tar "];
         if !is_known.iter().any(|it| command.starts_with(it)) {
             return None;
@@ -167,6 +177,15 @@ impl Tree {
             Ok(()) => (0, Vec::new()),
             Err(_) => (1, [words[0], b": no such luck.\n"].concat()),
         })
+    }
+
+    pub fn owner(&self, path: impl AsRef<[u8]>) -> Option<(u32, u32)> {
+        self.lock().nodes[path.as_ref()].owner
+    }
+
+    /// Only root gets at it, and at what is in it.
+    pub fn lock_away(&self, path: impl AsRef<[u8]>) {
+        self.lock().locked.push(path.as_ref().to_vec());
     }
 
     pub fn mode(&self, path: impl AsRef<[u8]>) -> u32 {
@@ -242,7 +261,7 @@ impl Inner {
     }
 }
 
-fn words(line: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn words(line: &[u8]) -> Vec<Vec<u8>> {
     let (mut words, mut word, mut is_quoted) = (Vec::new(), Vec::new(), false);
     let mut bytes = line.iter();
     while let Some(byte) = bytes.next() {
@@ -432,6 +451,7 @@ pub struct Desk {
     tree: Tree,
     open: HashMap<u32, Open>,
     next: u32,
+    is_root: bool,
 }
 
 impl Desk {
@@ -441,7 +461,22 @@ impl Desk {
             tree,
             open: HashMap::new(),
             next: 0,
+            is_root: false,
         }
+    }
+
+    pub(super) fn run_by_root(mut self) -> Self {
+        self.is_root = true;
+        self
+    }
+
+    fn may(&self, path: &[u8]) -> Result<(), StatusCode> {
+        let inner = self.tree.lock();
+        let is_locked = inner.locked.iter().any(|it| path.starts_with(it));
+        if is_locked && !self.is_root {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(())
     }
 
     fn opened(&mut self, id: u32, open: Open) -> Handle {
@@ -518,6 +553,8 @@ impl Handler for Desk {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        self.may(path.as_bytes())?;
+        let is_root = self.is_root;
         let (path, content) = {
             let mut inner = self.tree.lock();
             let path = inner.real(path.as_bytes(), true)?;
@@ -529,6 +566,7 @@ impl Handler for Desk {
                 inner.may_change(&path)?;
                 let mode = attrs.permissions.unwrap_or(0o644) & 0o7777;
                 inner.put(&path, What::File(Content::default()), mode);
+                inner.nodes.get_mut(&path).unwrap().owner = is_root.then_some((0, 0));
             } else if flags.contains(OpenFlags::EXCLUDE) {
                 return Err(StatusCode::Failure);
             }
@@ -634,6 +672,9 @@ impl Handler for Desk {
             if let Some(mode) = attrs.permissions {
                 node.mode = mode & 0o7777;
             }
+            if let (Some(user), Some(group)) = (attrs.uid, attrs.gid) {
+                node.owner = Some((user, group));
+            }
             Ok(())
         })
     }
@@ -647,6 +688,7 @@ impl Handler for Desk {
     }
 
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
+        self.may(path.as_bytes())?;
         let files = {
             let inner = self.tree.lock();
             let path = inner.real(path.as_bytes(), true)?;
@@ -691,6 +733,7 @@ impl Handler for Desk {
     }
 
     async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Done {
+        let is_root = self.is_root;
         self.change(id, |inner| {
             let path = inner.real(path.as_bytes(), false)?;
             inner.may_change(&path)?;
@@ -698,6 +741,7 @@ impl Handler for Desk {
                 return Err(StatusCode::Failure);
             }
             inner.put(&path, What::Folder, 0o755);
+            inner.nodes.get_mut(&path).unwrap().owner = is_root.then_some((0, 0));
             Ok(())
         })
     }

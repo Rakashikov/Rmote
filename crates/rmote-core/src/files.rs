@@ -16,8 +16,8 @@ use thiserror::Error;
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 
 use crate::{
-    RemotePath,
-    file_work::answer,
+    Raised, RemotePath,
+    file_work::{answer, quoted},
     remote,
     session::{Aborted, Server, aside, net},
     shown,
@@ -125,6 +125,8 @@ pub struct Files {
     pub(crate) storage: Arc<Storage>,
     /// It must be able to end while somebody still looks.
     pub(crate) server: Weak<Server>,
+    /// Only root has it.
+    raised: Option<Raised>,
     /// `None` until the first folder.
     people: Arc<Mutex<Option<People>>>,
 }
@@ -217,6 +219,7 @@ impl Files {
         Self {
             storage,
             server,
+            raised: None,
             people: Arc::default(),
         }
     }
@@ -226,7 +229,36 @@ impl Files {
         Self {
             storage,
             server: Weak::new(),
+            raised: None,
             people: Arc::default(),
+        }
+    }
+
+    pub(crate) fn by(mut self, raised: Raised) -> Self {
+        self.raised = Some(raised);
+        self
+    }
+
+    /// How it became root, if it did.
+    pub fn raised(&self) -> Option<&Raised> {
+        self.raised.as_ref()
+    }
+
+    /// What root makes in the folder of somebody belongs to whom the folder belongs. Not everything
+    /// can be given away, and it is there all the same.
+    pub(crate) async fn give(&self, path: &RemotePath) {
+        let (Some(raised), Some(above)) = (&self.raised, path.parent()) else {
+            return;
+        };
+        let owner = self.storage.about(&above).await.ok();
+        let Some((user, group)) = owner.and_then(|about| about.numbers()) else {
+            return;
+        };
+        if (user, group) != (0, 0) {
+            // Never through a link: somebody may have put one there meanwhile.
+            let start = format!("chown -h {user}:{group} ");
+            let command = [start.as_bytes(), &quoted(path.as_bytes())].concat();
+            let _ = raised.answer(&self.server, &command, TOLD).await;
         }
     }
 
@@ -350,8 +382,12 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (storage, path) = (self.storage.clone(), path.clone());
-        on_net(async move { storage.make_folder(&path).await })
+        let (files, path) = (self.clone(), path.clone());
+        on_net(async move {
+            files.storage.make_folder(&path).await?;
+            files.give(&path).await;
+            Ok(())
+        })
     }
 
     /// Never replaces anything.

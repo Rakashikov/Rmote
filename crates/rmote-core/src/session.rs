@@ -29,14 +29,14 @@ use tokio::{
 
 use crate::{
     Address, Credential, Entry, Error, FileError, Files, FtpSettings, Hold, Hop, KeptSession,
-    Known, KnownHosts, Offer, Proxy, Route, Said, Secret, SeenCertificate, Shell, TERM, Vault, Way,
-    With,
+    Known, KnownHosts, Offer, Proxy, Raised, Route, Said, Secret, SeenCertificate, Shell, TERM,
+    Unraised, Vault, Way, With,
     completion::{self, Helper},
     file_work, files,
     health::{self, Health},
     kept,
     pulse::Pulse,
-    remote,
+    raise, remote,
     route::{self, Line, Refusal},
     secrets::Secrets,
     tmux,
@@ -264,6 +264,10 @@ pub(crate) enum Order {
         opened: oneshot::Sender<Result<Opened, Error>>,
     },
     /// The same.
+    Raise {
+        raised: Raised,
+        opened: oneshot::Sender<Result<Files, Unraised>>,
+    },
     Files {
         opened: oneshot::Sender<Result<Files, FileError>>,
     },
@@ -405,6 +409,18 @@ impl Session {
         let (opened, answer) = oneshot::channel();
         let _ = self.orders.send(Order::Files { opened });
         async move { answer.await.unwrap_or(Err(FileError::Lost)) }
+    }
+
+    /// The same as root, as far as `sudo` lets the user. Only when it works.
+    pub fn raise(
+        &self,
+        raised: &Raised,
+    ) -> impl Future<Output = Result<Files, Unraised>> + Send + use<> {
+        let (opened, answer) = oneshot::channel();
+        let raised = raised.clone();
+        let _ = self.orders.send(Order::Raise { raised, opened });
+        let lost = || Err(Unraised::Files(FileError::Lost));
+        async move { answer.await.unwrap_or_else(|_| lost()) }
     }
 
     /// How the server is. Takes a few seconds at most.
@@ -711,6 +727,7 @@ impl Worker {
                         Order::Answer(_)
                         | Order::Shell { .. }
                         | Order::Files { .. }
+                        | Order::Raise { .. }
                         | Order::Look { .. }
                         | Order::Ask { .. }
                         | Order::Helper { .. }
@@ -755,6 +772,7 @@ impl Worker {
                     Order::Reconnect
                     | Order::Shell { .. }
                     | Order::Files { .. }
+                    | Order::Raise { .. }
                     | Order::Look { .. }
                     | Order::Ask { .. }
                     | Order::Helper { .. }
@@ -1225,6 +1243,12 @@ impl Worker {
                         let answer = self.settings.times.files;
                         tokio::spawn(async move {
                             let _ = opened.send(files::open(server, wait, answer).await);
+                        });
+                    }
+                    Some(Order::Raise { raised, opened }) => {
+                        let (server, answer) = (server.clone(), self.settings.times.files);
+                        tokio::spawn(async move {
+                            let _ = opened.send(raise::open(server, raised, answer).await);
                         });
                     }
                     Some(Order::Look { seen }) => {

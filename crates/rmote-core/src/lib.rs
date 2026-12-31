@@ -20,6 +20,7 @@ mod lock;
 mod options;
 mod passwords;
 pub mod pulse;
+mod raise;
 mod remote;
 mod remote_path;
 mod route;
@@ -57,6 +58,7 @@ pub use options::{
     TerminalOptions, Through, What, Wsl,
 };
 pub use passwords::{Credential, Keeping, Passwords, Policy, With};
+pub use raise::{Raised, Unraised};
 pub use remote_path::{RemotePath, safe_name, shown};
 pub use secret::Secret;
 pub use secrets::{Keep, Offer};

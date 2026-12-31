@@ -7,6 +7,7 @@
 
 pub mod ftp;
 pub mod sftp;
+mod sudo;
 pub mod tmux;
 
 use std::{
@@ -81,8 +82,22 @@ pub struct Rules {
     pub tunnels: bool,
     /// Speaks to nobody who does not press his words together.
     pub only_compressed: bool,
+    /// Who may become root, and how.
+    pub sudo: Option<Sudo>,
     /// Says this instead of being a tmux.
     pub no_tmux: Option<&'static str>,
+}
+
+/// How the invented `sudo` behaves. It asks nobody without a password.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sudo {
+    pub password: Option<&'static str>,
+    /// Refuses everything but `su`.
+    pub only_su: bool,
+    /// Says this and ends, whatever it is asked.
+    pub says: Option<&'static str>,
+    /// There is no program for files.
+    pub no_files: bool,
 }
 
 impl Default for Rules {
@@ -98,6 +113,7 @@ impl Default for Rules {
             hangs_up_on_passwords: false,
             asks_on: false,
             files: None,
+            sudo: None,
             health: None,
             pulse: None,
             scripts: Vec::new(),
@@ -154,6 +170,8 @@ struct Shared {
     looks: AtomicUsize,
     /// Those that were neither about its health nor its pulse.
     scripts: Mutex<Vec<String>>,
+    /// Passwords that `sudo` has read.
+    sudo_tries: AtomicUsize,
     helpers: AtomicUsize,
     open_helpers: AtomicUsize,
     /// Where others went through here.
@@ -199,6 +217,7 @@ impl Server {
             sessions: AtomicUsize::new(0),
             looks: AtomicUsize::new(0),
             scripts: Mutex::default(),
+            sudo_tries: AtomicUsize::new(0),
             helpers: AtomicUsize::new(0),
             open_helpers: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
@@ -263,6 +282,10 @@ impl Server {
     /// What the clients have shown so far.
     pub fn offers(&self) -> Vec<String> {
         self.shared.offers.lock().unwrap().clone()
+    }
+
+    pub fn sudo_tries(&self) -> usize {
+        self.shared.sudo_tries.load(Ordering::SeqCst)
     }
 
     pub fn sign_ins(&self) -> usize {
@@ -613,6 +636,24 @@ impl server::Handler for Guest {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let ran = self.rules.files.as_ref().and_then(|tree| tree.run(command));
+        if let Some(rest) = command.strip_prefix(b"env LC_ALL=C sudo -S -p rmote-asks ") {
+            self.shared
+                .commands
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(command).into_owned());
+            session.channel_success(channel)?;
+            let channel = self.channels.remove(&channel).unwrap();
+            let (sudo, tree) = (self.rules.sudo, self.rules.files.clone());
+            tokio::spawn(sudo::run(
+                channel,
+                rest.to_vec(),
+                sudo,
+                tree,
+                self.shared.clone(),
+            ));
+            return Ok(());
+        }
         let command = String::from_utf8_lossy(command).into_owned();
         if command == "exec bash --norc --noprofile" {
             self.shared.helpers.fetch_add(1, Ordering::SeqCst);

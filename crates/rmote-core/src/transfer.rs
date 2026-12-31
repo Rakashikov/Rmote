@@ -152,9 +152,9 @@ pub fn upload(
     clash: Clash,
     told: &Arc<Progress>,
 ) -> impl Future<Output = Result<Outcome, FileError>> + Send + use<> {
-    let (storage, told) = (files.storage.clone(), told.clone());
+    let (files, told) = (files.clone(), told.clone());
     let (from, to) = (from.to_owned(), to.clone());
-    on_net(async move { send(&storage, &from, to, clash, &told).await })
+    on_net(async move { send(&files, &from, to, clash, &told).await })
 }
 
 /// From a server into a folder here, under a name that Windows can take.
@@ -184,12 +184,13 @@ pub(crate) fn download_to(
 }
 
 async fn send(
-    storage: &Arc<Storage>,
+    files: &Files,
     from: &Path,
     to: RemotePath,
     clash: Clash,
     told: &Arc<Progress>,
 ) -> Result<Outcome, FileError> {
+    let (storage, is_root) = (&files.storage, files.raised().is_some());
     let about = tokio::fs::metadata(from).await.map_err(here)?;
     if about.is_dir() {
         return Err(FileError::Io("This is a folder".to_owned()));
@@ -232,6 +233,23 @@ async fn send(
             target.write(&piece[..size]).await?;
             told.done.fetch_add(size as u64, Ordering::Relaxed);
         }
+        if is_root {
+            match (&old, to.parent()) {
+                // Whoever could read it before must still be able to, and nobody else.
+                (Some(old), _) => {
+                    if let Some(owner) = old.numbers() {
+                        target.give(owner, mode).await?;
+                    }
+                }
+                (None, Some(above)) => {
+                    let above = storage.about(&above).await.ok();
+                    if let Some(owner) = above.and_then(|above| above.numbers()) {
+                        let _ = target.give(owner, None).await;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
         target.finish().await?;
         // Not every server that says yes has everything.
         if let Storage::Ftp(_) = **storage
@@ -243,7 +261,7 @@ async fn send(
                 "The server has kept only a part of the file".to_owned(),
             ));
         }
-        if let Some(mode) = mode {
+        if let Some(mode) = mode.filter(|_| !is_root) {
             // The mask of the server may have taken some away. Not everyone may set them.
             let _ = storage.set_mode(&part.path, mode).await;
         }
