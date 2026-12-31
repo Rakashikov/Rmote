@@ -1,7 +1,7 @@
 //! The files of this computer, beside those of a server.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     fs, io,
     ops::Range,
     os::windows::fs::MetadataExt as _,
@@ -41,6 +41,7 @@ use crate::{
     loading,
     motion::Entrance,
     news::{self, News},
+    picking::Picking,
     theme,
     transfer_list::{self, Moved},
 };
@@ -96,11 +97,7 @@ pub struct LocalFiles {
     /// `None` for the list of the disks.
     path: Option<PathBuf>,
     items: Vec<Item>,
-    picked: BTreeSet<usize>,
-    cursor: usize,
-    anchor: usize,
-    /// The row that leads up is chosen, and no file.
-    is_above: bool,
+    picking: Picking,
     complaint: Option<SharedString>,
     reading: Option<Task<()>>,
     began: Instant,
@@ -165,10 +162,7 @@ impl LocalFiles {
             focus: cx.focus_handle(),
             path: None,
             items: Vec::new(),
-            picked: BTreeSet::new(),
-            cursor: 0,
-            anchor: 0,
-            is_above: false,
+            picking: Picking::default(),
             complaint: None,
             reading: None,
             began: Instant::now(),
@@ -194,7 +188,11 @@ impl LocalFiles {
     }
 
     pub fn picked(&self) -> Vec<PathBuf> {
-        let picked = self.picked.iter().filter_map(|ix| self.items.get(*ix));
+        let picked = self
+            .picking
+            .rows
+            .iter()
+            .filter_map(|ix| self.items.get(*ix));
         picked.map(|item| item.path.clone()).collect()
     }
 
@@ -260,18 +258,14 @@ impl LocalFiles {
             None => HashSet::new(),
         };
         let places = items.iter().enumerate();
-        self.picked = places
-            .filter(|(_, item)| names.contains(&item.path))
-            .map(|(ix, _)| ix)
-            .collect();
-        self.cursor = self.picked.first().copied().unwrap_or_default();
-        self.anchor = self.cursor;
-        self.is_above &= is_same && self.picked.is_empty();
+        let places = places.filter(|(_, item)| names.contains(&item.path));
+        let rows = places.map(|(ix, _)| ix).collect();
+        self.picking.arrive(rows, None, is_same);
         self.items = items;
         self.path = folder;
         if !is_same {
             self.scroll
-                .scroll_to_item(self.cursor, ScrollStrategy::Center);
+                .scroll_to_item(self.picking.cursor, ScrollStrategy::Center);
             let text = self.path.as_ref().map(|path| path.display().to_string());
             self.field.update(cx, |field, cx| {
                 field.set_value(text.unwrap_or_default(), window, cx);
@@ -295,53 +289,23 @@ impl LocalFiles {
     }
 
     fn pick(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
-        self.is_above = false;
-        self.cursor = ix;
-        if modifiers.shift {
-            self.picked = (self.anchor.min(ix)..=self.anchor.max(ix)).collect();
-        } else {
-            if !modifiers.secondary(cx) {
-                self.picked.clear();
-            }
-            if !self.picked.remove(&ix) {
-                self.picked.insert(ix);
-            }
-            self.anchor = ix;
-        }
+        self.picking
+            .pick(ix, modifiers.shift, modifiers.secondary(cx));
         cx.notify();
     }
 
     fn walk(&mut self, by: isize, is_range: bool, cx: &mut Context<Self>) {
-        let is_first = self.cursor == 0 && self.picked.contains(&0);
-        if by == -1 && !is_range && (is_first || self.items.is_empty()) {
-            self.stand_above(cx);
-            return;
+        let (count, has_above) = (self.items.len(), self.path.is_some());
+        if let Some(to) = self.picking.walk(by, is_range, count, has_above) {
+            self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
         }
-        let Some(last) = self.items.len().checked_sub(1) else {
-            return;
-        };
-        let to = if self.picked.is_empty() && matches!(by, 1 | -1) {
-            self.cursor
-        } else {
-            self.cursor.saturating_add_signed(by)
-        };
-        let to = to.min(last);
-        let held = Modifiers {
-            shift: is_range,
-            ..Modifiers::default()
-        };
-        self.picked.clear();
-        self.pick(to, held, cx);
-        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
     /// On the row that leads up, if there is one.
     fn stand_above(&mut self, cx: &mut Context<Self>) {
         if self.path.is_some() {
-            self.picked.clear();
-            self.cursor = 0;
-            self.anchor = 0;
-            self.is_above = true;
+            self.picking.stand_above();
             cx.notify();
         }
     }
@@ -349,7 +313,7 @@ impl LocalFiles {
     /// Above a disk there are the others, and no file can go there.
     fn render_above(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let above = self.path.as_ref()?.parent().map(Path::to_owned);
-        let is_lit = self.is_above && self.picked.is_empty();
+        let is_lit = self.picking.is_above();
         let row = controls::way_up("one up here", is_lit, cx)
             .test_support()
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -412,7 +376,7 @@ impl LocalFiles {
     pub fn can_send(&self, cx: &App) -> bool {
         let server = self.server.read(cx);
         self.path.is_some()
-            && !self.picked.is_empty()
+            && !self.picking.is_empty()
             && server.path().is_some()
             && server.connection.read(cx).works()
     }
@@ -438,7 +402,7 @@ impl LocalFiles {
             return div().into_any_element();
         };
         let colors = cx.theme();
-        let is_picked = self.picked.contains(&ix);
+        let is_picked = self.picking.has(ix);
         let carried = if is_picked {
             self.picked()
         } else {
@@ -507,10 +471,14 @@ impl LocalFiles {
     /// What there is, or what is picked of it.
     fn foot(&self) -> String {
         let all = |item: &Item| (item.is_folder, item.size);
-        if self.picked.is_empty() {
+        if self.picking.is_empty() {
             return file_kind::sum(self.items.iter().map(all));
         }
-        let picked = self.picked.iter().filter_map(|ix| self.items.get(*ix));
+        let picked = self
+            .picking
+            .rows
+            .iter()
+            .filter_map(|ix| self.items.get(*ix));
         format!("{} picked", file_kind::sum(picked.map(all)))
     }
 
@@ -647,13 +615,15 @@ impl Render for LocalFiles {
                         this.walk(isize::MAX, false, cx);
                     }))
                     .on_action(cx.listener(|this, _: &FileAll, _, cx| {
-                        this.picked = (0..this.items.len()).collect();
+                        this.picking.pick_all(this.items.len());
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &FileEnter, window, cx| {
-                        if this.is_above && this.picked.is_empty() {
+                        if this.picking.is_above() {
                             this.go_up(window, cx);
-                        } else if let [ix] = this.picked.iter().copied().collect::<Vec<_>>()[..] {
+                        } else if let [ix] =
+                            this.picking.rows.iter().copied().collect::<Vec<_>>()[..]
+                        {
                             this.enter(ix, window, cx);
                         }
                     }))

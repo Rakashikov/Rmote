@@ -36,6 +36,7 @@ mod palette;
 pub mod panes;
 pub mod passwords_window;
 mod past;
+mod picking;
 pub mod place;
 mod popup;
 mod properties;
