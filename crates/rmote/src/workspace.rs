@@ -42,6 +42,7 @@ use crate::{
         CONTEXT, ClosePane, CloseTab, Duplicate, NewConnection, NewTab, NextTab, PreviousTab,
         QuickConnect, Quit, Reach, ShowPalette, ShowPasswords, ShowSettings, ToggleFiles,
     },
+    answer::answering,
     block_view::{ended_with, lasts},
     completion_list::Sight,
     connection::{Arrived, Connection, StatusChanged, seconds_until},
@@ -2682,22 +2683,28 @@ impl Workspace {
                     .border_r_1()
                     .border_color(cx.theme().border)
                     .child(
-                        controls::icon("send")
-                            .icon(IconName::ArrowRight)
-                            .tooltip("Upload what is picked on this computer")
-                            .disabled(!can_send)
-                            .on_click(move |_, window, cx| {
-                                from.update(cx, |local, cx| local.send(window, cx));
-                            }),
+                        answering(
+                            "send",
+                            IconName::ArrowRight,
+                            controls::icon("send")
+                                .tooltip("Upload what is picked on this computer")
+                                .disabled(!can_send),
+                        )
+                        .on_click(move |_, window, cx| {
+                            from.update(cx, |local, cx| local.send(window, cx));
+                        }),
                     )
                     .child(
-                        controls::icon("fetch")
-                            .icon(IconName::ArrowLeft)
-                            .tooltip("Download what is picked on the server")
-                            .disabled(!can_fetch)
-                            .on_click(move |_, window, cx| {
-                                to.update(cx, |files, cx| files.download(false, window, cx));
-                            }),
+                        answering(
+                            "fetch",
+                            IconName::ArrowLeft,
+                            controls::icon("fetch")
+                                .tooltip("Download what is picked on the server")
+                                .disabled(!can_fetch),
+                        )
+                        .on_click(move |_, window, cx| {
+                            to.update(cx, |files, cx| files.download(false, window, cx));
+                        }),
                     ),
             )
             .child(div().flex_1().min_w_0().child(files.clone()))

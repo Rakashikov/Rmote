@@ -22,6 +22,7 @@ use gpui_kit::{
 use rmote_core::{Clash, Direction, RemotePath, State, Transfer};
 
 use crate::{
+    answer::answering,
     connection::Connection,
     controls,
     effects::{self, Spot},
@@ -280,10 +281,16 @@ impl FilePanel {
                 }),
             )
             .child(
-                button("refresh files", IconName::RefreshCw)
-                    .disabled(!self.connection.read(cx).works())
-                    .tooltip("Read the folder again (F5)")
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                answering(
+                    "refresh files",
+                    IconName::RefreshCw,
+                    controls::icon("refresh files")
+                        .disabled(!self.connection.read(cx).works())
+                        .tooltip("Read the folder again (F5)"),
+                )
+                .busy(self.is_reading())
+                .good(Some(!self.has_complaint()))
+                .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .child(
                 button("upload", IconName::Upload)

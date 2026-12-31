@@ -294,6 +294,14 @@ impl FilePanel {
         self.files.clone()
     }
 
+    pub(crate) fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    pub(crate) fn has_complaint(&self) -> bool {
+        self.complaint.is_some()
+    }
+
     /// Something can be done with them now.
     pub(crate) fn is_ready(&self, cx: &App) -> bool {
         self.files.is_some() && self.works(cx)

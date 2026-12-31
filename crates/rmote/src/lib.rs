@@ -1,6 +1,7 @@
 //! The RMote application: windows and views over `rmote-core` and `rmote-terminal`.
 
 pub mod actions;
+mod answer;
 mod arrival;
 mod block_view;
 mod boxes;

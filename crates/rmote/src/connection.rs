@@ -289,6 +289,11 @@ impl Connection {
         matches!(self.status, Status::Works { .. })
     }
 
+    /// Nobody has to do anything yet.
+    pub fn is_on_its_way(&self) -> bool {
+        matches!(self.status, Status::Connecting | Status::SigningIn)
+    }
+
     /// It has ended, and only the user can begin it again.
     pub fn is_over(&self) -> bool {
         matches!(self.status, Status::Refused { .. } | Status::Closed)

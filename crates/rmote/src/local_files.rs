@@ -34,6 +34,7 @@ use crate::{
         FILE_PATH, FILES, FileAll, FileDown, FileEnter, FileFirst, FileLast, FilePageDown,
         FilePageUp, FileParent, FilePickDown, FilePickUp, FileRefresh, FileUp,
     },
+    answer::answering,
     controls,
     file_kind::{self, FileKind},
     file_panel::{FilePanel, bytes, day_of},
@@ -540,6 +541,18 @@ impl LocalFiles {
                             .bordered(false)
                             .h(theme::SIDEBAR_FIELD),
                     ),
+            )
+            .child(
+                answering(
+                    "refresh here",
+                    IconName::RefreshCw,
+                    controls::icon("refresh here").tooltip("Read the folder again (F5)"),
+                )
+                .busy(self.reading.is_some())
+                .good(Some(self.complaint.is_none()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.go(this.path.clone(), None, window, cx);
+                })),
             )
             .child(
                 Button::new("disks")

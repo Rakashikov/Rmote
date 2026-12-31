@@ -15,6 +15,8 @@ use gpui_kit::{
 
 use crate::{
     actions::{ShowSnippets, SplitDown, SplitRight},
+    answer::answering,
+    connection::Connection,
     controls::{self, dot},
     server_list::ServerList,
     session_dialog::Kind,
@@ -195,11 +197,24 @@ impl Workspace {
                 .into_any_element(),
         );
         if reach.is_remote {
+            let connection = self.connection(cx).map(|connection| connection.read(cx));
+            let is_on_its_way = connection.is_some_and(Connection::is_on_its_way);
+            // While it asks something nobody knows how it ends.
+            let outcome = connection.and_then(|connection| {
+                (connection.works() || connection.is_over()).then(|| connection.works())
+            });
             tools.push(
-                tool("reconnect", "Reconnect", IconName::RefreshCw)
-                    .tooltip("End this connection and begin a new one")
-                    .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx)))
-                    .into_any_element(),
+                answering(
+                    "reconnect",
+                    IconName::RefreshCw,
+                    controls::tool("reconnect")
+                        .when(has_words, |tool| tool.label("Reconnect"))
+                        .tooltip("End this connection and begin a new one"),
+                )
+                .busy(is_on_its_way)
+                .good(outcome)
+                .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx)))
+                .into_any_element(),
             );
             tools.push(
                 tool("disconnect", "Disconnect", IconName::Unplug)
