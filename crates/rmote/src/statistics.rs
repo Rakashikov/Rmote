@@ -18,7 +18,9 @@ use rmote_core::{
 use crate::{
     connection::{Connection, StatusChanged},
     graph::{self, Points},
+    motion,
     settings::{self, Part},
+    theme,
 };
 
 /// The history of every graph, in seconds.
@@ -33,6 +35,8 @@ const DETAILS: Duration = Duration::from_secs(10);
 const REST: Duration = Duration::from_secs(30);
 /// A busy processor is worth a word only after so many seconds.
 const LONG: f64 = 10.;
+/// How long the graphs need to follow.
+const GLIDE: Duration = Duration::from_millis(700);
 
 /// The pages of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,6 +165,8 @@ pub struct Statistics {
     /// When they were seen, by the clock of the server.
     programs_at: f64,
     history: VecDeque<Point>,
+    /// When the newest came, and where the graphs ended before.
+    came: Option<(Instant, f64)>,
     last: Option<SharedString>,
     pub services: Told<Services>,
     pub containers: Told<Containers>,
@@ -191,6 +197,7 @@ impl Statistics {
             programs: None,
             programs_at: 0.,
             history: VecDeque::new(),
+            came: None,
             last: None,
             services: Told::default(),
             containers: Told::default(),
@@ -352,12 +359,13 @@ impl Statistics {
 
     fn hear(&mut self, looks: Looks, said: Result<Moment, Quiet>, cx: &mut Context<Self>) {
         self.is_asking = false;
-        let every = u64::from(settings::get(cx).looks_every.max(1));
-        let every = Duration::from_secs(if self.page.is_some() {
-            every.min(2)
+        let choices = settings::get(cx);
+        let every = if self.page.is_some() {
+            choices.window_looks_every
         } else {
-            every
-        });
+            choices.looks_every
+        };
+        let every = Duration::from_secs(every.max(1).into());
         let pause = match said {
             Ok(moment) => {
                 let is_first = self.sight != Sight::Known;
@@ -412,6 +420,7 @@ impl Statistics {
 
     fn keep(&mut self, mut moment: Moment) {
         let at = moment.up.as_secs_f64();
+        self.came = Some((Instant::now(), self.end()));
         // It was started again: its clock begins anew.
         if self.history.back().is_some_and(|last| last.at > at) {
             self.history.clear();
@@ -449,6 +458,28 @@ impl Statistics {
     /// The right end of the graphs.
     pub fn end(&self) -> f64 {
         self.history.back().map_or(0., |last| last.at)
+    }
+
+    /// The right end while the graphs glide on to the newest figures, and whether they still do.
+    pub fn gliding_end(&self) -> (f64, bool) {
+        let end = self.end();
+        let Some((came, before)) = self.came else {
+            return (end, false);
+        };
+        let part = motion::part(came.elapsed(), GLIDE);
+        // After a pause there is nothing to follow with the eyes.
+        if part >= 1. || !(0. ..theme::GRAPH_GAP).contains(&(end - before)) {
+            return (end, false);
+        }
+        (
+            end - (end - before) * f64::from(1. - motion::settle(part)),
+            true,
+        )
+    }
+
+    /// Asks now, and goes on with the pace that was chosen.
+    pub(crate) fn change_pace(&mut self, cx: &mut Context<Self>) {
+        self.hurry(cx);
     }
 
     /// The last seconds, in so many points at most.

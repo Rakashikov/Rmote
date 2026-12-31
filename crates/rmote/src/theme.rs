@@ -14,6 +14,8 @@ use rmote_terminal::{Colors, Ink};
 
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{Kind, Part};
+
 use crate::{place::WindowPlace, settings::Choices};
 
 const FONT: &str = "Geist";
@@ -118,6 +120,8 @@ pub const DIALOG_FRAME: Pixels = px(190.);
 pub const SETTINGS_WIDTH: Pixels = px(760.);
 pub const SETTINGS_HEIGHT: Pixels = px(430.);
 pub const SETTINGS_NAV: Pixels = px(148.);
+/// A part of the statistics bar, in the settings.
+pub const PART_HEIGHT: Pixels = px(34.);
 pub const SETTING_HEIGHT: Pixels = px(54.);
 pub const NUMBER_WIDTH: Pixels = px(48.);
 /// Of what lies in a field.
@@ -708,16 +712,17 @@ pub fn of_memory() -> Hsla {
 }
 
 /// Nothing to hear for longer than this leaves a gap in a graph.
-pub const GRAPH_GAP: f64 = 25.;
+pub const GRAPH_GAP: f64 = 38.;
 pub const GRAPH_LINE: Pixels = px(1.6);
 pub const GRAPH_HEIGHT: Pixels = px(120.);
 pub const GRAPH_SMALL: Pixels = px(44.);
 pub const SPARK_WIDTH: Pixels = px(64.);
 pub const SPARK_HEIGHT: Pixels = px(16.);
-pub const STATISTICS_BAR: Pixels = px(28.);
-/// Figures that change must not push what follows them.
-pub const STATISTICS_PERCENT: Pixels = px(34.);
-pub const STATISTICS_SPEED: Pixels = px(72.);
+pub const STATISTICS_BAR: Pixels = px(44.);
+/// Of the button at the end of the bar.
+pub const STATISTICS_MORE: Pixels = px(36.);
+/// The words when there are no figures.
+pub const STATISTICS_NAME: Pixels = px(120.);
 pub const STATISTICS_CARD: Pixels = px(330.);
 pub const STATISTICS_CORE: Pixels = px(150.);
 pub const STATISTICS_TILE: Pixels = px(172.);
@@ -725,6 +730,19 @@ pub const STATISTICS_NUMBER: Pixels = px(84.);
 pub const STATISTICS_WORD: Pixels = px(128.);
 pub const STATISTICS_LABEL: Pixels = px(190.);
 pub const METER_HEIGHT: Pixels = px(6.);
+
+/// How wide a part of the bar is. It never depends on the figures, so nothing jumps.
+pub fn part_width(part: Part, kind: Kind) -> Pixels {
+    px(match (part, kind) {
+        (Part::Processor, Kind::Graph) => 124.,
+        (Part::Processor, _) => 104.,
+        (Part::Memory, _) => 176.,
+        (Part::Network, _) => 190.,
+        (Part::Disks, _) => 112.,
+        (Part::Uptime, _) => 100.,
+        (Part::People, _) => 104.,
+    })
+}
 
 pub fn statistics_size() -> Size<Pixels> {
     size(px(1120.), px(760.))

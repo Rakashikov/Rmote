@@ -60,7 +60,8 @@ use crate::{
     place::{Place, TabPlace, WindowPlace},
     questions, remembering,
     server_list::ServerList,
-    session_dialog, settings, settings_window,
+    session_dialog, settings,
+    settings_window::{self, Section},
     sidebar::{Folded, Sidebar, Wish},
     sidebar_questions, snippets,
     terminal::{Finished, Source, State, Terminal, TerminalEvent},
@@ -639,9 +640,18 @@ impl Workspace {
     }
 
     pub(crate) fn show_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_of(Section::Appearance, window, cx);
+    }
+
+    pub(crate) fn show_settings_of(
+        &self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (keeper, this) = (self.keeper.clone(), cx.entity().downgrade());
         window.defer(cx, move |window, cx| {
-            settings_window::open(keeper, this, window, cx);
+            settings_window::open(section, keeper, this, window, cx);
         });
     }
 
@@ -2549,6 +2559,7 @@ impl Workspace {
                         _ => middle.child(self.render_panes(tab, cx)),
                     }),
             )
+            .children(self.statistics_bar(cx))
             .into_any_element()
     }
 
@@ -2855,7 +2866,6 @@ impl Render for Workspace {
                     }))
                     .children(self.render_right_edge(window, cx)),
             )
-            .children(self.statistics_bar(cx))
             .child(self.render_status(cx))
             .child(self.effects.clone())
             .child(self.intro.clone())

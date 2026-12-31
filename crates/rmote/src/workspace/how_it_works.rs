@@ -11,8 +11,9 @@ use super::Workspace;
 use crate::{
     connection::Connection,
     settings,
+    settings_window::Section,
     statistics::{Page, Statistics},
-    statistics_bar::{ShowPage, StatisticsBar},
+    statistics_bar::{Customize, ShowPage, StatisticsBar},
     statistics_window::StatisticsWindow,
     theme,
 };
@@ -50,6 +51,10 @@ impl Workspace {
             this.show_works(id, *page, window, cx);
         })
         .detach();
+        cx.subscribe_in(&bar, window, |this, _, _: &Customize, window, cx| {
+            this.show_settings_of(Section::Statistics, window, cx);
+        })
+        .detach();
         self.works.bars.insert(id, bar.clone());
         bar
     }
@@ -68,7 +73,12 @@ impl Workspace {
             self.bar_of(connection, window, cx);
         }
         let shown = shown.map(|connection| connection.entity_id());
+        let is_split = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.panes.len() > 1);
         for (id, bar) in &self.works.bars {
+            bar.update(cx, |bar, cx| bar.name_itself(is_split, cx));
             let statistics = bar.read(cx).statistics().clone();
             statistics.update(cx, |this, cx| this.show_in_bar(shown == Some(*id), cx));
         }

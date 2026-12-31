@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
 use rmote::{
-    settings::{self, Part},
+    settings::{self, Kind, Part},
     statistics::{Page, Sight, Statistics},
     statistics_window::StatisticsWindow,
 };
@@ -79,7 +79,7 @@ async fn with(pulse: Option<server::Pulses>, cx: &mut TestAppContext) -> (Before
     let window = before.open(cx).await;
     window.befriend();
     cx.update(|cx| settings::change(cx, |choices| choices.greets = false));
-    window.resize(1500., 900., cx);
+    window.resize(1900., 900., cx);
     window.click(("host", host.id), cx);
     window.prompt(cx);
     (before, window)
@@ -185,6 +185,57 @@ async fn nothing_is_asked_when_nobody_looks(cx: &mut TestAppContext) {
     window.keys("ctrl-shift-n", cx);
     window.until("the end", cx, |_| before.server.pulses()[1] == 0);
     assert!(!window.sees("statistics bar", cx));
+}
+
+#[gpui_kit::test]
+async fn the_line_stands_only_below_the_terminal_and_never_jumps(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    let place = |id: &'static str, cx: &mut TestAppContext| {
+        window.in_window(cx, |window, _| window.find(id).bounds())
+    };
+    let (bar, list) = (place("statistics bar", cx), place("sidebar", cx));
+    assert!(bar.left() >= list.right(), "not below the list of servers");
+    assert!(list.bottom() >= bar.bottom());
+    let before = place("bar Network", cx);
+    let end = window.knows(cx, Statistics::end);
+    window.waits("other figures", cx, |this| this.end() > end);
+    assert_eq!(place("bar Network", cx), before);
+    // The user puts it in order, and it is seen at once.
+    cx.update(|cx| {
+        settings::change(cx, |choices| {
+            choices.move_part(Part::Network, Part::Processor);
+            choices.change_part(Part::Memory, |one| one.kind = Kind::Text);
+        });
+    });
+    window.in_window(cx, |_, _| {});
+    assert!(place("bar Network", cx).left() < place("bar CPU", cx).left());
+    // In a small window the last ones go, each as a whole.
+    window.resize(1100., 900., cx);
+    window.let_time_pass(cx);
+    assert!(window.sees("bar Network", cx) && !window.sees("bar Users", cx));
+    let (last, bar) = (place("bar Network", cx), place("statistics bar", cx));
+    assert!(last.right() <= bar.right());
+}
+
+#[gpui_kit::test]
+async fn the_settings_order_the_line(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    window.click("more statistics", cx);
+    window.let_time_pass(cx);
+    window.click_label("Customize…", cx);
+    window.until_seen("part CPU", cx);
+    window.let_time_pass(cx);
+    window.click("down CPU", cx);
+    window.click("show Memory", cx);
+    let parts = |cx: &mut TestAppContext| cx.update(|cx| settings::get(cx).bar_parts());
+    let known = parts(cx);
+    assert_eq!(known[1].part, Part::Processor);
+    assert!(known[0].part == Part::Memory && !known[0].is_shown);
+    window.click("reset bar", cx);
+    assert_eq!(parts(cx)[0].part, Part::Processor);
+    assert!(parts(cx)[1].is_shown);
 }
 
 #[gpui_kit::test]
@@ -315,7 +366,9 @@ async fn a_card_tells_more_under_the_mouse(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn every_server_has_one_window_with_everything(cx: &mut TestAppContext) {
     let (_before, window) = with(Some(beat), cx).await;
-    window.click("open statistics", cx);
+    window.click("more statistics", cx);
+    window.let_time_pass(cx);
+    window.click_label("Open Statistics", cx);
     let works = window.works(cx);
     window.waits("the figures", cx, |this| {
         cpu(this) && this.services.known().is_some() && this.machine.known().is_some()
@@ -346,7 +399,21 @@ async fn every_server_has_one_window_with_everything(cx: &mut TestAppContext) {
         works.window.click(page, cx);
         works.window.until_seen(id, cx);
     }
-    works.window.click("1 hour", cx);
+    for (list, choice) in [("show last", "1 hour"), ("refresh every", "5 s")] {
+        works.window.click(list, cx);
+        works.window.let_time_pass(cx);
+        works.window.click_label(choice, cx);
+        works.window.let_time_pass(cx);
+    }
+    let paces = cx.update(|cx| {
+        let choices = settings::get(cx);
+        (choices.window_looks_every, choices.looks_every)
+    });
+    assert_eq!(
+        paces,
+        (5, 2),
+        "the line below the terminal has a pace of its own"
+    );
     works
         .window
         .in_window(cx, |window, cx| window.hover("graph cpu", cx));

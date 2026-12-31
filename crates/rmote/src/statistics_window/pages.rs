@@ -24,7 +24,7 @@ use crate::{
     file_panel::bytes,
     graph::{MOST_SMALL, spark},
     statistics::{DISK, Track, real},
-    statistics_bar::{level, meter, percent, speed, uptime},
+    statistics_bar::{gliding_meter, level, percent, speed, uptime},
     theme,
 };
 
@@ -170,7 +170,7 @@ impl StatisticsWindow {
         let used = self.line("Memory", theme::of_memory(), Track::Memory, cx);
         let of_memory = v_flex()
             .gap_1()
-            .child(self.graph("graph memory", vec![used], Some(100.), percent, cx))
+            .child(self.graph("graph memory", vec![used], Some(100.), percent))
             .into_any_element();
         let title = room(memory.map(|it| it.room()));
         let title = title.map_or_else(|| "Memory".to_owned(), |room| format!("Memory: {room}"));
@@ -180,7 +180,7 @@ impl StatisticsWindow {
             both(
                 part(
                     "Processor",
-                    self.graph("graph cpu", vec![cpu], Some(100.), percent, cx),
+                    self.graph("graph cpu", vec![cpu], Some(100.), percent),
                     cx,
                 ),
                 part(title, of_memory, cx),
@@ -203,7 +203,7 @@ impl StatisticsWindow {
             self.line("Down", theme::comes_in(), Track::Down, cx),
             self.line("Up", theme::goes_out(), Track::Up, cx),
         ];
-        self.graph(id, lines, None, speed, cx)
+        self.graph(id, lines, None, speed)
     }
 
     fn disk_traffic(&self, id: &'static str, cx: &App) -> AnyElement {
@@ -211,7 +211,7 @@ impl StatisticsWindow {
             self.line("Read", theme::comes_in(), Track::Read, cx),
             self.line("Written", theme::goes_out(), Track::Written, cx),
         ];
-        self.graph(id, lines, None, speed, cx)
+        self.graph(id, lines, None, speed)
     }
 
     pub(super) fn processor(&self, cx: &App) -> Vec<AnyElement> {
@@ -268,16 +268,27 @@ impl StatisticsWindow {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(spark(
-                            statistics.track(Track::Core(ix), self.span.seconds(), MOST_SMALL),
-                            statistics.end(),
-                            self.span.seconds(),
-                            colors.primary,
-                        ))
-                        .child(meter(
+                        .child(
+                            spark(
+                                vec![(
+                                    colors.primary,
+                                    statistics.track(
+                                        Track::Core(ix),
+                                        self.span.seconds() + theme::GRAPH_GAP,
+                                        MOST_SMALL,
+                                    ),
+                                )],
+                                self.end,
+                                self.span.seconds(),
+                                Some(100.),
+                            )
+                            .flex_none()
+                            .w(theme::SPARK_WIDTH),
+                        )
+                        .child(gliding_meter(
+                            format!("meter of core {ix}"),
                             core.map_or(0., |core| core.busy().into()),
                             colors.primary,
-                            cx,
                         )),
                 )
         });
@@ -290,14 +301,14 @@ impl StatisticsWindow {
         let mut parts = vec![
             part(
                 "All cores together",
-                self.graph("graph cpu", lines, Some(100.), percent, cx),
+                self.graph("graph cpu", lines, Some(100.), percent),
                 cx,
             ),
             part("Now", now, cx),
             part("Every core", cores, cx),
             part(
                 title.unwrap_or_else(|| "Load".to_owned()),
-                self.graph("graph load", load, None, |load| format!("{load:.2}"), cx),
+                self.graph("graph load", load, None, |load| format!("{load:.2}")),
                 cx,
             ),
         ];
@@ -349,7 +360,11 @@ impl StatisticsWindow {
             h_flex()
                 .gap_3()
                 .child(div().flex_none().w(theme::STATISTICS_LABEL).child(name))
-                .child(div().flex_1().child(meter(share(size), color, cx)))
+                .child(div().flex_1().child(gliding_meter(
+                    format!("meter of {name}"),
+                    share(size),
+                    color,
+                )))
                 .child(
                     div()
                         .flex_none()
@@ -382,7 +397,7 @@ impl StatisticsWindow {
         vec![
             part(
                 format!("Memory: {}", of_room(memory.room())),
-                self.graph("graph memory", lines, Some(100.), percent, cx),
+                self.graph("graph memory", lines, Some(100.), percent),
                 cx,
             ),
             part(
@@ -444,7 +459,11 @@ impl StatisticsWindow {
                                 .child(format!("{}, {} free", of_room(one.room), bytes(free))),
                         ),
                 )
-                .child(meter(real(percent), color.unwrap_or(colors.primary), cx))
+                .child(gliding_meter(
+                    format!("meter of {}", one.place),
+                    real(percent),
+                    color.unwrap_or(colors.primary),
+                ))
         });
         v_flex().gap_3().children(places).into_any_element()
     }

@@ -13,6 +13,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, StyledExt as _, TitleBar, h_flex,
         input::{InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         v_flex,
     },
     div,
@@ -20,10 +21,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    controls::{self, Segment},
+    controls,
     graph::{Graph, Line, MOST},
-    motion::{Entrance, Slider},
-    settings::Held,
+    motion::{self, Entrance, Slider},
+    settings::{self, Held},
     statistics::{Page, Sight, Statistics, Track},
     theme,
 };
@@ -88,11 +89,15 @@ pub enum Span {
 }
 
 impl Span {
-    const ALL: [(Self, &'static str); 3] = [
-        (Self::Short, "2 min"),
-        (Self::Middle, "10 min"),
-        (Self::Long, "1 hour"),
-    ];
+    const ALL: [Self; 3] = [Self::Short, Self::Middle, Self::Long];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Short => "2 min",
+            Self::Middle => "10 min",
+            Self::Long => "1 hour",
+        }
+    }
 
     fn seconds(self) -> f64 {
         match self {
@@ -107,6 +112,8 @@ pub struct StatisticsWindow {
     statistics: Entity<Statistics>,
     page: Page,
     span: Span,
+    /// The right end of the graphs in this picture.
+    end: f64,
     slider: Slider,
     backdrop: Entity<crate::effects::Backdrop>,
     entrance: Entrance<Page>,
@@ -144,6 +151,7 @@ impl StatisticsWindow {
         Self {
             page,
             span: Span::Short,
+            end: 0.,
             slider: Slider::default(),
             entrance: Entrance::default(),
             backdrop: crate::effects::Backdrop::new(false, cx),
@@ -193,7 +201,10 @@ impl StatisticsWindow {
         Line {
             name,
             color,
-            points: self.known(cx).track(track, self.span.seconds(), MOST),
+            // A little more: while the graph glides on, its left end is further back.
+            points: self
+                .known(cx)
+                .track(track, self.span.seconds() + theme::GRAPH_GAP, MOST),
         }
     }
 
@@ -203,13 +214,12 @@ impl StatisticsWindow {
         lines: Vec<Line>,
         most: Option<f64>,
         tell: fn(f64) -> String,
-        cx: &App,
     ) -> AnyElement {
         Graph {
             id: id.into(),
             lines,
             span: self.span.seconds(),
-            end: self.known(cx).end(),
+            end: self.end,
             most,
             height: theme::GRAPH_HEIGHT,
             tell,
@@ -268,22 +278,51 @@ impl StatisticsWindow {
             (true, Sight::Known) => match self.page {
                 Page::Services | Page::Containers => "Every 10 seconds, while it is in sight",
                 Page::System => "Every minute, while it is in sight",
-                _ => "Every 2 seconds, while this window is open",
+                _ => "",
             }
             .to_owned(),
             (true, Sight::Silent) => "The server is slow to answer".to_owned(),
             (true, Sight::Full) => "The server allows no more sessions".to_owned(),
             (true, Sight::Unknown) => String::new(),
         };
-        let spans = Span::ALL.map(|(span, label)| {
-            let view = cx.entity();
-            Segment::new(label, self.span == span, move |_, cx| {
-                view.update(cx, |this, cx| {
-                    this.span = span;
-                    cx.notify();
-                });
-            })
-        });
+        let quiet = |text: &'static str| {
+            div()
+                .flex_none()
+                .text_color(colors.muted_foreground)
+                .child(text)
+        };
+        let every = settings::get(cx).window_looks_every;
+        let statistics = self.statistics.clone();
+        let paces = controls::action("refresh every")
+            .label(format!("{every} s"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                [1, 2, 5, 10, 30].into_iter().fold(menu, |menu, pace| {
+                    let statistics = statistics.clone();
+                    let item = PopupMenuItem::new(format!("{pace} s")).checked(pace == every);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        settings::change(cx, move |choices| choices.window_looks_every = pace);
+                        statistics.update(cx, |this, cx| this.change_pace(cx));
+                    }))
+                })
+            });
+        let (view, span) = (cx.entity(), self.span);
+        let spans = controls::action("show last")
+            .label(span.name())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                Span::ALL.into_iter().fold(menu, |menu, one| {
+                    let view = view.clone();
+                    let item = PopupMenuItem::new(one.name()).checked(one == span);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.span = one;
+                            cx.notify();
+                        });
+                    }))
+                })
+            });
+        let has_pace = !matches!(self.page, Page::Services | Page::Containers | Page::System);
         h_flex()
             .flex_none()
             .gap_3()
@@ -299,8 +338,11 @@ impl StatisticsWindow {
                     .text_color(colors.muted_foreground)
                     .child(state),
             )
+            .when(has_pace, |head| {
+                head.child(quiet("Refresh every")).child(paces)
+            })
             .when(self.page.has_graphs(), |head| {
-                head.child(controls::segments("span", spans))
+                head.child(quiet("Show last")).child(spans)
             })
     }
 
@@ -356,6 +398,15 @@ impl Focusable for StatisticsWindow {
 impl Render for StatisticsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.entrance.update(self.page, window, cx);
+        let (end, is_gliding) = self.known(cx).gliding_end();
+        self.end = if motion::is_smooth(cx) && self.page.has_graphs() {
+            if is_gliding {
+                window.request_animation_frame();
+            }
+            end
+        } else {
+            self.known(cx).end()
+        };
         let name = self.known(cx).name(cx);
         let page = self.render_page(cx);
         let colors = cx.theme();

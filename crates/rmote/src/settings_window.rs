@@ -6,15 +6,15 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariant},
-        checkbox::Checkbox,
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
         v_flex,
     },
     div,
+    prelude::FluentBuilder as _,
 };
 use rmote_core::{Policy, Scheme};
 use rmote_terminal::Ink;
@@ -22,6 +22,7 @@ use rmote_terminal::Ink;
 use crate::{
     controls::{self, Segment},
     keeper::Keeper,
+    local_files::Load,
     motion::{Entrance, Motion, Slider},
     popup,
     remembering::{self, Count},
@@ -32,7 +33,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub(crate) enum Section {
     General,
     Appearance,
     Terminal,
@@ -84,13 +85,14 @@ struct SettingsView {
     _subscriptions: [Subscription; 2],
 }
 
-pub fn open(
+pub(crate) fn open(
+    section: Section,
     keeper: Entity<Keeper>,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let view = cx.new(|cx| SettingsView::new(keeper, workspace, cx));
+    let view = cx.new(|cx| SettingsView::new(section, keeper, workspace, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title("Settings")
@@ -127,6 +129,7 @@ fn toggle(
 
 impl SettingsView {
     fn new(
+        section: Section,
         keeper: Entity<Keeper>,
         workspace: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
@@ -138,7 +141,7 @@ impl SettingsView {
         let mut this = Self {
             count: None,
             counting: None,
-            section: Section::Appearance,
+            section,
             slider: Slider::default(),
             entrance: Entrance::default(),
             fonts: fonts.map(SharedString::from).collect(),
@@ -472,21 +475,6 @@ impl SettingsView {
     }
 
     fn statistics(choices: &Choices, cx: &App) -> Vec<AnyElement> {
-        let parts = Part::ALL.map(|part| {
-            let is_shown = !choices.hidden_parts.contains(&part);
-            Checkbox::new(part.name())
-                .label(part.name())
-                .checked(is_shown)
-                .on_click(move |is_on, _, cx| {
-                    let is_on = *is_on;
-                    settings::change(cx, move |choices| {
-                        choices.hidden_parts.retain(|one| *one != part);
-                        if !is_on {
-                            choices.hidden_parts.push(part);
-                        }
-                    });
-                })
-        });
         let paces = [2, 5, 10].map(|every| {
             let label = format!("{every} s");
             choice(label, choices.looks_every == every, move |choices| {
@@ -501,15 +489,10 @@ impl SettingsView {
                 |choices, is_on| choices.shows_statistics = is_on,
                 cx,
             ),
-            controls::setting(
-                "What it shows",
-                "In a small window the last ones go first",
-                h_flex().gap_3().children(parts),
-                cx,
-            ),
+            bar_parts(choices, cx),
             controls::setting(
                 "Look every",
-                "While the window of the statistics is open, every 2 seconds",
+                "The window of the statistics has a choice of its own, at its top",
                 controls::segments("looks every", paces),
                 cx,
             ),
@@ -618,6 +601,127 @@ fn ask_to_clear(count: Count, window: &mut Window, cx: &mut Context<SettingsView
                 true
             })
     });
+}
+
+/// A part of the bar under the mouse, on its way to another place.
+#[derive(Clone)]
+struct Carried(Part);
+
+/// What the bar shows: its order, how each part looks, and which are left out.
+fn bar_parts(choices: &Choices, cx: &App) -> AnyElement {
+    let colors = cx.theme();
+    let parts = choices.bar_parts();
+    let last = parts.len().saturating_sub(1);
+    let neighbours: Vec<Part> = parts.iter().map(|one| one.part).collect();
+    let rows = parts.into_iter().enumerate().map(|(ix, one)| {
+        let (part, name) = (one.part, one.part.name());
+        let step = |id: &'static str, icon: IconName, to: Option<Part>, hint: &'static str| {
+            controls::icon(SharedString::from(format!("{id} {name}")))
+                .size(theme::SEGMENT_HEIGHT)
+                .icon(icon)
+                .tooltip(hint)
+                .disabled(to.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some(to) = to {
+                        settings::change(cx, move |choices| choices.move_part(part, to));
+                    }
+                })
+        };
+        let above = ix.checked_sub(1).and_then(|ix| neighbours.get(ix)).copied();
+        let below = neighbours.get(ix + 1).copied().filter(|_| ix < last);
+        let kinds = part.kinds().iter().map(|kind| {
+            let kind = *kind;
+            choice(kind.name(), one.kind == kind, move |choices| {
+                choices.change_part(part, |shown| shown.kind = kind);
+            })
+        });
+        h_flex()
+            .id(SharedString::from(format!("part {name}")))
+            .test_support()
+            .h(theme::PART_HEIGHT)
+            .px_1()
+            .gap_2()
+            .rounded(theme::CHIP_RADIUS)
+            .hover(|row| row.bg(colors.list_hover))
+            .on_drag(Carried(part), move |_, _, _, cx| {
+                cx.new(|_| Load(name.into()))
+            })
+            .drag_over::<Carried>(|row, _, _, cx| row.bg(cx.theme().list_active))
+            .on_drop(move |carried: &Carried, _, cx| {
+                let carried = carried.0;
+                settings::change(cx, move |choices| choices.move_part(carried, part));
+            })
+            .child(
+                Icon::new(IconName::GripVertical)
+                    .flex_none()
+                    .cursor_grab()
+                    .text_color(colors.muted_foreground),
+            )
+            .child(div().flex_1().min_w_0().child(name))
+            .when(part.kinds().len() > 1, |row| {
+                row.child(controls::segments(
+                    kinds_of(part),
+                    kinds.collect::<Vec<_>>(),
+                ))
+            })
+            .child(step("up", IconName::ArrowUp, above, "Further to the left"))
+            .child(step(
+                "down",
+                IconName::ArrowDown,
+                below,
+                "Further to the right",
+            ))
+            .child(
+                Switch::new(SharedString::from(format!("show {name}")))
+                    .accessibility_label(name)
+                    .checked(one.is_shown)
+                    .on_click(move |is_on, _, cx| {
+                        let is_on = *is_on;
+                        settings::change(cx, move |choices| {
+                            choices.change_part(part, |shown| shown.is_shown = is_on);
+                        });
+                    }),
+            )
+    });
+    let is_usual = choices.bar_parts() == Choices::default().bar_parts();
+    v_flex()
+        .py_2()
+        .gap_1()
+        .border_b_1()
+        .border_color(colors.border)
+        .child(
+            h_flex()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .child(div().font_medium().child("What it shows"))
+                        .child(
+                            div()
+                                .text_size(theme::SMALL_TEXT)
+                                .text_color(colors.muted_foreground)
+                                .child("Drag them into your order. Without room the last go first"),
+                        ),
+                )
+                .child(
+                    Button::new("reset bar")
+                        .label("Reset")
+                        .disabled(is_usual)
+                        .on_click(|_, _, cx| settings::change(cx, Choices::reset_bar)),
+                ),
+        )
+        .children(rows.collect::<Vec<_>>())
+        .into_any_element()
+}
+
+fn kinds_of(part: Part) -> &'static str {
+    match part {
+        Part::Processor => "look of CPU",
+        Part::Memory => "look of Memory",
+        Part::Network => "look of Network",
+        Part::Uptime => "look of Uptime",
+        Part::People => "look of Users",
+        Part::Disks => "look of Disks",
+    }
 }
 
 fn heading(text: &'static str, cx: &App) -> AnyElement {

@@ -3,8 +3,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    App, Bounds, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
-    Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
+    App, Bounds, ContentMask, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathBuilder, Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled,
     TestSupportExt as _, Window, canvas,
     component::{ActiveTheme as _, h_flex, v_flex},
     div, fill, point,
@@ -62,6 +62,7 @@ pub fn thinned(points: impl Iterator<Item = (f64, Option<f64>)>, span: f64, most
     let step = span / most as f64;
     let mut thin: Points = Vec::new();
     let mut last = f64::NEG_INFINITY;
+    let mut newest = None;
     for (at, how) in points {
         // By its place in all time: the others do not dance when a new one comes.
         let bit = (at / step).floor();
@@ -74,6 +75,11 @@ pub fn thinned(points: impl Iterator<Item = (f64, Option<f64>)>, span: f64, most
             _ => thin.push((at, how)),
         }
         last = bit;
+        newest = Some((at, how));
+    }
+    // What is told as the figure of now has to be that of now, and not the peak before it.
+    if let Some(newest) = newest.filter(|newest| thin.last() != Some(newest)) {
+        thin.push(newest);
     }
     thin
 }
@@ -128,7 +134,8 @@ struct Picture {
 
 impl Picture {
     fn place(&self, bounds: Bounds<Pixels>, at: f64, how: f64) -> Point<Pixels> {
-        let across = short(((at - self.from) / self.span).clamp(0., 1.));
+        // Beyond the right edge it is not seen yet.
+        let across = short(((at - self.from) / self.span).max(0.));
         let up = short((how / self.most).clamp(0., 1.));
         // The line itself needs room at the edges.
         let height = bounds.size.height - theme::GRAPH_LINE * 2.;
@@ -146,6 +153,16 @@ impl Picture {
                 window.paint_quad(fill(Bounds::new(point(bounds.left(), top), line), grid));
             }
         }
+        let mask = Some(ContentMask { bounds });
+        window.with_content_mask(mask, |window| self.paint_lines(bounds, window));
+        if let Some((at, color)) = self.mark {
+            let left = self.place(bounds, at, 0.).x;
+            let line = size(theme::HAIRLINE, bounds.size.height);
+            window.paint_quad(fill(Bounds::new(point(left, bounds.top()), line), color));
+        }
+    }
+
+    fn paint_lines(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         for (color, points) in &self.lines {
             for piece in pieces(points) {
                 let places = piece.iter().map(|(at, how)| self.place(bounds, *at, *how));
@@ -160,9 +177,9 @@ impl Picture {
                 let mut ground = PathBuilder::fill();
                 ground.move_to(point(first.x, bounds.bottom()));
                 line.move_to(*first);
-                for place in &places {
-                    line.line_to(*place);
-                    ground.line_to(*place);
+                for [one, other, to] in curve(&places) {
+                    line.cubic_bezier_to(to, one, other);
+                    ground.cubic_bezier_to(to, one, other);
                 }
                 ground.line_to(point(last.x, bounds.bottom()));
                 ground.close();
@@ -174,22 +191,67 @@ impl Picture {
                 }
             }
         }
-        if let Some((at, color)) = self.mark {
-            let left = self.place(bounds, at, 0.).x;
-            let line = size(theme::HAIRLINE, bounds.size.height);
-            window.paint_quad(fill(Bounds::new(point(left, bounds.top()), line), color));
-        }
     }
 }
 
-/// Only the line, for a bar.
-pub fn spark(points: Points, end: f64, span: f64, color: Hsla) -> impl IntoElement + use<> {
+/// Two points that pull, and where each piece of a soft line ends. It touches every point, and never
+/// goes higher or lower than its two neighbours: a line that swings over would tell what never was.
+fn curve(places: &[Point<Pixels>]) -> Vec<[Point<Pixels>; 3]> {
+    let places: Vec<(f32, f32)> = places
+        .iter()
+        .map(|at| (f32::from(at.x), f32::from(at.y)))
+        .collect();
+    let steps: Vec<(f32, f32)> = places
+        .windows(2)
+        .map(|two| {
+            let wide = two[1].0 - two[0].0;
+            let slope = if wide > 0. {
+                (two[1].1 - two[0].1) / wide
+            } else {
+                0.
+            };
+            (wide, slope)
+        })
+        .collect();
+    // How steep the line is at each point. At a peak it is level.
+    let steep = |ix: usize| {
+        let before = ix.checked_sub(1).and_then(|ix| steps.get(ix));
+        match (before, steps.get(ix)) {
+            (Some((_, one)), Some((_, other))) if one * other > 0. => {
+                2. * one * other / (one + other)
+            }
+            _ => 0.,
+        }
+    };
+    let pieces = places.windows(2).zip(&steps).enumerate();
+    let pieces = pieces.map(|(ix, (two, (wide, _)))| {
+        let ((x, y), (to_x, to_y)) = (two[0], two[1]);
+        let third = wide / 3.;
+        let at = |x: f32, y: f32| point(Pixels::from(x), Pixels::from(y));
+        [
+            at(x + third, y + steep(ix) * third),
+            at(to_x - third, to_y - steep(ix + 1) * third),
+            at(to_x, to_y),
+        ]
+    });
+    pieces.collect()
+}
+
+/// Only the lines, for a bar. Without `most` the scale finds itself.
+pub fn spark(
+    lines: Vec<(Hsla, Points)>,
+    end: f64,
+    span: f64,
+    most: Option<f64>,
+) -> impl IntoElement + Styled + use<> {
     let from = end - span;
+    let highest = lines.iter().flat_map(|(_, points)| points);
+    let highest = highest.filter_map(|(_, how)| *how).fold(1., f64::max);
     let picture = Picture {
-        lines: vec![(color, points)],
+        lines,
         from,
         span,
-        most: 100.,
+        most: most.unwrap_or(highest),
         grid: None,
         mark: None,
     };
@@ -197,8 +259,6 @@ pub fn spark(points: Points, end: f64, span: f64, color: Hsla) -> impl IntoEleme
         |_, _, _| (),
         move |bounds, (), window, _| picture.paint(bounds, window),
     )
-    .flex_none()
-    .w(theme::SPARK_WIDTH)
     .h(theme::SPARK_HEIGHT)
 }
 
@@ -312,7 +372,7 @@ mod tests {
         let mut points: Points = (0..1800).map(|ix| (f64::from(ix) * 2., Some(1.))).collect();
         points[777].1 = Some(99.);
         let thin = thinned(points.into_iter(), 3600., MOST);
-        assert!(thin.len() <= MOST + 1, "{}", thin.len());
+        assert!(thin.len() <= MOST + 2, "{}", thin.len());
         assert!(thin.contains(&(1554., Some(99.))));
         let broken = vec![
             (0., Some(1.)),
@@ -325,6 +385,39 @@ mod tests {
         assert_eq!(pieces, [2, 1, 1]);
         assert_eq!(nearest(&broken, 5.), Some((6., 1.)));
         assert_eq!(nearest(&broken, 50.), None);
+    }
+
+    #[test]
+    fn the_last_figure_is_the_one_of_now() {
+        let points = (0..100).map(|ix| (f64::from(ix), Some(f64::from(100 - ix))));
+        let thin = thinned(points, 100., 10);
+        assert_eq!(thin.last(), Some(&(99., Some(1.))));
+        assert!(thin.contains(&(90., Some(10.))), "the peak stays as well");
+    }
+
+    #[test]
+    fn a_soft_line_never_swings_over() {
+        let at = |x: f32, y: f32| point(Pixels::from(x), Pixels::from(y));
+        let places = [
+            (0., 9.),
+            (4., 9.),
+            (5., 1.),
+            (9., 2.),
+            (20., 40.),
+            (21., 0.),
+        ];
+        let places = places.map(|(x, y)| at(x, y));
+        let pieces = curve(&places);
+        assert_eq!(pieces.len(), places.len() - 1);
+        for (two, [one, other, to]) in places.windows(2).zip(pieces) {
+            assert_eq!(to, two[1]);
+            let (low, high) = (two[0].y.min(two[1].y), two[0].y.max(two[1].y));
+            for pull in [one, other] {
+                assert!(pull.y >= low && pull.y <= high, "{pull:?} of {two:?}");
+                assert!(pull.x >= two[0].x && pull.x <= two[1].x);
+            }
+        }
+        assert!(curve(&places[..1]).is_empty());
     }
 
     #[test]

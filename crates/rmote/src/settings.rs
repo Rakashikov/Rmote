@@ -44,10 +44,14 @@ pub struct Choices {
     pub tells_after: Option<u16>,
     /// How a server works stands below its terminal.
     pub shows_statistics: bool,
-    /// Without these.
+    /// Without these, as long as `bar` says nothing.
     pub hidden_parts: Vec<Part>,
+    /// What the bar shows, in the order of the user. Read it with [`Choices::bar_parts`].
+    pub bar: Vec<Shown>,
     /// Every so many seconds.
     pub looks_every: u16,
+    /// The same while the window of the statistics is open.
+    pub window_looks_every: u16,
     pub accent: Accent,
     pub tone: Tone,
     /// Soft light behind everything.
@@ -83,7 +87,9 @@ impl Default for Choices {
             tells_after: Some(10),
             shows_statistics: true,
             hidden_parts: Vec::new(),
+            bar: Vec::new(),
             looks_every: 2,
+            window_looks_every: 2,
             accent: Accent::Ice,
             tone: Tone::Black,
             has_glow: true,
@@ -125,9 +131,9 @@ impl Part {
         Self::Processor,
         Self::Memory,
         Self::Network,
+        Self::Disks,
         Self::Uptime,
         Self::People,
-        Self::Disks,
     ];
 
     pub fn name(self) -> &'static str {
@@ -140,6 +146,45 @@ impl Part {
             Self::Disks => "Disks",
         }
     }
+}
+
+/// How a part of the bar looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Graph,
+    /// As full as what it stands for.
+    Line,
+    Text,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Graph => "Graph",
+            Self::Line => "Line",
+            Self::Text => "Text",
+        }
+    }
+}
+
+impl Part {
+    /// The first one is the usual one.
+    pub fn kinds(self) -> &'static [Kind] {
+        match self {
+            Self::Processor | Self::Memory => &[Kind::Graph, Kind::Line, Kind::Text],
+            Self::Network => &[Kind::Graph, Kind::Text],
+            Self::Disks => &[Kind::Line, Kind::Text],
+            Self::Uptime | Self::People => &[Kind::Text],
+        }
+    }
+}
+
+/// One part of the bar, as the user wants it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub part: Part,
+    pub kind: Kind,
+    pub is_shown: bool,
 }
 
 /// What opens a link in a terminal.
@@ -171,6 +216,53 @@ impl Cursor {
 }
 
 impl Choices {
+    /// Every part once, also those that a file of an older RMote knows nothing about.
+    pub fn bar_parts(&self) -> Vec<Shown> {
+        let mut parts: Vec<Shown> = Vec::new();
+        for one in &self.bar {
+            if !parts.iter().any(|known| known.part == one.part) {
+                let kinds = one.part.kinds();
+                let kind = kinds.iter().find(|kind| **kind == one.kind);
+                let kind = *kind.unwrap_or(&kinds[0]);
+                parts.push(Shown { kind, ..*one });
+            }
+        }
+        for part in Part::ALL {
+            if !parts.iter().any(|known| known.part == part) {
+                parts.push(Shown {
+                    part,
+                    kind: part.kinds()[0],
+                    is_shown: !self.hidden_parts.contains(&part),
+                });
+            }
+        }
+        parts
+    }
+
+    pub fn change_part(&mut self, part: Part, act: impl FnOnce(&mut Shown)) {
+        let mut parts = self.bar_parts();
+        if let Some(one) = parts.iter_mut().find(|one| one.part == part) {
+            act(one);
+        }
+        self.bar = parts;
+    }
+
+    /// Puts it where `to` stands, and the others make room.
+    pub fn move_part(&mut self, part: Part, to: Part) {
+        let mut parts = self.bar_parts();
+        let place = |wanted: Part| parts.iter().position(|one| one.part == wanted);
+        if let (Some(from), Some(to)) = (place(part), place(to)) {
+            let one = parts.remove(from);
+            parts.insert(to, one);
+        }
+        self.bar = parts;
+    }
+
+    pub fn reset_bar(&mut self) {
+        self.bar.clear();
+        self.hidden_parts.clear();
+    }
+
     /// The look as it was in the beginning. What is not on that page stays.
     pub fn reset_look(&mut self) {
         let Self {
@@ -330,6 +422,43 @@ mod tests {
         assert_eq!(settings, wanted);
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<Choices>(&text).unwrap(), wanted);
+    }
+
+    #[test]
+    fn the_bar_keeps_the_order_and_the_look_of_its_parts() {
+        let text = r#"{"version":1,"hidden_parts":["Disks"]}"#;
+        let mut settings: Choices = serde_json::from_str(text).unwrap();
+        let names = |settings: &Choices| -> Vec<&str> {
+            let parts = settings.bar_parts().into_iter();
+            parts
+                .filter(|one| one.is_shown)
+                .map(|one| one.part.name())
+                .collect()
+        };
+        assert_eq!(
+            names(&settings),
+            ["CPU", "Memory", "Network", "Uptime", "Users"]
+        );
+        settings.move_part(Part::People, Part::Processor);
+        settings.move_part(Part::Processor, Part::Network);
+        settings.change_part(Part::Memory, |one| one.kind = Kind::Text);
+        settings.change_part(Part::Disks, |one| one.is_shown = true);
+        let wanted = ["Users", "Memory", "Network", "CPU", "Disks", "Uptime"];
+        assert_eq!(names(&settings), wanted);
+        let text = serde_json::to_string(&settings).unwrap();
+        let kept: Choices = serde_json::from_str(&text).unwrap();
+        assert_eq!(kept.bar_parts(), settings.bar_parts());
+        assert_eq!(kept.bar_parts()[1].kind, Kind::Text);
+        // A look that a part does not have, and a part that is there twice.
+        let text = r#"{"version":1,"bar":[{"part":"Uptime","kind":"Graph","is_shown":true},
+            {"part":"Uptime","kind":"Text","is_shown":false}]}"#;
+        let kept: Choices = serde_json::from_str(text).unwrap();
+        let parts = kept.bar_parts();
+        assert_eq!(parts.len(), Part::ALL.len());
+        assert_eq!((parts[0].part, parts[0].kind), (Part::Uptime, Kind::Text));
+        assert!(parts[0].is_shown);
+        settings.reset_bar();
+        assert_eq!(settings.bar_parts(), Choices::default().bar_parts());
     }
 
     #[test]
