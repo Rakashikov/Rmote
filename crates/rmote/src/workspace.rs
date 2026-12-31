@@ -69,6 +69,7 @@ use crate::{
 };
 
 mod commands;
+mod how_it_works;
 mod keeping;
 mod panes;
 mod together;
@@ -101,6 +102,8 @@ pub struct Workspace {
     desktop: Option<PathBuf>,
     keeper: Entity<Keeper>,
     passwords: Option<AnyWindowHandle>,
+    /// How the servers work, and the windows that show it.
+    works: how_it_works::Works,
     sidebar: Entity<Sidebar>,
     /// The width of the sidebar.
     columns: Entity<ResizableState>,
@@ -387,6 +390,7 @@ impl Workspace {
             desktop: kept_desktop,
             keeper,
             passwords: None,
+            works: how_it_works::Works::default(),
             sidebar,
             columns,
             file_columns,
@@ -2555,6 +2559,7 @@ impl Render for Workspace {
         effects::forget_place(Spot::Server);
         self.follow_reach(window, cx);
         self.arriving.update(self.is_on_start(), window, cx);
+        self.follow_statistics(window, cx);
         let colors = cx.theme();
         // The bar would grow with its tabs and push the buttons of the window out of it.
         let bar = window.viewport_size().width - theme::TITLE_BAR_SIDES;
@@ -2700,6 +2705,7 @@ impl Render for Workspace {
                     }))
                     .children(self.render_right_edge(window, cx)),
             )
+            .children(self.statistics_bar(cx))
             .child(self.render_status(cx))
             .child(self.effects.clone())
             .child(self.intro.clone())

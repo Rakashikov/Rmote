@@ -1,0 +1,349 @@
+//! How a server works: the line below its terminal, and a window with everything.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a failed setup must fail the test"
+)]
+
+#[path = "../../rmote-core/tests/server/mod.rs"]
+mod server;
+mod window;
+
+use std::time::Duration;
+
+use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
+use rmote::{
+    settings::{self, Part},
+    statistics::{Page, Sight, Statistics},
+    statistics_window::StatisticsWindow,
+};
+use window::{Before, Fixture, prepare};
+
+/// Every look is two seconds later. The processor has more and more to do.
+fn beat(count: usize, line: &str) -> Option<String> {
+    let up = 100 + count * 2;
+    let (busy, idle) = (count * 100, count * 100);
+    let mut said = format!(
+        "@up\n{up}.00 1\n@stat\ncpu {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 {busy} 0 0 {idle} 0 0 0 0\n\
+         procs_running 2\n@load\n0.50 0.40 0.30 2/77 9\n\
+         @memory\nMemTotal: 1000000 kB\nMemFree: 20000 kB\nMemAvailable: 50000 kB\n\
+         @net\neth0: {} 1 0 0 0 0 0 0 {} 1 0 0 0 0 0 0\n\
+         @drives\n8 0 sda {count} 0 {count} 5 1 0 1 1 0 {count} 6\n",
+        count * 2000,
+        count * 4000
+    );
+    if line.contains('r') {
+        said += "@rooms\nyes\n@disks\n/dev/sda1 100 60 40 60% /\n/dev/sdb1 100 97 3 97% /data\n\
+                 @who\nme pts/0 2026-12-31 10:43 . 4711 (10.0.0.5)\n@me\nme\n";
+    }
+    if line.contains('p') {
+        said += &format!(
+            "@programs\nyes\n@units\n100\n4096\n@states\n\
+             7 (web) S 1 7 7 0 -1 0 0 0 0 0 {} 0 0 0 20 0 3 0 5000 0 25 9\n\
+             8 (cron) S 1 7 7 0 -1 0 0 0 0 0 1 0 0 0 20 0 3 0 5000 0 99 9\n\
+             @commands\n7 me /usr/bin/web --port 80\n8 root /usr/sbin/cron\n",
+            count * 50
+        );
+    }
+    Some(said)
+}
+
+fn busy(count: usize, line: &str) -> Option<String> {
+    let said = beat(count, line)?;
+    let idle = format!("cpu {0} 0 0 {0} 0", count * 100);
+    let busy = format!("cpu {} 0 0 9 0", count * 200);
+    Some(said.replace(&idle, &busy))
+}
+
+async fn with(pulse: Option<server::Pulses>, cx: &mut TestAppContext) -> (Before, Fixture) {
+    prepare(cx);
+    let before = Before::new();
+    before.server.rule(|rules| {
+        rules.pulse = pulse;
+        rules.scripts = vec![
+            (
+                "s services;",
+                "@services\nId=cron.service\nActiveState=active\nSubState=running\n--\n\
+                 Id=web.service\nActiveState=failed\nSubState=failed\n@errors\nit broke\n",
+            ),
+            ("docker podman", "@none\nyes\n"),
+            (
+                "s listening;",
+                "@listening\ntcp LISTEN 0 1 *:80 *:*\n@connections\nstate 2 ESTAB\npeer 2 10.0.0.5\n",
+            ),
+            ("s vendor;", "@name\nweb-01\n@vendor\nDell\n@last\nme pts/0\n"),
+            ("kill -s TERM 7 ", "done\n"),
+        ];
+    });
+    let host = before.host("web-01", None);
+    let window = before.open(cx).await;
+    window.befriend();
+    cx.update(|cx| settings::change(cx, |choices| choices.greets = false));
+    window.resize(1500., 900., cx);
+    window.click(("host", host.id), cx);
+    window.prompt(cx);
+    (before, window)
+}
+
+struct Works {
+    window: Fixture,
+    view: Entity<StatisticsWindow>,
+}
+
+impl Fixture {
+    fn statistics(&self, cx: &mut TestAppContext) -> Entity<Statistics> {
+        self.view
+            .read_with(cx, |view, cx| view.statistics(cx))
+            .unwrap()
+    }
+
+    fn knows<T>(&self, cx: &mut TestAppContext, tell: impl Fn(&Statistics) -> T) -> T {
+        self.statistics(cx).read_with(cx, |this, _| tell(this))
+    }
+
+    /// The next looks come on the clock of the test.
+    fn waits(&self, what: &str, cx: &mut TestAppContext, is_so: impl Fn(&Statistics) -> bool) {
+        self.until(what, cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(300));
+            self.in_window(cx, |_, _| {});
+            self.knows(cx, &is_so)
+        });
+    }
+
+    fn works(&self, cx: &mut TestAppContext) -> Works {
+        self.until("the window", cx, |cx| {
+            self.view
+                .read_with(cx, |view, _| !view.statistics_windows().is_empty())
+        });
+        let there = self
+            .view
+            .read_with(cx, |view, _| view.statistics_windows()[0]);
+        let view = there
+            .downcast::<gpui_kit::base::Root>()
+            .unwrap()
+            .update(cx, |root, _, _| root.view().clone().downcast().unwrap())
+            .unwrap();
+        Works {
+            window: self.beside(there),
+            view,
+        }
+    }
+}
+
+fn cpu(this: &Statistics) -> bool {
+    this.moment().is_some_and(|moment| moment.cpu.is_some())
+}
+
+#[gpui_kit::test]
+async fn a_line_below_the_terminal_tells_how_the_server_works(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    for part in ["CPU", "Memory", "Network", "Uptime", "Users", "Disks"] {
+        let id = gpui_kit::SharedString::from(format!("bar {part}"));
+        assert!(window.sees(id, cx), "{part}");
+    }
+    window.knows(cx, |this| {
+        let moment = this.moment().unwrap();
+        assert!((moment.cpu.unwrap().busy() - 50.).abs() < 0.1);
+        assert_eq!(moment.traffic(), Some([1000., 2000.]));
+        // Memory and the second disk are nearly full.
+        let needs: Vec<_> = this.needs().into_iter().map(|need| need.text).collect();
+        assert_eq!(needs, ["Disk /data is 97% full", "Memory is 95% full"]);
+        // Nobody wants to see the programs now.
+        assert!(this.programs().is_none());
+    });
+    // One tab more on the same server asks no more than one.
+    window.keys("ctrl-shift-d", cx);
+    window.waits("another look", cx, |this| this.end() > 106.);
+    assert_eq!(before.server.pulses()[..2], [1, 1]);
+}
+
+#[gpui_kit::test]
+async fn nothing_is_asked_when_nobody_looks(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    cx.update(|cx| {
+        settings::change(cx, |choices| choices.hidden_parts = vec![Part::Disks]);
+    });
+    window.in_window(cx, |_, _| {});
+    assert!(!window.sees("bar Disks", cx) && window.sees("bar CPU", cx));
+    cx.update(|cx| settings::change(cx, |choices| choices.shows_statistics = false));
+    window.until("the end", cx, |_| before.server.pulses()[1] == 0);
+    assert!(!window.sees("statistics bar", cx));
+    // The window has a wish of its own.
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    window.until("the pulse", cx, |_| before.server.pulses()[1] == 1);
+    works
+        .window
+        .in_window(cx, |window, _| window.remove_window());
+    drop(works);
+    window.until("the end", cx, |_| before.server.pulses()[1] == 0);
+    // And so has the start page.
+    cx.update(|cx| settings::change(cx, |choices| choices.shows_statistics = true));
+    window.until("the pulse", cx, |_| before.server.pulses()[1] == 1);
+    window.keys("ctrl-shift-n", cx);
+    window.until("the end", cx, |_| before.server.pulses()[1] == 0);
+    assert!(!window.sees("statistics bar", cx));
+}
+
+#[gpui_kit::test]
+async fn a_server_that_tells_nothing_is_not_asked_again(cx: &mut TestAppContext) {
+    let (before, window) = with(None, cx).await;
+    window.waits("the answer", cx, |this| this.sight() == Sight::Unknown);
+    window.until_seen("bar note", cx);
+    assert_eq!(before.server.pulses()[0], 1);
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.until_seen("statistics unknown", cx);
+    window.let_time_pass(cx);
+    assert_eq!(before.server.pulses()[0], 1);
+}
+
+#[gpui_kit::test]
+async fn what_was_known_stays_after_a_loss(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    before.server.stay_away(true);
+    before.server.hang_up();
+    window.until_seen("bar note", cx);
+    let end = window.knows(cx, |this| {
+        assert!(this.last().is_some() && this.moment().is_some());
+        this.end()
+    });
+    before.server.stay_away(false);
+    // It comes back by itself, and goes on.
+    window.waits("the figures of later", cx, |this| this.end() > end);
+    assert!(window.sees("bar CPU", cx));
+}
+
+#[gpui_kit::test]
+async fn a_processor_without_rest_is_told(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(busy), cx).await;
+    window.waits("the figures", cx, |this| this.end() >= 106.);
+    // A short while is nothing.
+    assert!(!window.knows(cx, Statistics::is_overloaded));
+    window.waits("the warning", cx, Statistics::is_overloaded);
+    assert!(window.knows(cx, |this| this.end()) >= 112.);
+}
+
+#[gpui_kit::test]
+async fn a_card_tells_more_under_the_mouse(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(beat), cx).await;
+    window.waits("the figures", cx, cpu);
+    window.in_window(cx, |window, cx| window.hover("bar CPU", cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    window.until_seen("statistics card", cx);
+    window.waits("the programs", cx, |this| this.first(1, false).len() == 1);
+    window.knows(cx, |this| {
+        assert_eq!(this.first(1, true)[0].name, "cron");
+    });
+    window.click("bar Memory", cx);
+    let works = window.works(cx);
+    works
+        .view
+        .read_with(cx, |view, _| assert_eq!(view.page(), Page::Memory));
+}
+
+#[gpui_kit::test]
+async fn every_server_has_one_window_with_everything(cx: &mut TestAppContext) {
+    let (_before, window) = with(Some(beat), cx).await;
+    window.click("show statistics", cx);
+    let works = window.works(cx);
+    window.waits("the figures", cx, |this| {
+        cpu(this) && this.services.known().is_some() && this.machine.known().is_some()
+    });
+    works.window.until_seen("needs", cx);
+    window.knows(cx, |this| {
+        let first = &this.needs()[0];
+        assert!(first.is_urgent);
+        let needs = this.needs();
+        assert!(
+            needs
+                .iter()
+                .any(|need| need.text == "The service web has failed")
+        );
+    });
+    let seen = [
+        ("Processor", "graph load"),
+        ("Memory", "graph memory"),
+        ("Disks", "disk /data"),
+        ("Network", "peer 10.0.0.5"),
+        ("Services", "service web"),
+        ("Containers", "no containers"),
+        ("System", "page System"),
+        ("Processes", "process 7"),
+        ("Overview", "graph cpu"),
+    ];
+    for (page, id) in seen {
+        works.window.click(page, cx);
+        works.window.until_seen(id, cx);
+    }
+    works.window.click("1 hour", cx);
+    works
+        .window
+        .in_window(cx, |window, cx| window.hover("graph cpu", cx));
+    // Once more from the main window: the same one, on the page it shows.
+    works.window.click("Disks", cx);
+    window.keys("ctrl-shift-y", cx);
+    window.view.read_with(cx, |view, _| {
+        assert_eq!(view.statistics_windows().len(), 1);
+    });
+    works
+        .view
+        .read_with(cx, |view, _| assert_eq!(view.page(), Page::Disks));
+}
+
+#[gpui_kit::test]
+async fn a_program_is_ended_only_after_a_question(cx: &mut TestAppContext) {
+    let (before, window) = with(Some(beat), cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Processes", cx);
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    let kills = || {
+        let scripts = before.server.scripts();
+        scripts.iter().filter(|one| one.contains("kill -s")).count()
+    };
+    // The one of root is only to look at.
+    works.window.click("process 8", cx);
+    works.window.click("end process", cx);
+    works.window.let_time_pass(cx);
+    assert!(!works.window.sees("leave process", cx));
+    works.window.click("process 7", cx);
+    works.window.click("end process", cx);
+    works.window.let_time_pass(cx);
+    works.window.presses("enter", cx);
+    works.window.let_time_pass(cx);
+    assert!(!works.window.sees("leave process", cx));
+    assert_eq!(kills(), 0);
+    works.window.click("end process", cx);
+    works.window.let_time_pass(cx);
+    works.window.click("term process", cx);
+    works.window.until("the order", cx, |_| kills() == 1);
+    assert!(
+        before
+            .server
+            .scripts()
+            .iter()
+            .any(|one| one.contains("= 5000 ]"))
+    );
+    works.window.let_time_pass(cx);
+    // A search leaves only what fits, and mine are without cron.
+    works.window.click("only mine", cx);
+    works.window.in_window(cx, |_, _| {});
+    assert!(works.window.sees("process 7", cx) && !works.window.sees("process 8", cx));
+}
+
+#[gpui_kit::test]
+async fn a_tab_of_this_computer_has_no_line(cx: &mut TestAppContext) {
+    prepare(cx);
+    let window = Before::new().open(cx).await;
+    window.keys("ctrl-shift-y", cx);
+    window.in_window(cx, |_, _| {});
+    assert!(!window.sees("statistics bar", cx));
+    let windows = window
+        .view
+        .read_with(cx, |view, _| view.statistics_windows().len());
+    assert_eq!(windows, 0);
+}

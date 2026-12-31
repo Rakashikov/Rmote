@@ -205,6 +205,13 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.show_tunnels(window, cx))),
             );
             tools.push(
+                tool("show statistics", "Statistics", IconName::Activity)
+                    .tooltip("How the server works (Ctrl+Shift+Y)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_statistics(None, window, cx);
+                    })),
+            );
+            tools.push(
                 tool("reconnect", "Reconnect", IconName::RefreshCw)
                     .tooltip("End this connection and begin a new one")
                     .on_click(cx.listener(|this, _, window, cx| this.reconnect_active(window, cx))),

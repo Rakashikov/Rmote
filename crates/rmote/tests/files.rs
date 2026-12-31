@@ -646,7 +646,9 @@ async fn a_transfer_can_be_stopped_and_begun_again(cx: &mut TestAppContext) {
         cx,
         |state| matches!(state, State::Runs { done, .. } if *done > 0),
     );
-    assert_eq!(window.summary(cx), "1 host connected, 1 transfer running");
+    // Its speed follows as soon as it is known.
+    let summary = window.summary(cx);
+    assert!(summary.starts_with("1 host connected, 1 transfer running"));
     window.click("cancel", cx);
     window.until_transfer("the end", cx, |state| *state == State::Cancelled);
     assert_eq!(window.summary(cx), "1 host connected");

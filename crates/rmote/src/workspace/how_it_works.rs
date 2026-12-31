@@ -1,0 +1,154 @@
+//! The statistics of the servers: the bar below the tab in sight, and a window for each server.
+
+use std::collections::HashMap;
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, WeakEntity, Window,
+    WindowBounds, WindowOptions, component::TitleBar,
+};
+
+use super::Workspace;
+use crate::{
+    connection::Connection,
+    settings,
+    statistics::{Page, Statistics},
+    statistics_bar::{ShowPage, StatisticsBar},
+    statistics_window::StatisticsWindow,
+    theme,
+};
+
+#[derive(Default)]
+pub(super) struct Works {
+    /// By the connection.
+    bars: HashMap<EntityId, Entity<StatisticsBar>>,
+    windows: HashMap<EntityId, (AnyWindowHandle, WeakEntity<StatisticsWindow>)>,
+}
+
+impl Workspace {
+    /// The server of the tab in sight. The start page has none.
+    fn server_in_sight(&self, cx: &App) -> Option<Entity<Connection>> {
+        let connection = self.connection(cx)?;
+        (self.reach().has_tab).then(|| connection.clone())
+    }
+
+    fn bar_of(
+        &mut self,
+        connection: &Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<StatisticsBar> {
+        if let Some(bar) = self.works.bars.get(&connection.entity_id()) {
+            return bar.clone();
+        }
+        let statistics = cx.new(|cx| Statistics::new(connection, cx));
+        let bar = cx.new(|cx| StatisticsBar::new(statistics, cx));
+        let id = connection.entity_id();
+        cx.subscribe_in(&bar, window, move |this, _, ShowPage(page), window, cx| {
+            this.show_works(id, *page, window, cx);
+        })
+        .detach();
+        self.works.bars.insert(id, bar.clone());
+        bar
+    }
+
+    /// Only the server in sight is asked. Those whose last tab was closed are forgotten.
+    pub(super) fn follow_statistics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| Some(tab.connection(cx)?.entity_id()))
+            .collect();
+        self.works.bars.retain(|id, _| held.contains(id));
+        let is_wanted = settings::get(cx).shows_statistics;
+        let shown = self.server_in_sight(cx).filter(|_| is_wanted);
+        if let Some(connection) = &shown {
+            self.bar_of(connection, window, cx);
+        }
+        let shown = shown.map(|connection| connection.entity_id());
+        for (id, bar) in &self.works.bars {
+            let statistics = bar.read(cx).statistics().clone();
+            statistics.update(cx, |this, cx| this.show_in_bar(shown == Some(*id), cx));
+        }
+    }
+
+    pub(super) fn statistics_bar(&self, cx: &App) -> Option<Entity<StatisticsBar>> {
+        let connection = self.server_in_sight(cx)?;
+        let bar = self.works.bars.get(&connection.entity_id());
+        bar.filter(|_| settings::get(cx).shows_statistics).cloned()
+    }
+
+    /// The window of the server in sight. `None` leaves the page that it shows.
+    pub(crate) fn show_statistics(
+        &mut self,
+        page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.server_in_sight(cx) else {
+            return;
+        };
+        self.bar_of(&connection, window, cx);
+        let id = connection.entity_id();
+        let known = self.works.windows.get(&id);
+        let known = known.and_then(|(_, view)| Some(view.upgrade()?.read(cx).page()));
+        let page = page.or(known).unwrap_or(Page::Overview);
+        self.show_works(id, page, window, cx);
+    }
+
+    fn show_works(
+        &mut self,
+        id: EntityId,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((there, view)) = self.works.windows.get(&id) {
+            let view = view.clone();
+            let raised = there.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |this, cx| this.show(page, window, cx))
+            });
+            if matches!(raised, Ok(Ok(()))) {
+                return;
+            }
+        }
+        let Some(bar) = self.works.bars.get(&id) else {
+            return;
+        };
+        let statistics = bar.read(cx).statistics().clone();
+        let name = statistics.read(cx).name(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, theme::statistics_size(), cx)),
+            window_min_size: Some(theme::window_least()),
+            ..TitleBar::window_options()
+        };
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            window.set_window_title(&format!("Statistics of {name}"));
+            cx.new(|cx| StatisticsWindow::new(statistics, page, window, cx))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((there, view)) = opening.await {
+                let _ = this.update(cx, |this, _| {
+                    this.works.windows.insert(id, (there, view.downgrade()));
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// How the server in sight works.
+    pub fn statistics(&self, cx: &App) -> Option<Entity<Statistics>> {
+        let connection = self.server_in_sight(cx)?;
+        let bar = self.works.bars.get(&connection.entity_id())?;
+        Some(bar.read(cx).statistics().clone())
+    }
+
+    /// Those that are open.
+    pub fn statistics_windows(&self) -> Vec<AnyWindowHandle> {
+        self.works
+            .windows
+            .values()
+            .map(|(there, _)| *there)
+            .collect()
+    }
+}

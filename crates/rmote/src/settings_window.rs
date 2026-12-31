@@ -8,6 +8,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariant},
+        checkbox::Checkbox,
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
@@ -25,7 +26,7 @@ use crate::{
     popup,
     remembering::{self, Count},
     session_dialog::FONTS,
-    settings::{self, Choices, Completes, Cursor, Held, LinkClick},
+    settings::{self, Choices, Completes, Cursor, Held, LinkClick, Part},
     theme::{self, Accent, TextSize, Tone},
     workspace::Workspace,
 };
@@ -35,14 +36,16 @@ enum Section {
     General,
     Appearance,
     Terminal,
+    Statistics,
     Passwords,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::General,
         Self::Appearance,
         Self::Terminal,
+        Self::Statistics,
         Self::Passwords,
     ];
 
@@ -51,6 +54,7 @@ impl Section {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
+            Self::Statistics => "Statistics",
             Self::Passwords => "Passwords",
         }
     }
@@ -60,6 +64,7 @@ impl Section {
             Self::General => IconName::Settings2,
             Self::Appearance => IconName::Palette,
             Self::Terminal => IconName::SquareTerminal,
+            Self::Statistics => IconName::Activity,
             Self::Passwords => IconName::KeyRound,
         }
     }
@@ -452,6 +457,55 @@ impl SettingsView {
         ]
     }
 
+    fn statistics(choices: &Choices, cx: &App) -> Vec<AnyElement> {
+        let parts = Part::ALL.map(|part| {
+            let is_shown = !choices.hidden_parts.contains(&part);
+            Checkbox::new(part.name())
+                .label(part.name())
+                .checked(is_shown)
+                .on_click(move |is_on, _, cx| {
+                    let is_on = *is_on;
+                    settings::change(cx, move |choices| {
+                        choices.hidden_parts.retain(|one| *one != part);
+                        if !is_on {
+                            choices.hidden_parts.push(part);
+                        }
+                    });
+                })
+        });
+        let paces = [2, 5, 10].map(|every| {
+            let label = format!("{every} s");
+            choice(label, choices.looks_every == every, move |choices| {
+                choices.looks_every = every;
+            })
+        });
+        vec![
+            toggle(
+                "Show how the server works",
+                "A line below its terminal. RMote only reads, and leaves nothing on the server",
+                choices.shows_statistics,
+                |choices, is_on| choices.shows_statistics = is_on,
+                cx,
+            ),
+            controls::setting(
+                "What it shows",
+                "In a small window the last ones go first",
+                h_flex().gap_3().children(parts),
+                cx,
+            ),
+            controls::setting(
+                "Look every",
+                "While the window of the statistics is open, every 2 seconds",
+                controls::segments("looks every", paces),
+                cx,
+            ),
+            note(
+                "When neither the line nor the window is in sight, RMote asks nothing.",
+                cx,
+            ),
+        ]
+    }
+
     fn passwords(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let rules = self.keeper.read(cx).rules();
         let policies = [
@@ -645,6 +699,7 @@ impl Render for SettingsView {
             Section::General => Self::general(&choices, cx),
             Section::Appearance => Self::appearance(&choices, cx),
             Section::Terminal => self.terminal(&choices, cx),
+            Section::Statistics => Self::statistics(&choices, cx),
             Section::Passwords => self.passwords(cx),
         };
         h_flex()

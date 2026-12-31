@@ -104,6 +104,7 @@ actions!(
         OpenFiles,
         ShowSessions,
         ShowTunnels,
+        ShowStatistics,
         EditServer,
         CopyAddress,
         MakeShortcut,
@@ -177,6 +178,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-i", TypeTogether, window),
         KeyBinding::new("ctrl-shift-s", ShowSnippets, window),
         KeyBinding::new("ctrl-shift-l", ShowTunnels, window),
+        KeyBinding::new("ctrl-shift-y", ShowStatistics, window),
         KeyBinding::new("ctrl-shift-enter", ToggleWholeTab, window),
         KeyBinding::new("ctrl-tab", NextTab, window),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, window),
@@ -347,6 +349,7 @@ pub fn menus(reach: &Reach) -> [Menu; 7] {
             when(tab, "Duplicate Tab", Duplicate),
             when(remote && terminal, "Open Its Files Only (SFTP)", OpenFiles),
             when(remote, "Tunnels…", ShowTunnels),
+            when(remote, "Statistics…", ShowStatistics),
             when(
                 remote && terminal && !reach.is_over,
                 "Sessions Left on the Server…",

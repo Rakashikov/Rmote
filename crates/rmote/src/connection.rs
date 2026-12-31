@@ -10,7 +10,7 @@ use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
     Address, Answer, Direction, Error, FileError, Files, Health, Helper, Hold, Host, KeptSession,
     Offer, Question, RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions,
-    Start, State, Status, Transfer, Transfers, TunnelList, TunnelState,
+    Start, State, Status, Transfer, Transfers, TunnelList, TunnelState, pulse::Pulse,
 };
 use rmote_terminal::Size;
 
@@ -206,6 +206,17 @@ impl Connection {
         let session = session.filter(|_| self.options.command.is_none());
         let said = session.map(|session| session.ask(ShellKind::QUESTION));
         async move { ShellKind::of(&String::from_utf8_lossy(&said?.await?)) }
+    }
+
+    /// `None` while there is nobody to ask.
+    pub(crate) fn asks<F>(&self, ask: impl FnOnce(&Session) -> F) -> Option<F> {
+        self.session.as_ref().map(ask)
+    }
+
+    /// Somebody there who tells how the server works.
+    pub(crate) fn pulse(&self) -> impl Future<Output = Option<Pulse>> + Send + use<> {
+        let pulse = self.asks(Session::pulse);
+        async move { pulse?.await }
     }
 
     /// Somebody there who knows what a command line can go on with.

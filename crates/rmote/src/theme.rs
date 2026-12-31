@@ -664,6 +664,43 @@ pub fn apply(choices: &Choices, cx: &mut App) {
     });
 }
 
+/// Two lines of one graph. Also those who tell few colours apart tell these.
+pub fn comes_in() -> Hsla {
+    rgb(0x003a_9fd4).into()
+}
+
+pub fn goes_out() -> Hsla {
+    rgb(0x00d0_559a).into()
+}
+
+/// The second subject beside the accent: memory.
+pub fn of_memory() -> Hsla {
+    rgb(0x00a8_97ff).into()
+}
+
+/// Nothing to hear for longer than this leaves a gap in a graph.
+pub const GRAPH_GAP: f64 = 25.;
+pub const GRAPH_LINE: Pixels = px(1.6);
+pub const GRAPH_HEIGHT: Pixels = px(120.);
+pub const GRAPH_SMALL: Pixels = px(44.);
+pub const SPARK_WIDTH: Pixels = px(64.);
+pub const SPARK_HEIGHT: Pixels = px(16.);
+pub const STATISTICS_BAR: Pixels = px(28.);
+/// Figures that change must not push what follows them.
+pub const STATISTICS_PERCENT: Pixels = px(34.);
+pub const STATISTICS_SPEED: Pixels = px(72.);
+pub const STATISTICS_CARD: Pixels = px(330.);
+pub const STATISTICS_CORE: Pixels = px(150.);
+pub const STATISTICS_TILE: Pixels = px(150.);
+pub const STATISTICS_NUMBER: Pixels = px(84.);
+pub const STATISTICS_WORD: Pixels = px(128.);
+pub const STATISTICS_LABEL: Pixels = px(190.);
+pub const METER_HEIGHT: Pixels = px(6.);
+
+pub fn statistics_size() -> Size<Pixels> {
+    size(px(1120.), px(760.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

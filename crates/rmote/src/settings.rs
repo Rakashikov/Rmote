@@ -42,6 +42,12 @@ pub struct Choices {
     pub opens_links: LinkClick,
     /// A command that took so many seconds is told about when nobody watches.
     pub tells_after: Option<u16>,
+    /// How a server works stands below its terminal.
+    pub shows_statistics: bool,
+    /// Without these.
+    pub hidden_parts: Vec<Part>,
+    /// Every so many seconds.
+    pub looks_every: u16,
     pub accent: Accent,
     pub tone: Tone,
     pub text: TextSize,
@@ -71,6 +77,9 @@ impl Default for Choices {
             completes: Completes::AfterPause,
             opens_links: LinkClick::Control,
             tells_after: Some(10),
+            shows_statistics: true,
+            hidden_parts: Vec::new(),
+            looks_every: 2,
             accent: Accent::Ice,
             tone: Tone::Black,
             text: TextSize::Normal,
@@ -91,6 +100,40 @@ pub enum Completes {
     AfterPause,
     OnTab,
     Never,
+}
+
+/// What the bar below a terminal tells of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Part {
+    Processor,
+    Memory,
+    Network,
+    Uptime,
+    People,
+    Disks,
+}
+
+impl Part {
+    /// In a small window the last ones go first.
+    pub const ALL: [Self; 6] = [
+        Self::Processor,
+        Self::Memory,
+        Self::Network,
+        Self::Uptime,
+        Self::People,
+        Self::Disks,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Processor => "CPU",
+            Self::Memory => "Memory",
+            Self::Network => "Network",
+            Self::Uptime => "Uptime",
+            Self::People => "Users",
+            Self::Disks => "Disks",
+        }
+    }
 }
 
 /// What opens a link in a terminal.

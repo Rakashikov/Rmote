@@ -30,6 +30,7 @@ enum Act {
     Duplicate,
     Reconnect,
     Tunnels,
+    Statistics,
     Files,
     CloseTab,
     Find,
@@ -190,6 +191,7 @@ impl Workspace {
             ("Split down", Act::Split(false), self.reach().can_split),
             ("Reconnect", Act::Reconnect, is_remote),
             ("Tunnels", Act::Tunnels, is_remote),
+            ("Statistics", Act::Statistics, is_remote),
             ("Show or hide files", Act::Files, is_remote),
             ("Find in the terminal", Act::Find, has_tab),
             ("Close tab", Act::CloseTab, has_tab),
@@ -237,6 +239,7 @@ fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpu
             Act::Duplicate => this.duplicate_active(window, cx),
             Act::Reconnect => this.reconnect_active(window, cx),
             // After the list has gone.
+            Act::Statistics => view.update(cx, |this, cx| this.show_statistics(None, window, cx)),
             Act::Tunnels => {
                 cx.defer_in(window, |this, window, cx| this.show_tunnels(window, cx));
             }
