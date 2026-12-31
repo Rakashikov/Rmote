@@ -232,7 +232,10 @@ impl Worker {
                     is_again = true;
                 }
                 Ok(Login::Full(why)) => {
-                    self.me.secrets.is_innocent();
+                    // "Too many wrong passwords" is not about others.
+                    if !why.to_lowercase().contains("password") {
+                        self.me.secrets.is_innocent();
+                    }
                     let host = &self.me.address.host;
                     // After a loss it may not have noticed yet that we are gone.
                     return Err(Stop::Failed(format!(
@@ -255,7 +258,10 @@ impl Worker {
                         self.me.late = Some(given);
                         return Err(Stop::Again);
                     }
-                    self.me.secrets.is_innocent();
+                    // Hanging up may be its answer to a wrong one.
+                    if !line.has_told {
+                        self.me.secrets.is_innocent();
+                    }
                     // The same for the name, which is known by now.
                     if is_new && !matches!(trouble, Trouble::Closed | Trouble::Says(_)) {
                         return Err(Stop::Again);

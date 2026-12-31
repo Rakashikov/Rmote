@@ -126,7 +126,7 @@ impl Passwords {
     }
 
     /// Whether what has just worked may be kept, before anybody is asked.
-    pub(crate) fn policy_for(&self, entry: &Entry) -> Policy {
+    pub fn policy_for(&self, entry: &Entry) -> Policy {
         let is_same_server = |never: &Entry| match (never, entry) {
             (
                 Entry::Password { host, port, .. },

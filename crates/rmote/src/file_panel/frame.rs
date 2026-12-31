@@ -43,7 +43,8 @@ impl FilePanel {
             return None;
         }
         let is_raised = self.connection.read(cx).is_raised();
-        let button = controls::icon("root rights");
+        let is_raising = self.connection.read(cx).is_raising();
+        let button = controls::icon("root rights").loading(is_raising);
         Some(if is_raised {
             button
                 .icon(IconName::ShieldOff)

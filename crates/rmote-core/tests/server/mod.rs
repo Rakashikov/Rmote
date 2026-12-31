@@ -272,6 +272,10 @@ impl Server {
         change(&mut self.shared.rules.lock().unwrap());
     }
 
+    pub fn files(&self) -> Option<sftp::Tree> {
+        self.shared.rules.lock().unwrap().files.clone()
+    }
+
     /// Ends every connection that there is.
     pub fn hang_up(&self) {
         self.shared.line.lock().unwrap().send_replace(Line::Cut);

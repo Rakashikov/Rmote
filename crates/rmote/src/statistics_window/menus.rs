@@ -496,7 +496,10 @@ impl StatisticsWindow {
                 };
                 let (refusal, done) = match done {
                     Err(Undone::Unraised(why)) => (Err(why), None),
-                    done => (Ok(()), Some(done)),
+                    done => match raise_dialog::unproven(&raised) {
+                        Some(why) => (Err(why), None),
+                        None => (Ok(()), Some(done)),
+                    },
                 };
                 let _ = view.update(cx, |this, cx| {
                     this.is_acting = false;
@@ -637,6 +640,9 @@ impl LogView {
                     None => Err(Undone::Unknown),
                 };
                 if let Err(Undone::Unraised(why)) = written {
+                    return Err(why);
+                }
+                if let Some(why) = raise_dialog::unproven(&raised) {
                     return Err(why);
                 }
                 owner.update(cx, |it, cx| it.knows_root(raised, cx));

@@ -14,6 +14,9 @@ use crate::opener;
 
 /// How often it looks whether something was saved.
 const LOOK: Duration = Duration::from_millis(700);
+/// So many looks pass before a failed one is sent again: about 7 seconds, and then longer.
+const PAUSE: u32 = 10;
+const LONGEST_PAUSE: u32 = 400;
 /// Larger ones are downloaded, and not opened by a click.
 const OPENED_MOST: u64 = 100 * 1024 * 1024;
 
@@ -24,6 +27,8 @@ pub(super) struct Edited {
     state: State,
     /// The user wants theirs, whatever is on the server.
     is_forced: bool,
+    /// As the user it would change its owner, or not go at all.
+    is_of_root: bool,
     /// Holds the copy, and ends with this.
     _watching: Task<()>,
 }
@@ -88,11 +93,12 @@ impl FilePanel {
         let work = self.begins("Opening…");
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            let is_of_root = files.raised().is_some();
             let begun = Editing::begin(&files, &path).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.is_through(work);
                 match begun {
-                    Ok(editing) => this.hand_over(editing, name, how, window, cx),
+                    Ok(editing) => this.hand_over(editing, name, how, is_of_root, window, cx),
                     Err(error) => this.complain(&error),
                 }
                 cx.notify();
@@ -106,6 +112,7 @@ impl FilePanel {
         editing: Editing,
         name: SharedString,
         how: How,
+        is_of_root: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -134,6 +141,7 @@ impl FilePanel {
             path,
             state: State::Open,
             is_forced: false,
+            is_of_root,
             _watching: watching,
         });
     }
@@ -229,6 +237,12 @@ impl FilePanel {
                         .child(div().truncate().child(one.name.clone()))
                         .child(
                             div()
+                                .id(if matches!(one.state, State::Failed(_)) {
+                                    "not sent yet"
+                                } else {
+                                    "state of the edit"
+                                })
+                                .test_support()
                                 .truncate()
                                 .text_size(theme::SMALL_TEXT)
                                 .text_color(color.unwrap_or(colors.muted_foreground))
@@ -277,10 +291,16 @@ async fn watch(
     panel: WeakEntity<FilePanel>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) {
+    let (mut waits, mut pause) = (0_u32, PAUSE);
     loop {
         cx.background_executor().timer(LOOK).await;
         // In the middle of saving it would be half a file.
         if !editing.has_settled().await {
+            (waits, pause) = (0, PAUSE);
+            continue;
+        }
+        if waits > 0 {
+            waits -= 1;
             continue;
         }
         let begun = panel.update(cx, |panel, cx| {
@@ -292,6 +312,12 @@ async fn watch(
             }
             // Without a connection it waits for the next one.
             let files = files?;
+            if one.is_of_root && files.raised().is_none() {
+                let why = "It was opened as root. Raise the rights, and it goes back";
+                one.state = State::Failed(why.into());
+                cx.notify();
+                return None;
+            }
             one.state = State::Sending;
             cx.notify();
             Some((files, std::mem::take(&mut one.is_forced)))
@@ -302,6 +328,12 @@ async fn watch(
             Err(_) => return,
         };
         let sent = editing.send(&files, is_forced).await;
+        if sent.is_err() {
+            waits = pause;
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        } else {
+            pause = PAUSE;
+        }
         let told = panel.update_in(cx, |panel, window, cx| {
             let state = match sent {
                 Ok(Saved::Same) => State::Open,

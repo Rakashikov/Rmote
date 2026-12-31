@@ -47,7 +47,7 @@ pub use certificates::{Certificates, Seen as SeenCertificate};
 pub use command::{Act, Thing, Undone, Written};
 pub use completion::{Asked, Helper, Offered};
 pub use confirm::Confirmed;
-pub use editing::{Editing, Saved};
+pub use editing::{Editing, Saved, delete_old_copies};
 pub use files::{FileError, Files, Inside, Item, Kind};
 pub use ftp::{Encryption, FtpSettings};
 pub use health::{Disk, Health, Need, Room, Seen};

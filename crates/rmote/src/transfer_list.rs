@@ -145,7 +145,7 @@ impl FilePanel {
     ) {
         let folder = folder.or_else(|| self.path.clone());
         if let (Some(folder), Some(queue)) = (folder, self.connection.read(cx).queue()) {
-            queue.upload(from, &folder, self.raised());
+            queue.upload(from, &folder, self.connection.read(cx).raised());
             // Its question may come into sight now.
             self.focus_handle(cx).focus(window, cx);
         }
@@ -182,7 +182,7 @@ impl FilePanel {
             return;
         }
         // The rights of now count, not those when a folder was chosen at last.
-        let raised = self.raised().cloned();
+        let raised = self.connection.read(cx).raised().cloned();
         let beside = self.beside(cx);
         let is_here = beside.is_some() && !asks;
         let known = beside.or_else(|| self.downloads.read(cx).0.clone());

@@ -64,9 +64,8 @@ impl Workspace {
     /// Only the server in sight is asked. Those whose last tab was closed are forgotten.
     pub(super) fn follow_statistics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| Some(tab.connection(cx)?.entity_id()))
+            .panes()
+            .filter_map(|pane| Some(pane.connection(cx)?.entity_id()))
             .collect();
         self.works.bars.retain(|id, _| held.contains(id));
         let is_wanted = settings::get(cx).shows_statistics && window.visibility().is_visible();
@@ -128,19 +127,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_it = |tab: &super::Tab| {
-            let connection = tab.connection(cx);
+        let is_it = |pane: &&super::Pane| {
+            let connection = pane.connection(cx);
             connection.is_some_and(|connection| connection.entity_id() == id)
         };
-        let Some(ix) = self.tabs.iter().position(is_it) else {
+        // The one with the keys, if it is one of several.
+        let active = self.tabs.get(self.active).map(|tab| &**tab);
+        let Some(pane) = active
+            .filter(|pane| is_it(pane))
+            .or_else(|| self.panes().find(is_it))
+        else {
             return;
         };
-        self.activate(ix, window, cx);
-        window.activate_window();
-        let (connection, view) = {
-            let tab = &self.tabs[ix];
-            (tab.connection(cx).cloned(), tab.view.clone())
+        let (connection, view) = (pane.connection(cx).cloned(), pane.view.clone());
+        let Some((tab, pane)) = self.find_pane(&pane.terminal.clone()) else {
+            return;
         };
+        self.go_to(tab, pane, window, cx);
+        window.activate_window();
         match wanted {
             Wanted::Folder(path) => {
                 let wanted = OpenPath {

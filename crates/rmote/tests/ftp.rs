@@ -268,11 +268,11 @@ async fn root_comes_over_ssh(cx: &mut TestAppContext) {
     site.click("root rights", cx);
     site.until_seen("root over ssh", cx);
     site.fill("ssh port", "0", cx);
-    site.click("connect as root", cx);
+    site.keys("enter", cx);
     assert!(site.sees("wrong ssh", cx));
     let port = site.before.server.port.to_string();
     site.fill("ssh port", &port, cx);
-    site.click("connect as root", cx);
+    site.keys("enter", cx);
     // The usual questions of a new server, in a tab of its own.
     site.until_seen("fingerprint", cx);
     site.click("ok", cx);

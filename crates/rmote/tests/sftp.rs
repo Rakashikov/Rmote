@@ -51,6 +51,11 @@ impl std::ops::Deref for Both {
 
 impl Both {
     async fn open(cx: &mut TestAppContext) -> Self {
+        Self::open_by(|_| {}, cx).await
+    }
+
+    /// The server keeps the rules that it has when it is entered.
+    async fn open_by(rule: impl FnOnce(&mut server::Rules), cx: &mut TestAppContext) -> Self {
         prepare(cx);
         let here = tempfile::tempdir().unwrap();
         fs::write(here.path().join("mine.txt"), "mine").unwrap();
@@ -60,7 +65,10 @@ impl Both {
         tree.file("/home/me/theirs.txt", "theirs");
         tree.file("/home/me/site/index.html", "1");
         let before = Before::new();
-        before.server.rule(|rules| rules.files = Some(tree.clone()));
+        before.server.rule(|rules| {
+            rules.files = Some(tree.clone());
+            rule(rules);
+        });
         let host = known(&before, "files", |host| host.what = What::Sftp);
         let window = before.open(cx).await;
         window.meet();
@@ -386,4 +394,19 @@ async fn a_shortcut_opens_its_server(cx: &mut TestAppContext) {
     assert_eq!(notices(&window, cx), 1);
     visit(host.id, cx);
     window.prompt(cx);
+}
+
+#[gpui_kit::test]
+async fn what_root_drags_out_comes_as_root(cx: &mut TestAppContext) {
+    let with_sudo = |rules: &mut server::Rules| rules.sudo = Some(server::Sudo::default());
+    let window = Both::open_by(with_sudo, cx).await;
+    window.click("root rights", cx);
+    window.until_seen("become root", cx);
+    window.click("become root", cx);
+    window.until_seen("as root", cx);
+    window.until_seen("file theirs.txt", cx);
+    window.tree.lock_away("/home/me/theirs.txt");
+    window.let_time_pass(cx);
+    window.drag("file theirs.txt", "here mine.txt", cx);
+    window.until_seen("here theirs.txt", cx);
 }

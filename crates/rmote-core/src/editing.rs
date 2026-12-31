@@ -30,6 +30,8 @@ struct Stamp<T> {
 
 /// Its copy here goes with it.
 pub struct Editing {
+    /// Held open, so that another RMote knows that the folder is in use.
+    _lock: fs::File,
     folder: PathBuf,
     file: PathBuf,
     remote: RemotePath,
@@ -54,17 +56,19 @@ impl Editing {
     pub async fn begin(files: &Files, remote: &RemotePath) -> Result<Self, FileError> {
         let there = there(files, remote).await?;
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let folder = env::temp_dir()
-            .join("RMote")
-            .join(format!("{}-{number}", process::id()));
+        let folder = place().join(format!("{}-{number}", process::id()));
         let made = folder.clone();
         // One with this number is from a run long ago.
         let making = aside(move || {
             let _ = fs::remove_dir_all(&made);
-            fs::create_dir_all(&made)
+            fs::create_dir_all(place())?;
+            let lock = hold(&made)?;
+            fs::create_dir(&made)?;
+            Ok(lock)
         });
-        making.await?;
+        let lock = making.await?;
         let mut this = Self {
+            _lock: lock,
             file: folder.join(crate::safe_name(remote.name().unwrap_or_default())),
             folder,
             remote: remote.clone(),
@@ -168,7 +172,55 @@ impl Drop for Editing {
     fn drop(&mut self) {
         // A program may still hold it. Windows tidies up this place, too.
         let folder = std::mem::take(&mut self.folder);
-        std::thread::spawn(move || fs::remove_dir_all(folder));
+        std::thread::spawn(move || {
+            if fs::remove_dir_all(&folder).is_ok() {
+                // By now nobody holds it any more. Else the next start takes it away.
+                let _ = fs::remove_file(lock_of(&folder));
+            }
+        });
+    }
+}
+
+fn place() -> PathBuf {
+    env::temp_dir().join("RMote")
+}
+
+fn lock_of(folder: &Path) -> PathBuf {
+    folder.with_extension("lock")
+}
+
+/// Nobody can delete it before it is let go, or before the program has ended in any way.
+fn hold(folder: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.open(lock_of(folder))
+}
+
+/// Deletes the copies that a run has left behind which did not end as it should. There may be files
+/// of root among them. Takes a moment.
+pub fn delete_old_copies() {
+    delete_old_in(&place());
+}
+
+fn delete_old_in(place: &Path) {
+    let Ok(all) = fs::read_dir(place) else { return };
+    for path in all.flatten().map(|entry| entry.path()) {
+        if path.extension().is_some_and(|it| it == "lock") {
+            if !path.with_extension("").exists() {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        // The lock of one that is in use cannot be opened.
+        if let Ok(lock) = hold(&path) {
+            let is_gone = fs::remove_dir_all(&path).is_ok();
+            drop(lock);
+            if is_gone {
+                let _ = fs::remove_file(lock_of(&path));
+            }
+        }
     }
 }
 
@@ -185,4 +237,27 @@ async fn there(files: &Files, path: &RemotePath) -> Result<Stamp<u32>, FileError
         size: about.size,
         time: about.modified,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "a failed setup must fail the test")]
+
+    use super::*;
+
+    #[test]
+    fn old_copies_go_and_those_in_use_stay() {
+        let place = tempfile::tempdir().unwrap();
+        let [old, used] = ["7-0", "8-0"].map(|name| place.path().join(name));
+        for folder in [&old, &used] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("shadow"), "secret").unwrap();
+        }
+        let lock = hold(&used).unwrap();
+        delete_old_in(place.path());
+        assert!(!old.exists() && used.exists());
+        drop(lock);
+        delete_old_in(place.path());
+        assert_eq!(fs::read_dir(place.path()).unwrap().count(), 0);
+    }
 }

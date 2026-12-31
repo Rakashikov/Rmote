@@ -271,11 +271,6 @@ impl FilePanel {
         )
     }
 
-    /// How these files became those of root.
-    pub(crate) fn raised(&self) -> Option<&rmote_core::Raised> {
-        self.files.as_ref().and_then(Files::raised)
-    }
-
     pub(crate) fn files(&self) -> Option<Files> {
         self.files.clone()
     }

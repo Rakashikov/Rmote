@@ -172,6 +172,8 @@ pub(crate) struct Line {
     judge: Option<Arc<Judge>>,
     /// It is about to say something that belongs to nothing.
     is_spoiled: bool,
+    /// The password has gone out at the last login.
+    pub(crate) has_told: bool,
     can: Abilities,
     connect: Duration,
     answer: Duration,
@@ -292,6 +294,7 @@ impl Line {
             tls,
             judge,
             is_spoiled: false,
+            has_told: false,
             can: Abilities {
                 facts: false,
                 size: true,
@@ -340,14 +343,20 @@ impl Line {
     }
 
     pub(crate) async fn login(&mut self, user: &str, secret: &Secret) -> Result<Login, Trouble> {
+        self.has_told = false;
         let mut said = self.ask(b"USER", Some(user.as_bytes())).await?;
         let is_asked = said.code == 331;
         if is_asked {
             let secret = Zeroizing::new(secret.text().as_bytes().to_vec());
+            self.has_told = true;
             said = self.ask(b"PASS", Some(&secret)).await?;
         }
         let small = said.text().to_lowercase();
         let is_full = ["too many", "maximum", "limit"]
+            .iter()
+            .any(|word| small.contains(word));
+        // Some say goodbye at once instead of the usual no.
+        let is_no = ["incorrect", "password", "login failed", "authentication"]
             .iter()
             .any(|word| small.contains(word));
         Ok(match said.code {
@@ -356,6 +365,7 @@ impl Line {
             _ if is_full => Login::Full(said.text()),
             // Before it has heard a password, none can be wrong.
             430 | 530 | 501 if is_asked => Login::Wrong(said.text()),
+            _ if is_asked && is_no => Login::Wrong(said.text()),
             _ => Login::No(said.text()),
         })
     }

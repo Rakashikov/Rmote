@@ -70,6 +70,8 @@ pub struct Rules {
     pub most: usize,
     /// It is said instead of an answer to any password.
     pub full: Option<&'static str>,
+    /// Whoever tells one is cut off without a word.
+    pub hangs_up_on_passwords: bool,
     pub knows_epsv: bool,
     /// What `PASV` tells instead of the own address.
     pub place: &'static str,
@@ -112,6 +114,7 @@ impl Default for Rules {
             wants_same_session: true,
             most: 10,
             full: None,
+            hangs_up_on_passwords: false,
             knows_epsv: true,
             place: "127,0,0,1",
             ends: None,
@@ -416,6 +419,7 @@ impl Talk<'_> {
                 self.from = what.to_vec();
                 self.say("331 Please specify the password.")?;
             }
+            b"PASS" if rules.hangs_up_on_passwords => return Ok(false),
             b"PASS" => {
                 if let Some(full) = rules.full {
                     self.say(full)?;

@@ -37,6 +37,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const LATELY: Duration = Duration::from_secs(2);
 /// So long may it take to clean up in the end.
 const TIDYING: Duration = Duration::from_secs(3);
+/// After so many it leaves behind what it cannot reach.
+const REFUSALS: u32 = 3;
 /// So many times longer than elsewhere may an answer take. Pieces are asked for many at a time, and
 /// on a slow line the last of them comes late. A line that is dead shows long before.
 const PATIENCE: u32 = 20;
@@ -574,13 +576,19 @@ impl Worker {
 
     /// What was left behind without a connection goes with the next one. Never ends.
     async fn tidy(&self) {
-        loop {
+        let mut refusals = 0;
+        // Every try of root is written down there, and may lock the user out.
+        while refusals < REFUSALS {
             sleep(TIDYING).await;
             if self.control.told.is_clean() {
                 break;
             }
-            if let Ok(files) = self.shared.files(self.raised.as_ref()).await {
-                let _ = self.control.told.clean(&files).await;
+            match self.shared.files(self.raised.as_ref()).await {
+                Ok(files) => {
+                    let _ = self.control.told.clean(&files).await;
+                }
+                Err(FileError::Lost) => {}
+                Err(_) => refusals += 1,
             }
         }
         std::future::pending().await

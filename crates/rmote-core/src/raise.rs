@@ -95,6 +95,11 @@ impl Raised {
         }))
     }
 
+    /// Whether somebody has become root with it. Until then the password may be a wrong one.
+    pub fn has_worked(&self) -> bool {
+        self.0.by.get().is_some()
+    }
+
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -134,7 +139,11 @@ impl Raised {
                         if is_sent {
                             self.0.is_wrong.store(true, Ordering::SeqCst);
                         }
-                        self.is_worth_a_try()?;
+                        if let Err(why) = self.is_worth_a_try() {
+                            // `sudo` would wait there for another one.
+                            let _ = channel.close().await;
+                            return Err(why);
+                        }
                         let Some(password) = &self.0.password else {
                             let _ = channel.close().await;
                             return Err(Unraised::NeedsPassword);

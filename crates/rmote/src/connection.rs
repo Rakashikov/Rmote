@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -54,6 +55,10 @@ pub struct Connection {
     raised: Option<Raised>,
     /// How it became root before, for the next time.
     known: Option<Raised>,
+    /// Lives while `sudo` is asked.
+    raising: std::rc::Weak<()>,
+    /// A saved password that `sudo` did not take.
+    refused_root: Option<Secret>,
     /// Opened as root just now, for whoever wants files next.
     fresh: Option<Files>,
     /// Why the rights are gone.
@@ -126,6 +131,8 @@ impl Connection {
             leading: None,
             raised: None,
             known: None,
+            raising: std::rc::Weak::new(),
+            refused_root: None,
             fresh: None,
             refusal: None,
             typed: None,
@@ -613,6 +620,36 @@ impl Connection {
         self.raised.is_some()
     }
 
+    /// How the files became those of root. Also while nobody has opened them again after a loss.
+    pub(crate) fn raised(&self) -> Option<&Raised> {
+        self.raised.as_ref()
+    }
+
+    /// Whether somebody asks `sudo` just now, without a dialog.
+    pub(crate) fn is_raising(&self) -> bool {
+        self.raising.strong_count() > 0
+    }
+
+    /// `None` when somebody does already. It lasts as long as what comes back.
+    pub(crate) fn begins_raising(&mut self) -> Option<Rc<()>> {
+        if self.is_raising() {
+            return None;
+        }
+        let raising = Rc::new(());
+        self.raising = Rc::downgrade(&raising);
+        Some(raising)
+    }
+
+    /// `sudo` did not take a saved password. It does not get it again.
+    pub(crate) fn root_refused(&mut self, secret: Secret) {
+        self.refused_root = Some(secret);
+    }
+
+    pub(crate) fn has_refused(&self, secret: &Secret) -> bool {
+        let refused = self.refused_root.as_ref();
+        refused.is_some_and(|one| one.reveal() == secret.reveal())
+    }
+
     /// How it became root the last time.
     pub(crate) fn known_root(&self) -> Option<Raised> {
         self.known.clone()
@@ -701,10 +738,16 @@ impl Connection {
     /// Whether anything may be saved at all.
     pub(crate) fn may_save(&self) -> impl FnOnce() -> bool + Send + use<> {
         let vault = self.settings.vault.clone();
+        let user = self.user_name();
+        let root = Entry::root_of(&user, &self.address);
+        let own = Entry::password_of(&user, &self.address);
         move || {
-            vault
-                .rules()
-                .is_ok_and(|rules| rules.policy != Policy::Never)
+            // "Never for this server" was said about the password that signs in.
+            vault.rules().is_ok_and(|rules| {
+                [&root, &own]
+                    .iter()
+                    .all(|entry| rules.policy_for(entry) != Policy::Never)
+            })
         }
     }
 

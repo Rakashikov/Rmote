@@ -23,6 +23,9 @@ fn main() {
             theme::init(cx);
             actions::init(cx);
 
+            cx.background_executor()
+                .spawn(async { rmote_core::delete_old_copies() })
+                .detach();
             let reading = cx.background_executor().spawn(async move {
                 let folder = Kept::folder_of_the_user();
                 let kept = folder.map_or_else(Kept::nowhere, |folder| Kept::read(&folder));

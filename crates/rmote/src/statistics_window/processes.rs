@@ -463,6 +463,9 @@ impl StatisticsWindow {
                 if let Ended::Unraised(why) = ended {
                     return Err(why);
                 }
+                if let Some(why) = raise_dialog::unproven(&raised) {
+                    return Err(why);
+                }
                 let _ = view.update(cx, |this, cx| {
                     this.knows_root(raised, cx);
                     this.hear_of_end(&name, &ended, force, cx);

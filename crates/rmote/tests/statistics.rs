@@ -669,3 +669,75 @@ async fn what_was_done_is_not_told_forever(cx: &mut TestAppContext) {
     });
     assert!(works.window.sees("about process", cx));
 }
+
+#[gpui_kit::test]
+async fn a_password_that_nobody_has_checked_is_not_saved(cx: &mut TestAppContext) {
+    let rule = |rules: &mut server::Rules| {
+        rules.sudo = Some(server::Sudo {
+            password: Some("master"),
+            ..server::Sudo::default()
+        });
+    };
+    let (before, window) = with_rule(Some(beat), rule, cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Processes", cx);
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    works.window.right_click("process 8", cx);
+    works.window.click_label("Force End…", cx);
+    works.window.click("kill process", cx);
+    works.window.until_seen("sudo password", cx);
+    before.server.stay_away(true);
+    before.server.hang_up();
+    window.until("the loss", cx, |cx| {
+        !matches!(
+            window.view.read_with(cx, |view, cx| view.status(cx)),
+            Some(rmote_core::Status::Works { .. })
+        )
+    });
+    works.window.fill("sudo password", "mistyped", cx);
+    works.window.click("become root", cx);
+    works.window.until_seen("root refused", cx);
+    let list = before.vault.rules().unwrap();
+    assert!(
+        !list
+            .entries()
+            .iter()
+            .any(|one| matches!(one, rmote_core::Entry::Root { .. }))
+    );
+}
+
+#[gpui_kit::test]
+async fn the_server_of_another_pane_keeps_its_history_and_hears(cx: &mut TestAppContext) {
+    let tree = server::sftp::Tree::default();
+    tree.file("/home/me/mine.txt", "1");
+    tree.file("/data/backup.tar", "1");
+    let rule = |rules: &mut server::Rules| rules.files = Some(tree);
+    let (_before, window) = with_rule(Some(beat), rule, cx).await;
+    window.until_seen("file mine.txt", cx);
+    let first = window.statistics(cx).entity_id();
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    // Another connection, in a pane of the same tab.
+    let address = window.hosts(cx).hosts()[0].address.clone();
+    let other = rmote_core::Host::new("db-main".to_owned(), address);
+    window.change(rmote_core::Change::Put(other), cx);
+    window.in_window(cx, |window, cx| {
+        window.dispatch_action(Box::new(rmote::actions::SplitRightWith), cx);
+    });
+    window.types("db-main", cx);
+    window.let_time_pass(cx);
+    window.keys("enter", cx);
+    window.shells(2, cx);
+    window.until("the other one", cx, |cx| {
+        window.statistics(cx).entity_id() != first
+    });
+    let pane = window.pane(cx);
+    works.window.click("Disks", cx);
+    works.window.until_seen("disk /data", cx);
+    works.window.right_click("disk /data", cx);
+    works.window.click_label("Open in Files", cx);
+    window.until_seen("file backup.tar", cx);
+    assert_ne!(window.pane(cx), pane);
+    assert_eq!(window.statistics(cx).entity_id(), first);
+}

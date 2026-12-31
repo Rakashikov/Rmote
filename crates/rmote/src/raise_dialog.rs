@@ -61,6 +61,12 @@ fn told(why: &Unraised, connection: &Connection) -> (SharedString, SharedString)
     (title.into(), text.into())
 }
 
+/// Nobody knows whether `sudo` has taken the password, so it must not count as the right one.
+pub(crate) fn unproven(raised: &Raised) -> Option<Unraised> {
+    let why = "The server did not answer. Try it again when it does".to_owned();
+    (!raised.has_worked()).then_some(Unraised::Files(FileError::Io(why)))
+}
+
 /// Without a question if it is known how. Otherwise, or when that fails, the user is asked.
 pub(crate) fn raise(
     connection: &Entity<Connection>,
@@ -69,6 +75,13 @@ pub(crate) fn raise(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // Impatient clicks would send the password twice, and open two dialogs.
+    let Some(raising) = connection.update(cx, |it, cx| {
+        cx.notify();
+        it.begins_raising()
+    }) else {
+        return;
+    };
     let known = connection.read(cx).known_root();
     let looking = connection.read(cx).root_secrets();
     let looking = cx.background_executor().spawn(async move { looking() });
@@ -76,17 +89,35 @@ pub(crate) fn raise(
     window
         .spawn(cx, async move |cx| {
             let [saved, signs_in] = looking.await;
-            let known = known.or_else(|| saved.map(|secret| Raised::new(Some(secret))));
+            let mut raising = Some(raising);
             let mut refusal = None;
+            let saved = saved.filter(|_| known.is_none());
+            if let Some(saved) = &saved
+                && connection.read_with(cx, |it, _| it.has_refused(saved))
+            {
+                refusal = Some(Unraised::WrongPassword);
+            }
+            let tried = saved.filter(|_| refusal.is_none());
+            let known = known.or_else(|| tried.clone().map(|one| Raised::new(Some(one))));
             if let Some(known) = known {
                 let Ok(trying) = cx.update(|_, cx| attempt(known, cx)) else {
                     return;
                 };
-                match trying.await {
+                let tried_so = trying.await;
+                drop(raising.take());
+                connection.update(cx, |it, cx| {
+                    if let (Err(Unraised::WrongPassword), Some(tried)) = (&tried_so, tried) {
+                        it.root_refused(tried);
+                    }
+                    cx.notify();
+                });
+                match tried_so {
                     Ok(()) => return,
                     Err(why) => refusal = Some(why),
                 }
             }
+            drop(raising.take());
+            connection.update(cx, |_, cx| cx.notify());
             let _ = cx.update(|window, cx| {
                 let view = cx.new(|cx| {
                     RaiseView::new(connection, why, attempt, signs_in, refusal, window, cx)
@@ -96,6 +127,8 @@ pub(crate) fn raise(
                     dialog
                         .title("Work as root?")
                         .w(theme::QUESTION_WIDTH)
+                        // The field answers Enter. It closes when the rights are there.
+                        .on_ok(|_, _, _| false)
                         .child(view.clone())
                 });
                 field.update(cx, |field, cx| field.focus(window, cx));
@@ -310,9 +343,14 @@ pub(crate) fn over_ssh(
     });
     let first = view.read(cx).user.clone();
     window.open_dialog(cx, move |dialog, _, _| {
+        let entered = view.clone();
         dialog
             .title("Work as root?")
             .w(theme::QUESTION_WIDTH)
+            .on_ok(move |_, window, cx| {
+                entered.update(cx, |this, cx| this.go(window, cx));
+                false
+            })
             .child(view.clone())
     });
     first.update(cx, |field, cx| field.focus(window, cx));

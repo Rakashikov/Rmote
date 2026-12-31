@@ -1167,3 +1167,29 @@ fn a_server_that_cannot_tell_now_does_not_say_that_nothing_is_there() {
         assert_eq!(tree.read("/home/me/b"), Some(b"2".to_vec()), "{speech:?}");
     }
 }
+
+/// How often the old password comes while the server is there but does not let anybody in.
+fn hears_the_old_one(change: impl FnOnce(&mut Rules)) {
+    let server = FtpServer::start(Rules::default());
+    let client = keeps(&server, "right");
+    let mut talk = client.connect();
+    talk.works();
+    let before = server.has_heard("PASS");
+    server.change(change);
+    server.go_down(true);
+    talk.until("a loss", |status| matches!(status, Status::Lost { .. }));
+    server.go_down(false);
+    talk.question();
+    let sent = server.has_heard("PASS") - before;
+    assert!((1..=2).contains(&sent), "{sent} times");
+}
+
+#[test]
+fn a_server_that_hangs_up_on_a_saved_password_does_not_hear_it_forever() {
+    hears_the_old_one(|rules| rules.hangs_up_on_passwords = true);
+}
+
+#[test]
+fn a_goodbye_because_of_the_password_counts_as_a_no() {
+    hears_the_old_one(|rules| rules.full = Some("421 Login incorrect, goodbye"));
+}

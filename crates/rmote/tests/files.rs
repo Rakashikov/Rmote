@@ -1464,3 +1464,28 @@ async fn a_link_shows_no_rights_of_its_own(cx: &mut TestAppContext) {
     window.until_seen("properties", cx);
     assert!(!window.sees("rights number", cx));
 }
+
+#[gpui_kit::test]
+async fn a_save_that_fails_is_not_sent_again_at_once(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window, file) = edited(&tree, cx).await;
+    tree.quirk(|quirks| quirks.room = Some(0));
+    fs::write(&file, "a longer text").unwrap();
+    let failed = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(700));
+        window.in_window(cx, |window, _| window.try_find("not sent yet").is_some())
+    };
+    window.until("the trouble", cx, failed);
+    let before = tree.looks();
+    for _ in 0..3 {
+        window.let_time_pass(cx);
+    }
+    assert_eq!(tree.looks(), before);
+    // Saved once more, it goes at once. And without that after a while.
+    tree.quirk(|quirks| quirks.room = None);
+    fs::write(&file, "another text").unwrap();
+    window.until("the file", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(700));
+        tree.read("/home/me/notes.txt") == Some(b"another text".to_vec())
+    });
+}
