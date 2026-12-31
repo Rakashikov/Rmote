@@ -76,7 +76,7 @@ fn end_there(word: &str, connection: Entity<Connection>, window: &Window, cx: &m
             if !works || left.await.iter().any(|one| one.word == word) {
                 let text = format!(
                     "The session on {name} was not ended, and its programs may still run. You \
-                     find it in Terminal > Waiting Sessions when the server is connected."
+                     find it in Server > Sessions Left on the Server when the server is connected."
                 );
                 let _ = there.update(cx, |_, window, cx| {
                     window.push_notification(Notification::warning(text), cx);

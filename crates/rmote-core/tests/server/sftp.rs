@@ -55,6 +55,8 @@ pub struct Quirks {
     pub adds_name: Option<Vec<u8>>,
     /// Before every piece.
     pub pause: Duration,
+    /// So long a command takes that copies, moves or packs.
+    pub works_for: Duration,
     /// Nothing can be renamed into it.
     pub other_disk: Option<Vec<u8>>,
 }
@@ -128,6 +130,10 @@ impl Tree {
         let node = inner.nodes.get_mut(path.as_ref()).unwrap();
         node.what = What::File(Arc::new(Mutex::new(content.to_vec())));
         node.modified = NOW + 60;
+    }
+
+    pub fn works_for(&self) -> Duration {
+        self.lock().quirks.works_for
     }
 
     /// What `cp`, `mv` and `tar` would do. Tells how it ended, and what it says.

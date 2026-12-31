@@ -189,6 +189,7 @@ async fn what_is_dropped_on_the_first_row_goes_one_folder_up(cx: &mut TestAppCon
     let here = window.here.path().to_owned();
     window.in_window(cx, |window, cx| window.double_click("here folder", cx));
     window.until_seen("here deep.txt", cx);
+    window.tree.file("/home/me/site/about.txt", "about");
     window.in_window(cx, |window, cx| window.double_click("file site", cx));
     window.until_seen("file index.html", cx);
     // Each side among itself.
@@ -207,11 +208,34 @@ async fn what_is_dropped_on_the_first_row_goes_one_folder_up(cx: &mut TestAppCon
     window.drag("here deep.txt", "one up here", cx);
     window.until_seen("complaint here", cx);
     assert_eq!(fs::read(here.join("deep.txt")).unwrap(), b"deep");
+    // What comes in meanwhile does not take the reason away.
+    window.drag("file about.txt", "here deep.txt", cx);
+    window.until_seen("here about.txt", cx);
+    assert!(window.sees("complaint here", cx));
     // And from one side to the other.
     window.drag("here deep.txt", "one up", cx);
     window.until("the upload", cx, |_| window.tree.has("/home/me/deep.txt"));
     window.in_window(cx, |window, cx| window.double_click("one up here", cx));
     window.until_seen("here mine.txt", cx);
+}
+
+#[gpui_kit::test]
+async fn it_says_that_the_server_works_until_all_is_done(cx: &mut TestAppContext) {
+    let window = Both::open(cx).await;
+    window.tree.file("/home/me/other.txt", "other");
+    window.click("refresh files", cx);
+    window.until_seen("file other.txt", cx);
+    window
+        .tree
+        .quirk(|quirks| quirks.works_for = Duration::from_secs(2));
+    window.right_click("file theirs.txt", cx);
+    window.click_label("Make a Copy", cx);
+    window.until_seen("changing files", cx);
+    // This one is done at once.
+    window.drag("file other.txt", "file site", cx);
+    window.until("the move", cx, |cx| !window.sees("file other.txt", cx));
+    assert!(window.sees("changing files", cx), "it still copies");
+    window.until("the end", cx, |cx| !window.sees("changing files", cx));
 }
 
 #[gpui_kit::test]

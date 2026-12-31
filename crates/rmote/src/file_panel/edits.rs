@@ -58,7 +58,7 @@ impl FilePanel {
 
     /// The server copies, packs or deletes something for it.
     pub fn is_at_work(&self) -> bool {
-        self.doing.is_some()
+        !self.doing.is_empty()
     }
 
     pub(super) fn open_picked(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
@@ -85,12 +85,12 @@ impl FilePanel {
             return;
         }
         self.complaint = None;
-        self.doing = Some("Opening…".into());
+        let work = self.begins("Opening…");
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let begun = Editing::begin(&files, &path).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.doing = None;
+                this.is_through(work);
                 match begun {
                     Ok(editing) => this.hand_over(editing, name, how, window, cx),
                     Err(error) => this.complain(&error),

@@ -647,7 +647,10 @@ impl server::Handler for Guest {
         command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let ran = self.rules.files.as_ref().and_then(|tree| tree.run(command));
+        let files = self.rules.files.as_ref();
+        let ran = files.and_then(|tree| tree.run(command));
+        let works_for = files.filter(|_| ran.is_some()).map(sftp::Tree::works_for);
+        let works_for = works_for.unwrap_or_default();
         if let Some(rest) = command.strip_prefix(b"env LC_ALL=C sudo -S -p rmote-asks ") {
             self.shared
                 .commands
@@ -716,6 +719,7 @@ impl server::Handler for Guest {
         session.channel_success(channel)?;
         if let Some(channel) = self.channels.remove(&channel) {
             tokio::spawn(async move {
+                tokio::time::sleep(works_for).await;
                 let usual = || (0, format!("ran {command}\r\n").into_bytes());
                 let (code, said) = ran.unwrap_or_else(usual);
                 let _ = channel.data_bytes(said).await;

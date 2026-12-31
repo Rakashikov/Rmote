@@ -767,6 +767,7 @@ impl Worker {
                     Some(Order::Reconnect) => return true,
                     Some(Order::Close) => {
                         if next.take().is_some() {
+                            self.begin_anew();
                             self.tell(Status::Closed);
                         }
                     }

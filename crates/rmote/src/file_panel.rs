@@ -107,8 +107,9 @@ pub struct FilePanel {
     is_above: bool,
     /// Why nothing came of the last wish.
     complaint: Option<SharedString>,
-    /// What the server is changing.
-    doing: Option<SharedString>,
+    /// What the server is changing, the newest at the end. Each has a number.
+    doing: Vec<(u64, SharedString)>,
+    next_work: u64,
     /// The server knows nothing of files.
     is_unsupported: bool,
     /// The user may not see the folder of root that was in sight.
@@ -243,7 +244,8 @@ impl FilePanel {
             anchor: 0,
             is_above: false,
             complaint: None,
-            doing: None,
+            doing: Vec::new(),
+            next_work: 0,
             is_unsupported: false,
             is_lowered: false,
             is_shown,
@@ -410,7 +412,7 @@ impl FilePanel {
     pub fn follow_shell(&mut self, path: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let path = RemotePath::new(path);
         let is_there = self.heading.as_ref().or(self.path.as_ref()) == Some(&path);
-        if self.is_shown && !is_there && self.doing.is_none() {
+        if self.is_shown && !is_there && self.doing.is_empty() {
             self.go(Goal::Folder(path), None, window, cx);
         }
     }
@@ -718,6 +720,16 @@ impl FilePanel {
         picked.map(|item| path.join(&item.name)).collect()
     }
 
+    fn begins(&mut self, doing: &'static str) -> u64 {
+        self.next_work += 1;
+        self.doing.push((self.next_work, doing.into()));
+        self.next_work
+    }
+
+    fn is_through(&mut self, work: u64) {
+        self.doing.retain(|(one, _)| *one != work);
+    }
+
     /// Changes something, looks again, and stands on `pick` then. It goes on when the user
     /// looks elsewhere meanwhile.
     fn change(
@@ -730,11 +742,11 @@ impl FilePanel {
     ) {
         let place = self.path.clone();
         self.complaint = None;
-        self.doing = Some(doing.into());
+        let work = self.begins(doing);
         cx.spawn_in(window, async move |this, cx| {
             let changed = change.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.doing = None;
+                this.is_through(work);
                 let is_here = this.path == place && this.heading.is_none();
                 if is_here && let Some(folder) = place {
                     let pick = pick.filter(|_| changed.is_ok());
@@ -1307,7 +1319,7 @@ impl Render for FilePanel {
                     .text_color(colors.danger)
                     .child(complaint)
             }))
-            .children(self.doing.clone().map(|doing| {
+            .children(self.doing.last().cloned().map(|(_, doing)| {
                 div()
                     .id("changing files")
                     .test_support()

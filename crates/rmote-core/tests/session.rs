@@ -1428,6 +1428,21 @@ fn a_typed_password_lasts_as_long_as_the_connection_comes_back() {
 }
 
 #[test]
+fn whoever_closes_it_while_it_waits_is_asked_again() {
+    let server = Server::start(Rules::default());
+    let mut client = Client::friend_of(&server);
+    client.settings.times.again = vec![Duration::from_secs(60)];
+    let mut talk = client.connect();
+    talk.password();
+    server.hang_up();
+    talk.lost();
+    talk.session.close();
+    talk.until("the end", |status| *status == Status::Closed);
+    talk.session.reconnect();
+    assert_eq!(talk.question(), password(false));
+}
+
+#[test]
 fn a_password_that_is_not_right_any_more_is_asked_for_again() {
     let server = Server::start(Rules::default());
     let mut talk = Client::friend_of(&server).connect();

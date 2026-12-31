@@ -238,7 +238,10 @@ impl LocalFiles {
         if self.reading.is_some() {
             self.is_stale = true;
         } else {
+            // The user has not asked, so what they were told stays.
+            let complaint = self.complaint.take();
             self.go(self.path.clone(), None, window, cx);
+            self.complaint = complaint;
         }
     }
 
