@@ -414,7 +414,15 @@ impl Files {
         on_net(async move {
             for path in paths {
                 let item = storage.about_itself(&path).await?;
-                if item.kind == Kind::Folder {
+                let is_folder = item.kind == Kind::Folder
+                    && match path.name().zip(path.parent()) {
+                        Some((name, above)) => {
+                            let links = storage.links(&above).await?;
+                            !links.iter().any(|link| link == name)
+                        }
+                        None => true,
+                    };
+                if is_folder {
                     delete_folder(&storage, path).await?;
                 } else {
                     storage.remove_file(&path).await?;
@@ -508,13 +516,19 @@ async fn delete_folder(storage: &Arc<Storage>, folder: RemotePath) -> Result<(),
             continue;
         }
         let items = items(storage, &folder).await?;
+        let has_folders = items.iter().any(|item| item.kind == Kind::Folder);
+        let links = if has_folders {
+            storage.links(&folder).await?
+        } else {
+            Vec::new()
+        };
         folders.push((folder.clone(), true));
         let mut files = Vec::new();
         for item in items {
             let path = folder.join(&item.name);
             match item.kind {
-                Kind::Folder => folders.push((path, false)),
-                Kind::File | Kind::Link | Kind::Other => files.push(path),
+                Kind::Folder if !links.contains(&item.name) => folders.push((path, false)),
+                _ => files.push(path),
             }
         }
         let removals = files.into_iter().map(|path| {

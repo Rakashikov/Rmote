@@ -762,12 +762,14 @@ fn key(id: &'static str, label: &str, fingerprint: &str, cx: &App) -> impl IntoE
                 .font_medium()
                 .font_family(colors.mono_font_family.clone())
                 .text_size(colors.mono_font_size)
-                .children(fingerprint.lines().map(|line| {
-                    let (kind, groups) = groups(line);
+                .children(rows(fingerprint).into_iter().map(|line| {
+                    let (kind, groups) = groups(&line);
                     h_flex()
                         .flex_wrap()
                         .gap_x_2()
-                        .child(div().text_color(colors.muted_foreground).child(kind))
+                        .when(!kind.is_empty(), |row| {
+                            row.child(div().text_color(colors.muted_foreground).child(kind))
+                        })
                         .children(groups.into_iter().enumerate().map(|(ix, group)| {
                             // The eye finds its place again in what changes.
                             let light = if ix % 2 == 0 { 1. } else { 0.7 };
@@ -777,6 +779,20 @@ fn key(id: &'static str, label: &str, fingerprint: &str, cx: &App) -> impl IntoE
                         }))
                 })),
         )
+}
+
+/// That of a certificate is told in rows of sixteen, as other programs show it.
+fn rows(fingerprint: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in fingerprint.lines() {
+        let pairs: Vec<&str> = line.split(':').collect();
+        if pairs.len() > 2 {
+            rows.extend(pairs.chunks(16).map(|row| row.join(":")));
+        } else {
+            rows.push(line.to_owned());
+        }
+    }
+    rows
 }
 
 /// `SHA256:`, and the rest in groups of four, which can be read out on the phone.
@@ -804,6 +820,9 @@ mod tests {
         assert_eq!(print, ["AbCd", "EfGh", "Ij"]);
         let pairs = ["4F", "9A", "1C"].map(str::to_owned).to_vec();
         assert_eq!(groups("4F:9A:1C"), (String::new(), pairs));
+        let long = ["4F"; 32].join(":");
+        assert_eq!(rows(&long), [["4F"; 16].join(":"), ["4F"; 16].join(":")]);
+        assert_eq!(rows("SHA256:Ab\nMD5:Cd"), ["SHA256:Ab", "MD5:Cd"]);
         assert_eq!(groups("abc"), (String::new(), vec!["abc".to_owned()]));
     }
 }

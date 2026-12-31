@@ -25,6 +25,10 @@ pub(crate) struct About {
     pub(crate) mode: Option<u32>,
     pub(crate) owner: Option<String>,
     pub(crate) group: Option<String>,
+    /// Where a link leads, in the words of the server.
+    pub(crate) leads_to: Option<Vec<u8>>,
+    /// Some servers of FTP do not tell it.
+    pub(crate) has_size: bool,
 }
 
 impl Default for About {
@@ -36,6 +40,8 @@ impl Default for About {
             mode: None,
             owner: None,
             group: None,
+            leads_to: None,
+            has_size: true,
         }
     }
 }
@@ -55,6 +61,7 @@ impl From<&FileAttributes> for About {
             mode: about.permissions.map(|mode| mode & 0o7777),
             owner: number(about.uid),
             group: number(about.gid),
+            ..Self::default()
         }
     }
 }
@@ -91,12 +98,28 @@ impl Storage {
         let about = match self {
             Self::Sftp(_) => self.about_itself(path).await,
             // The other question may need a list of everything beside it.
-            Self::Ftp(ftp) => ftp.about(path).await,
+            Self::Ftp(ftp) => return ftp.is_there(path).await,
         };
         match about {
             Ok(_) => Ok(true),
             Err(FileError::NotFound) => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Before something else takes its place: where it really is, and what it is with its rights.
+    pub(crate) async fn behind(&self, path: &RemotePath) -> Result<(RemotePath, About), FileError> {
+        match self {
+            Self::Sftp(_) => Ok((self.find(path).await?, self.about(path).await?)),
+            Self::Ftp(ftp) => ftp.behind(path).await,
+        }
+    }
+
+    /// The links in a folder that a list may have shown as what they lead to.
+    pub(crate) async fn links(&self, folder: &RemotePath) -> Result<Vec<Vec<u8>>, FileError> {
+        match self {
+            Self::Sftp(_) => Ok(Vec::new()),
+            Self::Ftp(ftp) => ftp.links(folder).await,
         }
     }
 
@@ -176,14 +199,18 @@ impl Storage {
     }
 
     /// Something called a folder may be a link to one, and what it leads to has to stay. Over FTP
-    /// nobody tells, but a link can be deleted like a file, and a folder never.
+    /// nobody tells, but a link can be deleted like a file, and a folder never. When that fails, the
+    /// server has to show that it is a folder, or it stays as it is.
     pub(crate) async fn was_only_a_link(&self, path: &RemotePath) -> Result<bool, FileError> {
         match self {
             Self::Sftp(_) => Ok(false),
             Self::Ftp(ftp) => match ftp.order(b"DELE", path).await {
                 Ok(()) => Ok(true),
-                Err(FileError::Lost) => Err(FileError::Lost),
-                Err(_) => Ok(false),
+                Err(error @ (FileError::Lost | FileError::Io(_))) => Err(error),
+                Err(_) if ftp.is_real_folder(path).await? => Ok(false),
+                Err(_) => Err(FileError::Refused(
+                    "it does not delete this link, and what the link leads to stays".to_owned(),
+                )),
             },
         }
     }

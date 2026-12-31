@@ -67,6 +67,8 @@ pub(crate) enum Trouble {
     Tls(String),
     Proxy(Refusal),
     Closed,
+    /// The password was right before.
+    Wrong,
 }
 
 impl From<io::Error> for Trouble {
@@ -89,6 +91,7 @@ impl From<Trouble> for FileError {
                 Self::Refused("it shows another certificate for its files".to_owned())
             }
             Trouble::Tls(said) => Self::Refused(said),
+            Trouble::Wrong => Self::Refused("it does not accept the password any more".to_owned()),
             _ => Self::Lost,
         }
     }
@@ -138,6 +141,8 @@ struct Abilities {
 pub(crate) enum Login {
     In,
     Wrong,
+    /// It lets nobody more in for now.
+    Full(String),
     /// Whatever the password is.
     No(String),
 }
@@ -150,6 +155,8 @@ pub(crate) struct Line {
     proxy: Option<(Proxy, Option<Secret>)>,
     tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     judge: Option<Arc<Judge>>,
+    /// It is about to say something that belongs to nothing.
+    is_spoiled: bool,
     can: Abilities,
     connect: Duration,
     answer: Duration,
@@ -251,6 +258,7 @@ impl Line {
             proxy: dial.proxy.clone(),
             tls,
             judge,
+            is_spoiled: false,
             can: Abilities {
                 facts: false,
                 size: true,
@@ -296,7 +304,8 @@ impl Line {
 
     pub(crate) async fn login(&mut self, user: &str, secret: &Secret) -> Result<Login, Trouble> {
         let mut said = self.ask(b"USER", Some(user.as_bytes())).await?;
-        if said.code == 331 {
+        let is_asked = said.code == 331;
+        if is_asked {
             let secret = Zeroizing::new(secret.text().as_bytes().to_vec());
             said = self.ask(b"PASS", Some(&secret)).await?;
         }
@@ -307,7 +316,9 @@ impl Line {
         Ok(match said.code {
             200..300 => Login::In,
             332 => Login::No("it also wants an account, which RMote cannot tell".to_owned()),
-            430 | 530 | 501 if !is_full => Login::Wrong,
+            _ if is_full => Login::Full(said.text()),
+            // Before it has heard a password, none can be wrong.
+            430 | 530 | 501 if is_asked => Login::Wrong,
             _ => Login::No(said.text()),
         })
     }
@@ -375,6 +386,10 @@ impl Line {
     }
 
     async fn say(&mut self, verb: &[u8], what: Option<&[u8]>) -> Result<(), Trouble> {
+        // It would be taken for the answer.
+        if !self.reading.is_empty() {
+            return Err(Trouble::Nonsense);
+        }
         let mut words = Zeroizing::new(verb.to_vec());
         if let Some(what) = what {
             // It would be a second command.
@@ -392,6 +407,11 @@ impl Line {
     async fn ask(&mut self, verb: &[u8], what: Option<&[u8]>) -> Result<Reply, Trouble> {
         self.say(verb, what).await?;
         self.hear().await
+    }
+
+    /// Whatever it says next is an answer to what it is asked next.
+    pub(crate) fn is_clean(&self) -> bool {
+        !self.is_spoiled && self.reading.is_empty()
     }
 
     /// Only whether it is there still.
@@ -446,6 +466,8 @@ impl Line {
         let judge = self.judge.as_ref();
         let closing = &mut self.closing;
         let done = encrypt(config, judge, name, stream, self.connect, closing).await;
+        // It says itself how that went, some time.
+        self.is_spoiled = done.is_err();
         done.map(Some).map_err(FileError::from)
     }
 
@@ -473,14 +495,15 @@ impl Line {
             }
             Ok(size) => Ok(size),
             Err(Trouble::Io(_)) => Err(self.reason().await),
-            Err(trouble) => Err(trouble.into()),
+            // As if it were cut: whoever moves the file begins again.
+            Err(_) => Err(FileError::Lost),
         }
     }
 
     pub(crate) async fn write(&mut self, data: &mut Stream, piece: &[u8]) -> Result<(), FileError> {
         match patiently(&mut self.closing, self.answer * 2, data.write(piece)).await {
             Err(Trouble::Io(_)) => Err(self.reason().await),
-            written => Ok(written?),
+            written => written.map_err(|_| FileError::Lost),
         }
     }
 
@@ -499,7 +522,8 @@ impl Line {
         }
         drop(data);
         // A large file may have to reach the disk first.
-        let said = self.hear_for(self.answer * 4).await?;
+        let said = self.hear_for(self.answer * 4).await;
+        let said = said.map_err(|_| FileError::Lost)?;
         if said.is_fine() {
             Ok(())
         } else {
@@ -536,40 +560,35 @@ impl Line {
         folder: &RemotePath,
         now: i64,
     ) -> Result<Vec<Entry>, FileError> {
-        let said = self.ask(b"CWD", Some(folder.as_bytes())).await?;
-        if !said.is_fine() {
-            return Err(refused(&said));
-        }
-        let lines = |text: Vec<u8>, read: &dyn Fn(&[u8]) -> Option<Entry>| {
-            let mut strange = false;
-            let mut entries = Vec::new();
-            for line in text.split(|byte| *byte == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                let entry = read(line);
-                let is_usual = line.is_empty() || line.starts_with(b"total ");
-                strange |= entry.is_none() && !is_usual && !is_dots(line);
-                entries.extend(entry);
-            }
-            // Better no list than one where everything is missing.
-            if strange && entries.is_empty() {
-                let why = "it lists files in a way that RMote does not understand";
-                return Err(FileError::Refused(why.to_owned()));
-            }
-            Ok(entries)
-        };
+        self.go(folder).await?;
         if self.can.facts {
             match self.all(b"MLSD", None).await {
                 Err(FileError::Unsupported) => self.can.facts = false,
-                text => return lines(text?, &list::entry),
+                text => return lines(&text?, list::entry),
             }
         }
+        self.written(now).await
+    }
+
+    async fn go(&mut self, folder: &RemotePath) -> Result<(), FileError> {
+        self.order(b"CWD", folder).await
+    }
+
+    /// Where it is after [`Line::go`]. Most tell the real place, not the one with links in it.
+    async fn place(&mut self) -> Result<Option<Vec<u8>>, FileError> {
+        let said = self.ask(b"PWD", None).await?;
+        Ok(said.folder().filter(|place| place.starts_with(b"/")))
+    }
+
+    /// With links and rights, which `MLSD` may keep for itself.
+    async fn written(&mut self, now: i64) -> Result<Vec<Entry>, FileError> {
         let read = |line: &[u8]| list::line(line, now);
         if self.can.all {
             match self.all(b"LIST", Some(b"-a")).await {
                 Err(FileError::Refused(_) | FileError::Unsupported | FileError::NotFound) => {
                     self.can.all = false;
                 }
-                text => return lines(text?, &read),
+                text => return lines(&text?, read),
             }
         }
         match self.all(b"LIST", None).await {
@@ -577,7 +596,65 @@ impl Line {
             Err(FileError::Refused(why)) if why.to_lowercase().contains("no files") => {
                 Ok(Vec::new())
             }
-            text => lines(text?, &read),
+            text => lines(&text?, read),
+        }
+    }
+
+    /// The links in this folder. `MLSD` may show them as what they lead to.
+    pub(crate) async fn links(
+        &mut self,
+        folder: &RemotePath,
+        now: i64,
+    ) -> Result<Vec<Vec<u8>>, FileError> {
+        if !self.can.facts {
+            return Ok(Vec::new());
+        }
+        self.go(folder).await?;
+        let entries = match self.written(now).await {
+            Err(error @ (FileError::Lost | FileError::Io(_))) => return Err(error),
+            // Whoever deletes something looks once more.
+            entries => entries.unwrap_or_default(),
+        };
+        let links = entries
+            .into_iter()
+            .filter(|(_, about)| about.kind == Kind::Link);
+        Ok(links.map(|(name, _)| name).collect())
+    }
+
+    /// `false` as well when nobody can tell.
+    pub(crate) async fn is_real_folder(&mut self, path: &RemotePath) -> Result<bool, FileError> {
+        let Some((name, above)) = path.name().zip(path.parent()) else {
+            return Ok(true);
+        };
+        let mut places = [None, None];
+        for (place, folder) in places.iter_mut().zip([path, &above]) {
+            match self.go(folder).await {
+                Ok(()) => *place = self.place().await?,
+                Err(error @ (FileError::Lost | FileError::Io(_))) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let [Some(inside), Some(above)] = places else {
+            return Ok(false);
+        };
+        let straight = RemotePath::new(above).join(name);
+        Ok(inside.eq_ignore_ascii_case(straight.as_bytes()))
+    }
+
+    /// The answer of `MLST`, if there is one. A link is told as a link or as what it leads to.
+    async fn told(&mut self, path: &RemotePath) -> Result<Option<About>, FileError> {
+        if !self.can.facts {
+            return Ok(None);
+        }
+        let said = self.ask(b"MLST", Some(path.as_bytes())).await?;
+        if said.is_fine() {
+            let facts = said.lines.iter().map(|line| line.trim_ascii_start());
+            return Ok(facts.filter_map(list::facts).next().map(|(_, about)| about));
+        }
+        if said.is_unknown() {
+            Ok(None)
+        } else {
+            Err(missing(&said))
         }
     }
 
@@ -590,30 +667,26 @@ impl Line {
         let Some((name, above)) = path.name().zip(path.parent()) else {
             return Ok(folder);
         };
-        let what = Some(path.as_bytes());
-        if self.can.facts {
-            let said = self.ask(b"MLST", what).await?;
-            if said.is_fine() {
-                let facts = said.lines.iter().map(|line| line.trim_ascii_start());
-                let about = facts.filter_map(list::facts).next();
-                if let Some((_, about)) = about {
-                    return Ok(about);
-                }
-            } else if !said.is_unknown() {
-                return Err(missing(&said));
-            }
+        if let Some(about) = self.told(path).await?
+            && about.kind != Kind::Link
+        {
+            return Ok(about);
         }
+        let what = Some(path.as_bytes());
         if self.can.size {
             let said = self.ask(b"SIZE", what).await?;
             if said.code == 213 {
-                let size = said.text().trim().parse().unwrap_or(0);
-                let modified = self.modified(path).await?;
+                let size = said.text().trim().parse();
                 return Ok(About {
                     kind: Kind::File,
-                    size,
-                    modified,
+                    has_size: size.is_ok(),
+                    size: size.unwrap_or(0),
+                    modified: self.modified(path).await?,
                     ..About::default()
                 });
+            }
+            if (400..500).contains(&said.code) {
+                return Err(missing(&said));
             }
             self.can.size = !said.is_unknown();
         }
@@ -621,7 +694,7 @@ impl Line {
         if said.is_fine() {
             return Ok(folder);
         }
-        if self.can.size {
+        if self.can.size || (400..500).contains(&said.code) {
             return Err(missing(&said));
         }
         let inside = self.list(&above, now).await?;
@@ -635,12 +708,61 @@ impl Line {
         path: &RemotePath,
         now: i64,
     ) -> Result<About, FileError> {
-        let (false, Some((name, above))) = (self.can.facts, path.name().zip(path.parent())) else {
+        let told = self.told(path).await?;
+        if let Some(about) = told {
+            return Ok(about);
+        }
+        let Some((name, above)) = path.name().zip(path.parent()) else {
             return self.about(path, now).await;
         };
         let inside = self.list(&above, now).await?;
         let found = inside.into_iter().find(|(one, _)| one == name);
         found.map(|(_, about)| about).ok_or(FileError::NotFound)
+    }
+
+    /// A link that leads nowhere has its name, too.
+    pub(crate) async fn is_there(
+        &mut self,
+        path: &RemotePath,
+        now: i64,
+    ) -> Result<bool, FileError> {
+        match self.told(path).await {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(FileError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        match self.about(path, now).await {
+            Ok(_) => Ok(true),
+            Err(FileError::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// As it stands in the list of its folder, and where that folder really is.
+    pub(crate) async fn line_of(
+        &mut self,
+        path: &RemotePath,
+        now: i64,
+    ) -> Result<Option<(RemotePath, About)>, FileError> {
+        let Some((name, above)) = path.name().zip(path.parent()) else {
+            return Ok(None);
+        };
+        self.go(&above).await?;
+        let place = self.place().await?.map_or(above, RemotePath::new);
+        let entries = match self.written(now).await {
+            Err(error @ (FileError::Lost | FileError::Io(_))) => return Err(error),
+            entries => entries.unwrap_or_default(),
+        };
+        let found = entries.into_iter().find(|(one, _)| one == name);
+        let mut about = found.map(|(_, about)| about);
+        if about.as_ref().is_none_or(|about| about.kind != Kind::Link)
+            && let Some(told) = self.told(path).await?
+            && (told.kind == Kind::Link || about.is_none())
+        {
+            about = Some(told);
+        }
+        Ok(about.map(|about| (place, about)))
     }
 
     async fn modified(&mut self, path: &RemotePath) -> Result<Option<u32>, FileError> {
@@ -689,6 +811,24 @@ impl Line {
     }
 }
 
+fn lines(text: &[u8], read: impl Fn(&[u8]) -> Option<Entry>) -> Result<Vec<Entry>, FileError> {
+    let mut strange = false;
+    let mut entries = Vec::new();
+    for line in text.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let entry = read(line);
+        let is_usual = line.is_empty() || line.starts_with(b"total ");
+        strange |= entry.is_none() && !is_usual && !is_dots(line);
+        entries.extend(entry);
+    }
+    // Better no list than one where everything is missing.
+    if strange && entries.is_empty() {
+        let why = "it lists files in a way that RMote does not understand";
+        return Err(FileError::Refused(why.to_owned()));
+    }
+    Ok(entries)
+}
+
 fn is_dots(line: &[u8]) -> bool {
     line.ends_with(b" .") || line.ends_with(b" ..")
 }
@@ -724,10 +864,11 @@ fn refused(said: &Reply) -> FileError {
     }
 }
 
-/// Whoever is asked about something and says no knows nothing of it.
+/// Whoever is asked about something and says no for good knows nothing of it.
 fn missing(said: &Reply) -> FileError {
     match refused(said) {
         FileError::Denied => FileError::Denied,
-        _ => FileError::NotFound,
+        FileError::Refused(_) | FileError::Exists if said.code == 550 => FileError::NotFound,
+        error => error,
     }
 }

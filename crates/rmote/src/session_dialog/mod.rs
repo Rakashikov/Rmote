@@ -55,21 +55,11 @@ impl Kind {
             Self::Ssh,
             IconName::SquareTerminal,
             "SSH",
-            "Terminal and files",
+            "Terminal, files",
         ),
         (Self::Sftp, IconName::FolderOpen, "SFTP", "Only files"),
-        (
-            Self::Ftp,
-            IconName::Globe,
-            "FTP",
-            "Files, for hosting and old servers",
-        ),
-        (
-            Self::Wsl,
-            IconName::Monitor,
-            "WSL",
-            "Linux on this computer",
-        ),
+        (Self::Ftp, IconName::Globe, "FTP", "For hosting"),
+        (Self::Wsl, IconName::Monitor, "WSL", "Local Linux"),
     ];
 
     fn of(host: &Host) -> Self {
@@ -723,7 +713,11 @@ impl SessionForm {
                 }))
                 .into_any_element()
         });
-        let part = v_flex().gap_3().child(Self::cards(kinds.into_iter()));
+        let part = v_flex().gap_3().child(
+            h_flex()
+                .gap_2()
+                .children(kinds.map(|kind| div().flex_1().min_w_0().child(kind))),
+        );
         if self.kind == Kind::Wsl {
             return part.child(self.render_wsl(cx));
         }

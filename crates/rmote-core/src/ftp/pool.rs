@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,7 +15,7 @@ use super::{
     line::{Dial, Line, Login, Secure, Stream, Trouble},
     list::Entry,
 };
-use crate::{FileError, RemotePath, Secret, storage::About};
+use crate::{FileError, Kind, RemotePath, Secret, storage::About};
 
 /// Two files at once, one for looking around, and one to spare.
 const MOST: usize = 4;
@@ -23,6 +23,9 @@ const MOST: usize = 4;
 const FRESH: Duration = Duration::from_secs(5);
 /// So long one more than the last waits for work.
 const SPARE: Duration = Duration::from_secs(60);
+
+/// One after another. More are a circle.
+const LINKS: usize = 10;
 
 struct Inner {
     dial: Dial,
@@ -33,6 +36,8 @@ struct Inner {
     room: Arc<Semaphore>,
     /// So many the server lets in.
     most: AtomicUsize,
+    /// The password is wrong now. Many servers lock out whoever tries that again and again.
+    is_shut: AtomicBool,
     /// Somebody has lost a connection.
     trouble: Notify,
     closing: watch::Sender<bool>,
@@ -53,7 +58,9 @@ struct Lent {
 impl Lent {
     fn back(self) {
         let Self { line, ftp, room } = self;
-        ftp.idle().push((line, Instant::now()));
+        if line.is_clean() {
+            ftp.idle().push((line, Instant::now()));
+        }
         drop(room);
     }
 
@@ -93,6 +100,7 @@ impl Ftp {
             idle: Mutex::new(vec![(line, Instant::now())]),
             room: Arc::new(Semaphore::new(MOST)),
             most: AtomicUsize::new(MOST),
+            is_shut: AtomicBool::new(false),
             trouble: Notify::new(),
             closing,
         }))
@@ -164,11 +172,17 @@ impl Ftp {
     }
 
     async fn one_more(&self) -> Result<Line, Trouble> {
+        if self.0.is_shut.load(Ordering::Relaxed) {
+            return Err(Trouble::Wrong);
+        }
         let mut line = Line::open(&self.0.dial).await?;
         match line.login(&self.0.user, &self.0.secret).await? {
             Login::In => {}
-            Login::Wrong => return Err(Trouble::Says("it does not let us in again".to_owned())),
-            Login::No(why) => return Err(Trouble::Says(why)),
+            Login::Wrong => {
+                self.0.is_shut.store(true, Ordering::Relaxed);
+                return Err(Trouble::Wrong);
+            }
+            Login::Full(why) | Login::No(why) => return Err(Trouble::Says(why)),
         }
         line.settle().await?;
         Ok(line)
@@ -251,6 +265,64 @@ impl Ftp {
         let mut lent = self.take().await?;
         let done = lent.line.about_itself(path, now()).await;
         lent.after(done)
+    }
+
+    pub(crate) async fn is_there(&self, path: &RemotePath) -> Result<bool, FileError> {
+        let mut lent = self.take().await?;
+        let done = lent.line.is_there(path, now()).await;
+        lent.after(done)
+    }
+
+    pub(crate) async fn links(&self, folder: &RemotePath) -> Result<Vec<Vec<u8>>, FileError> {
+        let mut lent = self.take().await?;
+        let done = lent.line.links(folder, now()).await;
+        lent.after(done)
+    }
+
+    pub(crate) async fn is_real_folder(&self, path: &RemotePath) -> Result<bool, FileError> {
+        let mut lent = self.take().await?;
+        let done = lent.line.is_real_folder(path).await;
+        lent.after(done)
+    }
+
+    async fn line_of(&self, path: &RemotePath) -> Result<Option<(RemotePath, About)>, FileError> {
+        let mut lent = self.take().await?;
+        let done = lent.line.line_of(path, now()).await;
+        lent.after(done)
+    }
+
+    /// Follows links by itself, because a new file would take the place of the link.
+    pub(crate) async fn behind(&self, path: &RemotePath) -> Result<(RemotePath, About), FileError> {
+        let mut path = self.find(path);
+        let is_unclear = || {
+            let why = "this is a link, and it does not tell clearly where that leads";
+            FileError::Refused(why.to_owned())
+        };
+        let mut was_link = None;
+        for _ in 0..LINKS {
+            let Some((folder, about)) = self.line_of(&path).await? else {
+                let about = self.about(&path).await?;
+                return Ok((path, about));
+            };
+            if about.kind != Kind::Link {
+                // Two ways to the same file have to agree.
+                if let Some(link) = &was_link {
+                    let seen = self.about(link).await?;
+                    if (seen.kind, seen.size) != (about.kind, about.size) {
+                        return Err(is_unclear());
+                    }
+                }
+                return Ok((path, about));
+            }
+            let to = about.leads_to.ok_or_else(is_unclear)?;
+            was_link.get_or_insert_with(|| path.clone());
+            path = if to.starts_with(b"/") {
+                self.find(&RemotePath::new(to))
+            } else {
+                self.find(&folder.join(&to))
+            };
+        }
+        Err(is_unclear())
     }
 
     /// One command with one path.

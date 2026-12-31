@@ -74,6 +74,7 @@ pub(crate) fn facts(line: &[u8]) -> Option<Entry> {
     let (facts, name) = (&line[..space], &line[space + 1..]);
     let mut about = About::default();
     let mut has_kind = false;
+    about.has_size = false;
     let mut number_of = [None, None];
     for fact in facts.split(|byte| *byte == b';') {
         let Some(sign) = fact.iter().position(|byte| *byte == b'=') else {
@@ -88,11 +89,18 @@ pub(crate) fn facts(line: &[u8]) -> Option<Entry> {
                     b"file" => Kind::File,
                     // `MLST` may call a folder so.
                     b"dir" | b"cdir" | b"pdir" => Kind::Folder,
-                    other if other.starts_with(b"os.unix=s") => Kind::Link,
+                    other if other.starts_with(b"os.unix=s") => {
+                        let to = value.iter().position(|byte| *byte == b':');
+                        about.leads_to = to.map(|to| value[to + 1..].to_vec());
+                        Kind::Link
+                    }
                     _ => Kind::Other,
                 };
             }
-            b"size" | b"sizd" => about.size = number(value).unwrap_or(0),
+            b"size" | b"sizd" => {
+                let size = number(value);
+                (about.size, about.has_size) = (size.unwrap_or(0), size.is_some());
+            }
             b"modify" => about.modified = stamp(value),
             b"unix.mode" => {
                 let mode = std::str::from_utf8(value).ok();
@@ -217,9 +225,11 @@ fn unix(line: &[u8], now: i64) -> Option<Entry> {
     }
     let name_at = words.get(place + length - 1)?.1 + 1;
     let mut name = line.get(name_at..)?.to_vec();
+    let mut leads_to = None;
     if kind == Kind::Link
         && let Some(arrow) = name.windows(4).position(|part| part == b" -> ")
     {
+        leads_to = Some(name.split_off(arrow + 4));
         name.truncate(arrow);
     }
     let person = |ix: usize| {
@@ -234,6 +244,8 @@ fn unix(line: &[u8], now: i64) -> Option<Entry> {
         mode: Some(mode),
         owner: person(0),
         group: person(1),
+        leads_to,
+        ..About::default()
     };
     Some((name, about))
 }

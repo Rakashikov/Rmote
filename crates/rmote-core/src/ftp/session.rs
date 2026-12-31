@@ -222,6 +222,14 @@ impl Worker {
                     self.me.secrets.was_wrong();
                     is_again = true;
                 }
+                Ok(Login::Full(why)) => {
+                    self.me.secrets.is_innocent();
+                    let host = &self.me.address.host;
+                    // After a loss it may not have noticed yet that we are gone.
+                    return Err(Stop::Failed(format!(
+                        "{host} does not let {user} in: {why}"
+                    )));
+                }
                 Ok(Login::No(why)) => {
                     self.me.secrets.is_innocent();
                     let host = &self.me.address.host;
@@ -256,6 +264,7 @@ impl Worker {
             Trouble::Late => Stop::Failed(format!("{host} did not answer in time")),
             Trouble::Nonsense => Stop::Refused(format!("{host} does not speak FTP on port {port}")),
             Trouble::Says(said) => Stop::Failed(format!("{host} says: {said}")),
+            Trouble::Wrong => Stop::Failed(format!("{host} does not accept the password any more")),
             Trouble::Open => Stop::Refused(format!("{host} cannot encrypt")),
             Trouble::Untrusted(_) => {
                 Stop::Refused(format!("{host} shows more than one certificate"))

@@ -195,7 +195,7 @@ async fn send(
         return Err(FileError::Io("This is a folder".to_owned()));
     }
     let mut source = tokio::fs::File::open(from).await.map_err(here)?;
-    let old = there(storage, &to).await?;
+    let old = there(storage, &to, clash).await?;
     if let Some((_, old)) = &old {
         let clashing = Clashing {
             old: side(old),
@@ -235,7 +235,9 @@ async fn send(
         target.finish().await?;
         // Not every server that says yes has everything.
         if let Storage::Ftp(_) = **storage
-            && storage.about(&part.path).await?.size != told.done()
+            && let about = storage.about(&part.path).await?
+            && about.has_size
+            && about.size != told.done()
         {
             return Err(FileError::Io(
                 "The server has kept only a part of the file".to_owned(),
@@ -276,9 +278,13 @@ async fn send(
 async fn there(
     storage: &Storage,
     path: &RemotePath,
+    clash: Clash,
 ) -> Result<Option<(RemotePath, About)>, FileError> {
     if !storage.is_there(path).await? {
         return Ok(None);
+    }
+    if clash == Clash::Replace {
+        return storage.behind(path).await.map(Some);
     }
     let about = storage.about(path).await?;
     Ok(Some((storage.find(path).await?, about)))

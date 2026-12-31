@@ -52,6 +52,8 @@ pub enum End {
     Untold,
     /// Everything breaks.
     All,
+    /// Nothing more comes, and nobody says why.
+    Silent,
 }
 
 #[derive(Clone)]
@@ -83,6 +85,16 @@ pub struct Rules {
     pub hello: &'static str,
     /// Between two pieces of a file.
     pub pause: Duration,
+    pub password: &'static str,
+    /// Said to a name, before any password.
+    pub not_you: Option<&'static str>,
+    /// This cannot be deleted.
+    pub guards: &'static str,
+    /// `MLST` tells of a link itself.
+    pub tells_links: bool,
+    pub knows_sizes: bool,
+    /// Everything that is asked about a file fails for now.
+    pub is_moody: bool,
 }
 
 impl Default for Rules {
@@ -104,6 +116,12 @@ impl Default for Rules {
             slips_in: "",
             hello: "220 Welcome",
             pause: Duration::ZERO,
+            password: "right",
+            not_you: None,
+            guards: "",
+            tells_links: false,
+            knows_sizes: true,
+            is_moody: false,
         }
     }
 }
@@ -377,6 +395,14 @@ impl Talk<'_> {
                 };
                 self.wire = encrypt(&self.config, stream.try_clone()?)?.0;
             }
+            b"USER" if rules.not_you.is_some() => self.say(rules.not_you.unwrap())?,
+            b"MLST" | b"SIZE" | b"CWD" if rules.is_moody => {
+                self.say("450 Busy, try again later.")?;
+            }
+            b"SIZE" if !rules.knows_sizes => self.say("500 Unknown command.")?,
+            b"DELE" if what == rules.guards.as_bytes() => {
+                self.say("550 Permission denied.")?;
+            }
             b"USER" => {
                 if let Some(time) = rules.hurries {
                     self.wire.socket().set_read_timeout(Some(time))?;
@@ -390,7 +416,7 @@ impl Talk<'_> {
                     return Ok(true);
                 }
                 let is_guest = self.from == b"anonymous" && what.contains(&b'@');
-                self.is_in = is_guest || (self.from == b"me" && what == b"right");
+                self.is_in = is_guest || (self.from == b"me" && what == rules.password.as_bytes());
                 self.say(if self.is_in {
                     "230-Hello\r\n 530 is no answer here\r\n230 Login successful."
                 } else {
@@ -438,8 +464,11 @@ impl Talk<'_> {
             }
             b"MLST" if rules.speech == Speech::Facts => {
                 let path = self.path(what);
-                match facts(&tree, &path, true) {
-                    Some(facts) => {
+                match facts(&tree, &path, !rules.tells_links) {
+                    Some(mut facts) => {
+                        if !rules.knows_sizes {
+                            facts = facts.replace("size=", "x.size=");
+                        }
                         let name = String::from_utf8_lossy(what).into_owned();
                         self.say(&format!("250-Listing\r\n {facts} {name}\r\n250 End"))?;
                     }
@@ -672,6 +701,14 @@ impl Talk<'_> {
         let how = rules.ends.map(|(_, how)| how).filter(|_| is_early);
         match how {
             Some(End::All) => Ok(false),
+            Some(End::Silent) => {
+                while self.state.lock().unwrap().rules.ends.is_some() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // Long after everybody has given up.
+                thread::sleep(Duration::from_secs(20));
+                Ok(false)
+            }
             Some(End::Told) => {
                 data.end();
                 self.say("426 Connection closed; transfer aborted.")?;
@@ -743,7 +780,9 @@ fn listed(tree: &Tree, folder: &[u8], name: &[u8], speech: Speech) -> Vec<u8> {
         }
     };
     line.extend_from_slice(name);
-    if let (Speech::Unix, What::Link(to)) = (speech, &node.what) {
+    if let What::Link(to) = &node.what
+        && speech != Speech::Dos
+    {
         line.extend_from_slice(b" -> ");
         line.extend_from_slice(to);
     }

@@ -823,3 +823,232 @@ fn a_credential_signs_in_unless_it_has_a_key() {
     // The passphrase of a key is nobody's business.
     assert_eq!(server.has_heard("PASS"), before);
 }
+
+/// Deleting such a link is not allowed, and what it leads to is not ours to empty.
+#[test]
+fn a_link_that_cannot_be_deleted_keeps_what_it_leads_to() {
+    for speech in [Speech::Facts, Speech::Unix] {
+        for hides_links in [false, true] {
+            let tree = Tree::default();
+            tree.file("/data/precious", "1");
+            tree.link("/home/me/link", "/data");
+            tree.link("/home/me/old/link", "/data");
+            let (server, talk) = inside(Rules {
+                tree: tree.clone(),
+                speech,
+                hides_links,
+                guards: "/home/me/link",
+                ..Rules::default()
+            });
+            let delete = |what: &str| block_on(talk.files().delete(vec![path(what)]));
+            assert!(delete("/home/me/link").is_err());
+            server.change(|rules| rules.guards = "/home/me/old/link");
+            assert!(delete("/home/me/old").is_err());
+            assert!(tree.has("/data/precious"), "{speech:?} {hides_links}");
+            assert!(tree.is_link("/home/me/link"));
+            // Folders are still emptied.
+            tree.file("/home/me/real/inside/file", "1");
+            assert_eq!(delete("/home/me/real"), Ok(()), "{speech:?}");
+            assert!(!tree.has("/home/me/real"));
+        }
+    }
+}
+
+#[test]
+fn an_answer_to_a_failed_file_is_not_taken_for_another() {
+    let tree = Tree::default();
+    let (server, talk) = inside(Rules {
+        tree: tree.clone(),
+        ..Rules::default()
+    });
+    server.change(|rules| rules.other_for_files = true);
+    let files = talk.files();
+    assert!(block_on(files.list(&path("/"))).is_err());
+    let new = path("/home/me/new");
+    assert_eq!(block_on(files.make_folder(&new)), Ok(()));
+    assert_eq!(block_on(files.make_folder(&new)), Err(FileError::Exists));
+    server.change(|rules| rules.other_for_files = false);
+    assert_eq!(block_on(files.list(&path("/home/me"))).unwrap().len(), 1);
+}
+
+#[test]
+fn a_replaced_file_keeps_its_rights_and_a_link_its_place() {
+    for speech in [Speech::Facts, Speech::Unix] {
+        let tree = Tree::default();
+        tree.file("/home/me/run.cgi", "old");
+        tree.set_mode("/home/me/run.cgi", 0o755);
+        tree.file("/home/me/shared/config", "old");
+        tree.set_mode("/home/me/shared/config", 0o600);
+        tree.folder("/home/me/site");
+        tree.link("/home/me/site/config", "../shared/config");
+        let (_server, talk) = inside(Rules {
+            tree: tree.clone(),
+            speech,
+            ..Rules::default()
+        });
+        talk.write("a", "new");
+        for to in ["/home/me/run.cgi", "/home/me/site/config"] {
+            let done = talk.up("a", to, Clash::Replace);
+            assert_eq!(done, Ok(Outcome::Done), "{speech:?} {to}");
+        }
+        assert_eq!(tree.mode("/home/me/run.cgi"), 0o755, "{speech:?}");
+        assert!(tree.is_link("/home/me/site/config"), "{speech:?}");
+        let shared = "/home/me/shared/config";
+        assert_eq!(tree.read(shared), Some(b"new".to_vec()), "{speech:?}");
+        assert_eq!(tree.mode(shared), 0o600, "{speech:?}");
+    }
+}
+
+#[test]
+fn a_file_goes_on_after_silence() {
+    let tree = Tree::default();
+    tree.file("/srv/big", content(3_000_000));
+    let server = FtpServer::start(Rules {
+        tree,
+        ..Rules::default()
+    });
+    let mut client = keeps(&server, "right");
+    client.settings.times.files = ms(400);
+    let mut talk = client.connect();
+    talk.works();
+    server.change(|rules| rules.ends = Some((1_000_000, End::Silent)));
+    let from = vec![path("/srv/big")];
+    talk.session.transfers().download(from, talk.here.path());
+    talk.queue(
+        "a start",
+        |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
+    );
+    server.change(|rules| rules.ends = None);
+    talk.done();
+    let back = fs::read(talk.here.path().join("big")).unwrap();
+    assert!(back == content(3_000_000));
+}
+
+#[test]
+fn a_full_server_is_tried_again_after_a_loss() {
+    let server = FtpServer::start(Rules::default());
+    let client = keeps(&server, "right");
+    let mut talk = client.connect();
+    talk.works();
+    let before = server.has_heard("PASS");
+    server.change(|rules| rules.full = Some("530 Sorry, too many users"));
+    server.go_down(true);
+    talk.until("a loss", |status| matches!(status, Status::Lost { .. }));
+    server.go_down(false);
+    let start = Instant::now();
+    while server.has_heard("PASS") == before {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(ms(5));
+    }
+    server.change(|rules| rules.full = None);
+    talk.works();
+}
+
+#[test]
+fn a_name_that_is_not_let_in_is_no_wrong_password() {
+    let server = FtpServer::start(Rules {
+        safety: Safety::None,
+        not_you: Some("530 Non-anonymous sessions must use encryption."),
+        ..Rules::default()
+    });
+    let mut talk = Client::of(&server, Encryption::None).connect();
+    talk.password();
+    let reason = talk.refused();
+    assert!(reason.contains("must use encryption"), "{reason}");
+}
+
+#[test]
+fn a_password_that_is_wrong_now_is_sent_once() {
+    let tree = Tree::default();
+    tree.file("/srv/big", content(20_000_000));
+    let server = FtpServer::start(Rules {
+        tree,
+        pause: ms(10),
+        ..Rules::default()
+    });
+    let client = keeps(&server, "right");
+    let mut talk = client.connect();
+    talk.works();
+    let files = talk.files();
+    server.change(|rules| rules.password = "new");
+    let before = server.has_heard("PASS");
+    let from = vec![path("/srv/big")];
+    talk.session.transfers().download(from, talk.here.path());
+    talk.queue(
+        "a start",
+        |queue| matches!(queue, [one] if matches!(one.state, State::Runs { done: 1.., .. })),
+    );
+    for _ in 0..3 {
+        assert!(block_on(files.list(&path("/srv"))).is_err());
+    }
+    assert_eq!(server.has_heard("PASS"), before + 1);
+    // What runs goes on.
+    let changes = talk.session.transfers().changes();
+    assert!(!changes.recv_blocking().unwrap()[0].state.is_over());
+}
+
+#[test]
+fn links_are_followed_when_the_server_tells_of_them() {
+    let tree = Tree::default();
+    tree.file("/srv/file", "old");
+    tree.file("/srv/folder/inside", "1");
+    tree.link("/home/me/file", "/srv/file");
+    tree.link("/home/me/folder", "/srv/folder");
+    tree.link("/home/me/nowhere", "/srv/nothing");
+    let (_server, talk) = inside(Rules {
+        tree: tree.clone(),
+        tells_links: true,
+        ..Rules::default()
+    });
+    let files = talk.files();
+    let items = block_on(files.list(&path("/home/me"))).unwrap();
+    let leads: Vec<_> = items.iter().filter(|item| item.leads_to_folder).collect();
+    assert_eq!(leads.len(), 1, "{items:#?}");
+    assert_eq!(talk.down("/home/me/file", Clash::Ask), Ok(Outcome::Done));
+    talk.write("file", "new");
+    let done = talk.up("file", "/home/me/file", Clash::Replace);
+    assert_eq!(done, Ok(Outcome::Done));
+    assert_eq!(tree.read("/srv/file"), Some(b"new".to_vec()));
+    // One that leads nowhere has its name still.
+    let taken = block_on(files.make_folder(&path("/home/me/nowhere")));
+    assert_eq!(taken, Err(FileError::Exists));
+    let taken = block_on(files.rename(&path("/srv/file"), &path("/home/me/nowhere")));
+    assert_eq!(taken, Err(FileError::Exists));
+}
+
+#[test]
+fn a_server_without_sizes_takes_and_gives_files() {
+    let tree = Tree::default();
+    tree.file("/srv/a", "1");
+    let (_server, talk) = inside(Rules {
+        tree: tree.clone(),
+        knows_sizes: false,
+        ..Rules::default()
+    });
+    talk.write("b", "2");
+    assert_eq!(talk.down("/srv/a", Clash::Ask), Ok(Outcome::Done));
+    let done = talk.up("b", "/home/me/b", Clash::Ask);
+    assert_eq!(done, Ok(Outcome::Done));
+    assert_eq!(tree.read("/home/me/b"), Some(b"2".to_vec()));
+}
+
+#[test]
+fn a_server_that_cannot_tell_now_does_not_say_that_nothing_is_there() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "1");
+    tree.file("/home/me/b", "2");
+    for speech in [Speech::Facts, Speech::Unix] {
+        let (server, talk) = inside(Rules {
+            tree: tree.clone(),
+            speech,
+            ..Rules::default()
+        });
+        server.change(|rules| rules.is_moody = true);
+        let renamed = block_on(
+            talk.files()
+                .rename(&path("/home/me/a"), &path("/home/me/b")),
+        );
+        assert!(renamed.is_err(), "{speech:?}");
+        assert_eq!(tree.read("/home/me/b"), Some(b"2".to_vec()), "{speech:?}");
+    }
+}
