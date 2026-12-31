@@ -18,7 +18,7 @@ const SCRIPT: &str = include_str!("health.sh");
 /// Nobody waits longer for it. What has come by then counts.
 const PATIENCE: Duration = Duration::from_millis(2500);
 /// More is not read.
-const SAID: usize = 64 * 1024;
+const SAID: usize = 512 * 1024;
 /// So many of the busiest programs are told.
 const PROGRAMS: usize = 3;
 const DAY: i64 = 24 * 60 * 60;
@@ -115,8 +115,8 @@ impl Health {
     }
 }
 
-/// `None` when it runs no scripts, as a router, or says nothing.
-pub(crate) async fn ask(server: Arc<Server>) -> Option<Health> {
+/// Runs a script there and gives what it has said until then. It always ends in time.
+pub(crate) async fn run(server: Arc<Server>, script: &str, patience: Duration) -> Vec<u8> {
     let mut said = Vec::new();
     let asking = async {
         let mut channel = server.channel_open_session().await.ok()?;
@@ -124,7 +124,7 @@ pub(crate) async fn ask(server: Arc<Server>) -> Option<Health> {
         drop(server);
         // As its input: every shell understands the one word.
         channel.exec(true, "sh").await.ok()?;
-        channel.data(SCRIPT.as_bytes()).await.ok()?;
+        channel.data(script.as_bytes()).await.ok()?;
         channel.eof().await.ok()?;
         while let Some(message) = channel.wait().await {
             match message {
@@ -138,14 +138,21 @@ pub(crate) async fn ask(server: Arc<Server>) -> Option<Health> {
         }
         Some(())
     };
-    let _ = timeout(PATIENCE, asking).await;
+    let _ = timeout(patience, asking).await;
+    said
+}
+
+/// `None` when it runs no scripts, as a router, or says nothing.
+pub(crate) async fn ask(server: Arc<Server>) -> Option<Health> {
+    let said = run(server, SCRIPT, PATIENCE).await;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs().try_into().unwrap_or(0));
     let health = read(&String::from_utf8_lossy(&said), now);
     (health != Health::default()).then_some(health)
 }
 
-fn read(said: &str, now: i64) -> Health {
+/// What a script says, by the names above each part.
+pub(crate) fn parts(said: &str) -> HashMap<&str, Vec<&str>> {
     let mut parts: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut part = "";
     for line in said.lines().map(str::trim) {
@@ -155,6 +162,11 @@ fn read(said: &str, now: i64) -> Health {
             parts.entry(part).or_default().push(line);
         }
     }
+    parts
+}
+
+fn read(said: &str, now: i64) -> Health {
+    let parts = parts(said);
     let lines = |name: &str| parts.get(name).map_or(&[][..], Vec::as_slice);
     let first = |name: &str| lines(name).first().copied();
     let load = first("load").map(|line| line.split_whitespace().collect::<Vec<_>>());
@@ -254,7 +266,7 @@ fn read(said: &str, now: i64) -> Health {
 }
 
 /// Without what every name of a processor has.
-fn processor(name: &str) -> String {
+pub(crate) fn processor(name: &str) -> String {
     let name = name.replace("(R)", "").replace("(TM)", "");
     let words = name.split_whitespace().filter(|word| *word != "CPU");
     words.collect::<Vec<_>>().join(" ")
@@ -305,7 +317,7 @@ fn soon(text: String) -> Need {
 }
 
 /// Of `df -kP`, without what is no disk, or full by its nature.
-fn disks(lines: &[&str]) -> Vec<Disk> {
+pub(crate) fn disks(lines: &[&str]) -> Vec<Disk> {
     let mut seen = Vec::new();
     let mut disks: Vec<_> = lines
         .iter()

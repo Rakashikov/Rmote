@@ -51,6 +51,10 @@ pub struct Rules {
     pub files: Option<sftp::Tree>,
     /// What the script about the state of the server says.
     pub health: Option<&'static str>,
+    /// How it works: what the unseen script says to the question of this number, and to this line.
+    pub pulse: Option<Pulses>,
+    /// What the other scripts say. The first one with these words in it.
+    pub scripts: Vec<(&'static str, &'static str)>,
     /// What it says when RMote asks for its shell. Then it can mark its commands as well.
     pub shell: Option<&'static str>,
     /// What the unseen shell answers, a letter for the kind before each. Without it there is no bash.
@@ -91,6 +95,8 @@ impl Default for Rules {
             asks_on: false,
             files: None,
             health: None,
+            pulse: None,
+            scripts: Vec::new(),
             shell: None,
             completes: None,
             helper_thinks: Duration::ZERO,
@@ -114,6 +120,9 @@ enum Line {
     Cut,
 }
 
+/// Without an answer it hangs.
+pub type Pulses = fn(usize, &str) -> Option<String>;
+
 /// The words, and which of them is being typed.
 pub type Completes = fn(&[String], usize) -> Vec<String>;
 
@@ -133,6 +142,11 @@ struct Shared {
     hooks: AtomicUsize,
     /// What the unseen shells were asked, and how many of them began and are still there.
     asked: Mutex<Vec<Vec<String>>>,
+    pulses: AtomicUsize,
+    open_pulses: AtomicUsize,
+    looks: AtomicUsize,
+    /// Those that were neither about its health nor its pulse.
+    scripts: Mutex<Vec<String>>,
     helpers: AtomicUsize,
     open_helpers: AtomicUsize,
     /// Where others went through here.
@@ -173,6 +187,10 @@ impl Server {
             questions: AtomicUsize::new(0),
             hooks: AtomicUsize::new(0),
             asked: Mutex::default(),
+            pulses: AtomicUsize::new(0),
+            open_pulses: AtomicUsize::new(0),
+            looks: AtomicUsize::new(0),
+            scripts: Mutex::default(),
             helpers: AtomicUsize::new(0),
             open_helpers: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
@@ -273,6 +291,16 @@ impl Server {
 
     pub fn open_helpers(&self) -> usize {
         self.shared.open_helpers.load(Ordering::SeqCst)
+    }
+
+    /// How many began, how many are there, and how often they were asked.
+    pub fn pulses(&self) -> [usize; 3] {
+        let shared = &self.shared;
+        [&shared.pulses, &shared.open_pulses, &shared.looks].map(|it| it.load(Ordering::SeqCst))
+    }
+
+    pub fn scripts(&self) -> Vec<String> {
+        self.shared.scripts.lock().unwrap().clone()
     }
 
     pub fn hooks(&self) -> usize {
@@ -584,6 +612,19 @@ impl server::Handler for Guest {
             }
             return Ok(());
         }
+        if command == "exec sh" {
+            self.shared.pulses.fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel)?;
+            let channel = self.channels.remove(&channel).unwrap();
+            tokio::spawn(pulse(channel, self.shared.clone(), self.rules.pulse));
+            return Ok(());
+        }
+        if command == "sh" {
+            session.channel_success(channel)?;
+            let channel = self.channels.remove(&channel).unwrap();
+            tokio::spawn(script(channel, self.shared.clone(), self.rules.clone()));
+            return Ok(());
+        }
         if command.contains("tmux -L rmote") {
             session.channel_success(channel)?;
             let channel = self.channels.remove(&channel).unwrap();
@@ -593,10 +634,7 @@ impl server::Handler for Guest {
             return Ok(());
         }
         // RMote asks every server how it is. That is no command of the user.
-        let ran = if command == "sh" {
-            let said = self.rules.health.map(|said| (0, said.as_bytes().to_vec()));
-            said.or_else(|| Some((127, Vec::new())))
-        } else if command.starts_with("echo \"$SHELL\"") {
+        let ran = if command.starts_with("echo \"$SHELL\"") {
             self.shared.questions.fetch_add(1, Ordering::SeqCst);
             Some((0, self.rules.shell.unwrap_or_default().as_bytes().to_vec()))
         } else {
@@ -725,6 +763,69 @@ impl server::Handler for Guest {
 
 /// Plays the script that completes. A word `hangs` never gets an answer, `late` one that is too late, and
 /// `slow` one that is just in time.
+async fn pulse(mut channel: Channel<Msg>, shared: Arc<Shared>, answer: Option<Pulses>) {
+    let Some(answer) = answer else {
+        let _ = channel.exit_status(127).await;
+        let _ = channel.close().await;
+        return;
+    };
+    shared.open_pulses.fetch_add(1, Ordering::SeqCst);
+    let (mut heard, mut is_ready) = (String::new(), false);
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => heard += &String::from_utf8_lossy(&data),
+            ChannelMsg::Close | ChannelMsg::Signal { .. } => break,
+            _ => continue,
+        }
+        if !is_ready {
+            let Some(at) = heard.find("serve; exit\n") else {
+                continue;
+            };
+            heard.drain(..at + "serve; exit\n".len());
+            is_ready = true;
+            let _ = channel.data_bytes(b"\n@ready\n\n@end\n".to_vec()).await;
+        }
+        while let Some(end) = heard.find('\n') {
+            let line: String = heard.drain(..=end).collect();
+            let count = shared.looks.fetch_add(1, Ordering::SeqCst);
+            if let Some(said) = answer(count, line.trim()) {
+                let said = format!("{said}\n@end\n").into_bytes();
+                // In pieces, as from a real one.
+                for part in said.chunks(1000) {
+                    let _ = channel.data_bytes(part.to_vec()).await;
+                }
+            }
+        }
+    }
+    shared.open_pulses.fetch_sub(1, Ordering::SeqCst);
+}
+
+async fn script(mut channel: Channel<Msg>, shared: Arc<Shared>, rules: Rules) {
+    let mut heard = String::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => heard += &String::from_utf8_lossy(&data),
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let said = if heard.contains("s expiry;") {
+        rules.health
+    } else {
+        shared.scripts.lock().unwrap().push(heard.clone());
+        let mut scripts = rules.scripts.iter();
+        let known = scripts.find(|(words, _)| heard.contains(words));
+        known.map(|(_, said)| *said)
+    };
+    let _ = channel
+        .data_bytes(said.unwrap_or_default().as_bytes().to_vec())
+        .await;
+    let _ = channel
+        .exit_status(if said.is_some() { 0 } else { 127 })
+        .await;
+    let _ = channel.close().await;
+}
+
 async fn helper(
     mut channel: Channel<Msg>,
     shared: Arc<Shared>,

@@ -19,6 +19,8 @@ use rmote_core::{
     Address, Agent, Answer, Asked, Credential, Entry, Helper, Keep, KnownHosts, Offer, Passwords,
     Policy, Question, Route, Said, Secret, Session, Settings, Shell, Start, Status, Times, Vault,
     Way, With,
+    insight::{Ended, Force},
+    pulse::{Looks, Moment, Pulse, Quiet},
 };
 use russh::keys::{
     Algorithm, PrivateKey, PublicKey,
@@ -1907,4 +1909,113 @@ fn many_answers_are_cut() {
     let server = completing(|_, _| (0..2000).map(|ix| format!("wx{ix}")).collect());
     let (_talk, helper) = helper(&server);
     assert_eq!(complete(&helper.unwrap(), "a x").unwrap().len(), 300);
+}
+
+const FIRST: &str = "@up\n100.00 1\n@stat\ncpu 0 0 0 100 0 0 0 0 0 0\n";
+const SECOND: &str = "@up\n102.00 1\n@stat\ncpu 50 0 0 150 0 0 0 0 0 0\n";
+
+fn beating(pulse: server::Pulses) -> (Server, Talk, Pulse) {
+    let server = Server::start(Rules {
+        pulse: Some(pulse),
+        ..Rules::default()
+    });
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    talk.works();
+    let pulse = futures_lite::future::block_on(talk.session.pulse()).unwrap();
+    (server, talk, pulse)
+}
+
+fn look(pulse: &Pulse, looks: Looks) -> Result<Moment, Quiet> {
+    futures_lite::future::block_on(pulse.look(looks))
+}
+
+#[test]
+fn one_channel_tells_how_the_server_works() {
+    let (server, _talk, pulse) = beating(|count, line| match (count, line) {
+        (0, "fr") => Some(format!("{FIRST}@rooms\nyes\n")),
+        (1, "fp") => Some(format!("{SECOND}@programs\nyes\n")),
+        _ => None,
+    });
+    let looks = Looks {
+        rooms: true,
+        programs: false,
+    };
+    let first = look(&pulse, looks).unwrap();
+    assert!(first.cpu.is_none() && first.rooms.is_some());
+    let looks = Looks {
+        rooms: false,
+        programs: true,
+    };
+    let second = look(&pulse, looks).unwrap();
+    assert!((second.cpu.unwrap().busy() - 50.).abs() < 0.1);
+    assert!(second.rooms.is_none() && second.programs.is_some());
+    assert_eq!(server.pulses(), [1, 1, 2]);
+    drop(pulse);
+    waits_for("the end of it", || server.pulses()[1] == 0);
+}
+
+#[test]
+fn nobody_waits_for_an_answer_of_before() {
+    let (server, _talk, pulse) = beating(|count, _| match count {
+        0 => None,
+        1 => Some(FIRST.to_owned()),
+        _ => Some(SECOND.to_owned()),
+    });
+    // The window was closed in the middle of it.
+    let hanging = pulse.look(Looks::default());
+    waits_for("the question", || server.pulses()[2] == 1);
+    drop(hanging);
+    assert!(look(&pulse, Looks::default()).unwrap().cpu.is_none());
+    assert!(look(&pulse, Looks::default()).unwrap().cpu.is_some());
+    waits_for("the end of the first", || server.pulses()[1] == 1);
+    drop(pulse.look(Looks::default()));
+    drop(pulse);
+    waits_for("the end of it", || server.pulses()[1] == 0);
+}
+
+#[test]
+fn a_server_without_scripts_has_no_pulse() {
+    let server = Server::start(Rules::default());
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    talk.works();
+    let pulse = futures_lite::future::block_on(talk.session.pulse()).unwrap();
+    assert_eq!(look(&pulse, Looks::default()), Err(Quiet::Unknown));
+    let (_server, _talk, pulse) = beating(|_, _| Some("@up\n@stat\n".to_owned()));
+    assert_eq!(look(&pulse, Looks::default()), Err(Quiet::Unknown));
+}
+
+#[test]
+fn a_pulse_ends_with_the_connection() {
+    let (server, mut talk, pulse) = beating(|_, _| Some(FIRST.to_owned()));
+    look(&pulse, Looks::default()).unwrap();
+    server.stay_away(true);
+    server.hang_up();
+    talk.next();
+    assert!(look(&pulse, Looks::default()).is_err());
+}
+
+#[test]
+fn a_program_is_ended_only_when_it_is_the_same() {
+    let server = Server::start(Rules {
+        scripts: vec![
+            ("kill -s TERM 7 ", "done\n"),
+            ("kill -s KILL 7 ", "gone\n"),
+            ("kill -s TERM 8 ", "sh: 4: kill: Operation not permitted\n"),
+        ],
+        ..Rules::default()
+    });
+    let mut talk = Client::friend_of(&server).connect();
+    talk.password();
+    talk.works();
+    let end =
+        |pid, force| futures_lite::future::block_on(talk.session.end_program(pid, 4711, force));
+    assert_eq!(end(7, Force::Term), Ended::Told);
+    assert_eq!(end(7, Force::Kill), Ended::Gone);
+    let why = "Operation not permitted".to_owned();
+    assert_eq!(end(8, Force::Term), Ended::Refused(why));
+    assert_eq!(end(9, Force::Term), Ended::Unknown);
+    // It is compared there, a moment before.
+    assert!(server.scripts()[0].contains("= 4711 ]"));
 }

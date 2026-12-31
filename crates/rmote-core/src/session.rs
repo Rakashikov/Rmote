@@ -33,7 +33,9 @@ use crate::{
     completion::{self, Helper},
     file_work, files,
     health::{self, Health},
-    kept, remote,
+    kept,
+    pulse::Pulse,
+    remote,
     route::{self, Line, Refusal},
     secrets::Secrets,
     tmux,
@@ -256,6 +258,14 @@ enum Order {
         answer: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// The same.
+    Pulse {
+        begun: oneshot::Sender<Pulse>,
+    },
+    Run {
+        script: String,
+        patience: Duration,
+        said: oneshot::Sender<Vec<u8>>,
+    },
     Helper {
         begun: oneshot::Sender<Option<Helper>>,
     },
@@ -415,6 +425,33 @@ impl Session {
         let (begun, helper) = oneshot::channel();
         let _ = self.orders.send(Order::Helper { begun });
         async move { helper.await.unwrap_or(None) }
+    }
+
+    /// Somebody there who tells how the server works, moment by moment. `None` without a
+    /// connection.
+    pub fn pulse(&self) -> impl Future<Output = Option<Pulse>> + Send + use<> {
+        let (begun, pulse) = oneshot::channel();
+        let _ = self.orders.send(Order::Pulse { begun });
+        async move { pulse.await.ok() }
+    }
+
+    /// Lets the plainest shell do it, and gives what it has said in that time. `None` without a
+    /// connection.
+    pub(crate) fn run(
+        &self,
+        script: String,
+        patience: Duration,
+    ) -> impl Future<Output = Option<String>> + Send + use<> {
+        let (said, saying) = oneshot::channel();
+        let _ = self.orders.send(Order::Run {
+            script,
+            patience,
+            said,
+        });
+        async move {
+            let said = saying.await.ok()?;
+            Some(String::from_utf8_lossy(&said).into_owned())
+        }
     }
 
     /// They wait while there is no connection.
@@ -640,7 +677,9 @@ impl Worker {
                         | Order::Files { .. }
                         | Order::Look { .. }
                         | Order::Ask { .. }
-                        | Order::Helper { .. },
+                        | Order::Helper { .. }
+                        | Order::Pulse { .. }
+                        | Order::Run { .. },
                     ) => {}
                 }
             }
@@ -682,7 +721,9 @@ impl Worker {
                     | Order::Files { .. }
                     | Order::Look { .. }
                     | Order::Ask { .. }
-                    | Order::Helper { .. },
+                    | Order::Helper { .. }
+                    | Order::Pulse { .. }
+                    | Order::Run { .. },
                 ) => {}
             }
         }
@@ -1157,6 +1198,15 @@ impl Worker {
                             let asking = file_work::answer(&server, command.into_bytes(), SAID);
                             let said = timeout(PATIENCE, asking).await;
                             let _ = answer.send(said.ok().and_then(Result::ok).map(|it| it.1));
+                        });
+                    }
+                    Some(Order::Pulse { begun }) => {
+                        let _ = begun.send(Pulse::begin(Arc::downgrade(&server)));
+                    }
+                    Some(Order::Run { script, patience, said }) => {
+                        let server = server.clone();
+                        tokio::spawn(async move {
+                            let _ = said.send(health::run(server, &script, patience).await);
                         });
                     }
                     Some(Order::Helper { begun }) => {
