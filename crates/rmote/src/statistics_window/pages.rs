@@ -3,7 +3,9 @@
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, TestSupportExt as _,
-    component::{ActiveTheme as _, StyledExt as _, h_flex, input::Input, v_flex},
+    component::{
+        ActiveTheme as _, StyledExt as _, h_flex, input::Input, menu::ContextMenuExt as _, v_flex,
+    },
     div,
 };
 use rmote_core::{
@@ -13,7 +15,7 @@ use rmote_core::{
 };
 
 use super::{
-    StatisticsWindow,
+    StatisticsWindow, menus,
     tables::{
         Column, Row,
         Width::{Number, Rest, Word},
@@ -97,7 +99,7 @@ impl StatisticsWindow {
         table(&COLUMNS, &rows, cx)
     }
 
-    pub(super) fn overview(&self, cx: &App) -> Vec<AnyElement> {
+    pub(super) fn overview(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme();
         let statistics = self.known(cx);
         let needs = statistics.needs();
@@ -410,7 +412,7 @@ impl StatisticsWindow {
         ]
     }
 
-    fn places(&self, cx: &App) -> AnyElement {
+    fn places(&self, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme();
         let places = self.known(cx).rooms().map_or(&[][..], |it| &it.places);
         if places.is_empty() {
@@ -420,6 +422,7 @@ impl StatisticsWindow {
             };
             return nothing("no disks", text, cx);
         }
+        let view = cx.entity();
         let places = places.iter().map(|one| {
             let percent = one.room.percent();
             let color = level(percent, DISK, cx);
@@ -435,9 +438,11 @@ impl StatisticsWindow {
                 about.push(format!("{} files, {}%", files.used, files.percent()));
             }
             let free = one.room.total.saturating_sub(one.room.used);
+            let menu = menus::of_place(&view, &one.place);
             v_flex()
                 .id(SharedString::from(format!("disk {}", one.place)))
                 .test_support()
+                .context_menu(move |all, _, cx| menu(all, cx))
                 .gap_1()
                 .child(
                     h_flex()
@@ -468,7 +473,7 @@ impl StatisticsWindow {
         v_flex().gap_3().children(places).into_any_element()
     }
 
-    pub(super) fn disks(&self, cx: &App) -> Vec<AnyElement> {
+    pub(super) fn disks(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         const COLUMNS: [Column; 7] = [
             column("Disk", Rest),
             column("Read", Number),
@@ -516,7 +521,7 @@ impl StatisticsWindow {
         ]
     }
 
-    pub(super) fn network(&self, cx: &App) -> Vec<AnyElement> {
+    pub(super) fn network(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         const WIRES: [Column; 9] = [
             column("Interface", Rest),
             column("Down", Number),
@@ -583,25 +588,30 @@ impl StatisticsWindow {
             states.push(("Had to be sent again".to_owned(), format!("{again:.1}%")));
         }
         let states = states.iter().map(|(name, count)| (&**name, count.clone()));
+        let view = cx.entity();
         let listening = sockets.listening.iter().enumerate().map(|(ix, one)| {
             let address = if one.is_inside() {
                 format!("{}, only from the server itself", one.address)
             } else {
                 one.address.clone()
             };
-            Row::new(
-                format!("listener {ix}"),
-                [
-                    one.port.to_string(),
-                    one.protocol.to_uppercase(),
-                    address,
-                    one.program.clone().unwrap_or_else(|| "–".to_owned()),
-                ],
-            )
+            Row {
+                menu: Some(menus::of_listener(&view, one)),
+                ..Row::new(
+                    format!("listener {ix}"),
+                    [
+                        one.port.to_string(),
+                        one.protocol.to_uppercase(),
+                        address,
+                        one.program.clone().unwrap_or_else(|| "–".to_owned()),
+                    ],
+                )
+            }
         });
         let listening: Vec<_> = listening.collect();
-        let peers = sockets.peers.iter().map(|(name, count)| {
-            Row::new(format!("peer {name}"), [name.clone(), count.to_string()])
+        let peers = sockets.peers.iter().map(|(name, count)| Row {
+            menu: Some(menus::of_address(name)),
+            ..Row::new(format!("peer {name}"), [name.clone(), count.to_string()])
         });
         let peers: Vec<_> = peers.collect();
         parts.push(part("Addresses", facts(cards, cx), cx));
@@ -723,6 +733,7 @@ impl StatisticsWindow {
             let words = format!("{} {} {}", one.name, one.about, one.state);
             words.to_lowercase().contains(&sought)
         };
+        let view = cx.entity();
         let rows = services.all.iter().filter(fits).map(|one| {
             let color = match (&*one.state, &*one.detail) {
                 ("failed", _) => colors.danger,
@@ -737,6 +748,7 @@ impl StatisticsWindow {
             };
             Row {
                 dot: Some(color),
+                menu: Some(menus::of_service(&view, one)),
                 ..Row::new(
                     format!("service {}", one.name),
                     [
@@ -806,11 +818,11 @@ impl StatisticsWindow {
         ];
         let colors = cx.theme();
         let told = &self.known(cx).containers;
-        let all = match told.known() {
+        let (tool, all) = match told.known() {
             Some(Containers::All(tool, all)) if all.is_empty() => {
                 return nothing("no containers", format!("{tool} has no containers."), cx);
             }
-            Some(Containers::All(_, all)) => all,
+            Some(Containers::All(tool, all)) => (tool, all),
             Some(Containers::None) => {
                 let text = "There is neither Docker nor Podman on this server.";
                 return nothing("no containers", text, cx);
@@ -824,6 +836,7 @@ impl StatisticsWindow {
                 return nothing("no containers", text, cx);
             }
         };
+        let view = cx.entity();
         let rows = all.iter().map(|one| {
             let color = if one.status.contains("unhealthy") {
                 colors.danger
@@ -835,6 +848,7 @@ impl StatisticsWindow {
             let known = |text: &Option<String>| text.clone().unwrap_or_default();
             Row {
                 dot: Some(color),
+                menu: Some(menus::of_container(&view, tool, one)),
                 ..Row::new(
                     format!("container {}", one.name),
                     [

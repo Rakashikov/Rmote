@@ -9,9 +9,9 @@ use std::{
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
     Address, Answer, Direction, Encryption, Entry, Error, FileError, Files, FtpSettings, Health,
-    Helper, Hold, Host, KeptSession, Offer, Policy, Question, Raised, RemotePath, Route, Said,
-    Secret, Session, Settings, Shell, ShellKind, SshOptions, Start, State, Status, Transfer,
-    Transfers, TunnelList, TunnelState, Unraised, What, With, pulse::Pulse,
+    Helper, Hold, Host, KeptSession, Offer, Policy, Question, Raised, Route, Said, Secret, Session,
+    Settings, Shell, ShellKind, SshOptions, Start, State, Status, Transfer, Transfers, TunnelList,
+    TunnelState, Unraised, What, With, pulse::Pulse,
 };
 use rmote_terminal::Size;
 
@@ -554,16 +554,15 @@ impl Connection {
         &self,
         size: Size,
         kind: &str,
-        folder: Option<&RemotePath>,
+        first: Option<String>,
         hold: Option<Hold>,
     ) -> impl Future<Output = Result<(Shell, async_channel::Receiver<Said>), Error>> + Send + use<>
     {
-        // A command of the server would not belong into another folder.
-        let go = folder.and_then(RemotePath::command_to_go);
         let start = Start {
             kind: kind.to_owned(),
-            stays_open: go.is_some() || self.options.stays_open,
-            command: go.or_else(|| self.options.command.clone()),
+            // A command of the server would not belong into what this one begins with.
+            stays_open: first.is_some() || self.options.stays_open,
+            command: first.or_else(|| self.options.command.clone()),
             hold,
             ..Start::new(size.columns, size.lines)
         };
@@ -612,6 +611,11 @@ impl Connection {
     /// How it became root the last time.
     pub(crate) fn known_root(&self) -> Option<Raised> {
         self.known.clone()
+    }
+
+    /// Something else than files has worked as root.
+    pub(crate) fn knows_root(&mut self, raised: Raised) {
+        self.known = Some(raised);
     }
 
     /// Who signs in there, by whatever name.

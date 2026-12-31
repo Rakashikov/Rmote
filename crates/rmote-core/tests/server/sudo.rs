@@ -24,6 +24,7 @@ pub(super) async fn run(
     sudo: Option<Sudo>,
     tree: Option<sftp::Tree>,
     shared: Arc<Shared>,
+    scripts: Vec<(&'static str, &'static str)>,
 ) {
     let Some(sudo) = sudo else {
         complain(&channel, "env: 'sudo': No such file or directory\n").await;
@@ -73,6 +74,14 @@ pub(super) async fn run(
         return;
     }
     let script = script.strip_prefix(b"echo rmote-ready >&2; ").unwrap();
+    let text = String::from_utf8_lossy(script).into_owned();
+    let known = scripts.iter().find(|(words, _)| text.contains(words));
+    if let Some((_, said)) = known {
+        shared.root_scripts.lock().unwrap().push(text);
+        complain(&channel, "rmote-ready\n").await;
+        let _ = channel.data_bytes(said.as_bytes().to_vec()).await;
+        return end(&channel, 0).await;
+    }
     let (code, said) = tree.unwrap().run(script).unwrap();
     // Both in one piece, as a fast program does it.
     complain(

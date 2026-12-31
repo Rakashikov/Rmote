@@ -1,5 +1,6 @@
 //! Everything about how one server works, in a window of its own.
 
+pub(crate) mod menus;
 mod pages;
 mod processes;
 mod tables;
@@ -29,6 +30,7 @@ use crate::{
     theme,
 };
 
+use menus::Wanted;
 use processes::{Listed, Order};
 
 impl Page {
@@ -128,6 +130,9 @@ pub struct StatisticsWindow {
     chosen: Option<(u32, u64)>,
     /// What came of the last order.
     notice: Option<SharedString>,
+    /// What root could do instead.
+    root_wish: Option<menus::Order>,
+    is_acting: bool,
     scroll: UniformListScrollHandle,
     _subscriptions: [Subscription; 3],
 }
@@ -162,6 +167,8 @@ impl StatisticsWindow {
             listed: None,
             chosen: None,
             notice: None,
+            root_wish: None,
+            is_acting: false,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: [
                 cx.observe(&statistics, |_, _, cx| cx.notify()),
@@ -184,6 +191,7 @@ impl StatisticsWindow {
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            (self.notice, self.root_wish) = (None, None);
             self.scroll = UniformListScrollHandle::new();
             let search = self.search.clone();
             search.update(cx, |search, cx| search.set_value("", window, cx));
@@ -389,6 +397,8 @@ impl StatisticsWindow {
     }
 }
 
+impl gpui_kit::EventEmitter<Wanted> for StatisticsWindow {}
+
 impl Focusable for StatisticsWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -438,6 +448,7 @@ impl Render for StatisticsWindow {
                             .min_w_0()
                             .gap_4()
                             .child(self.render_head(cx))
+                            .children(self.render_notice(cx))
                             .child(div().flex_1().min_h_0().child(page)),
                     ),
             )

@@ -120,6 +120,9 @@ pub const DIALOG_FRAME: Pixels = px(190.);
 pub const SETTINGS_WIDTH: Pixels = px(760.);
 pub const SETTINGS_HEIGHT: Pixels = px(430.);
 pub const SETTINGS_NAV: Pixels = px(148.);
+/// What a service has written.
+pub const LOG_WIDTH: Pixels = px(860.);
+pub const LOG_HEIGHT: Pixels = px(420.);
 /// For a number of a port.
 pub const PORT_FIELD: Pixels = px(96.);
 /// How strong the colour of root is below what belongs to it.

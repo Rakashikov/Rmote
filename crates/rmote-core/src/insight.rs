@@ -5,6 +5,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use crate::{
+    Raised, Unraised,
     health::{parts, processor},
     session::Session,
 };
@@ -155,6 +156,8 @@ pub enum Ended {
     /// It is not there any more, whoever has its number now.
     Gone,
     Refused(String),
+    /// Nobody became root for it.
+    Unraised(Unraised),
     /// The server did not answer.
     Unknown,
 }
@@ -188,10 +191,14 @@ impl Session {
         pid: u32,
         started: u64,
         force: Force,
+        raised: Option<&Raised>,
     ) -> impl Future<Output = Ended> + Send + use<> {
-        let said = self.run(ending(pid, started, force), PATIENCE);
+        let said = self.run_as(ending(pid, started, force), PATIENCE, raised);
         async move {
-            let said = said.await.unwrap_or_default();
+            let said = match said.await {
+                Ok(said) => said.unwrap_or_default(),
+                Err(why) => return Ended::Unraised(why),
+            };
             // A shell may greet first.
             match parts(&said).get("ended").and_then(|said| said.last()) {
                 None => Ended::Unknown,

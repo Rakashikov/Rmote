@@ -17,19 +17,20 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rmote_core::{
+    Raised,
     insight::{Ended, Force},
     pulse::{Program, Programs},
 };
 
 use super::{
-    StatisticsWindow,
+    StatisticsWindow, menus,
     tables::{
         Column, Row,
         Width::{self, Number, Rest, Word},
         cell, column, line, long_table, nothing,
     },
 };
-use crate::{controls, file_panel::bytes, popup, statistics_bar::percent, theme};
+use crate::{controls, file_panel::bytes, popup, raise_dialog, statistics_bar::percent, theme};
 
 /// By what they are sorted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +248,7 @@ impl StatisticsWindow {
         let make = move |ix: usize| {
             let one = programs.all.get(*shown.get(ix)?)?;
             let key = (one.pid, one.started);
-            let view = view.clone();
+            let (view, view_of_menu) = (view.clone(), view.clone());
             Some(Row {
                 is_chosen: chosen == Some(key),
                 click: Some(Rc::new(move |_, cx| {
@@ -257,6 +258,7 @@ impl StatisticsWindow {
                         cx.notify();
                     });
                 })),
+                menu: Some(menus::of_program(&view_of_menu, one)),
                 ..Row::new(format!("process {}", one.pid), cells(one))
             })
         };
@@ -337,9 +339,11 @@ impl StatisticsWindow {
         let about = match (&self.notice, may_end) {
             (Some(notice), _) => notice.clone(),
             (None, true) => about.into(),
-            (None, false) => {
-                format!("{about}. It belongs to {}, only root can end it", one.user).into()
-            }
+            (None, false) => format!(
+                "{about}. It belongs to {}, so RMote ends it only as root",
+                one.user
+            )
+            .into(),
         };
         field.child(
             h_flex()
@@ -354,13 +358,21 @@ impl StatisticsWindow {
                 .child(
                     controls::action("end process")
                         .label("End…")
-                        .disabled(!may_end || !is_there)
-                        .on_click(cx.listener(|this, _, window, cx| this.ask_to_end(window, cx))),
+                        .disabled(!is_there)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ask_to_end(None, window, cx);
+                        })),
                 ),
         )
     }
 
-    fn ask_to_end(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `only` one way to do it, or both.
+    pub(super) fn ask_to_end(
+        &self,
+        only: Option<Force>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(one) = self.chosen(cx).cloned() else {
             return;
         };
@@ -368,12 +380,13 @@ impl StatisticsWindow {
         let focus = safe.clone();
         let view = cx.entity().downgrade();
         let server = self.known(cx).name(cx);
+        let is_mine = self.known(cx).may_end(&one);
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let answer = |id: &'static str, label: &'static str, force: Force| {
                 let (view, one) = (view.clone(), one.clone());
                 Button::new(id).label(label).on_click(move |_, window, cx| {
                     window.close_dialog(cx);
-                    let _ = view.update(cx, |this, cx| this.end(&one, force, cx));
+                    let _ = view.update(cx, |this, cx| this.end(&one, force, window, cx));
                 })
             };
             let place = format!("Number {} of {} on {server}", one.pid, one.user);
@@ -393,12 +406,19 @@ impl StatisticsWindow {
                         .child(
                             "End lets it save its work and close. Kill stops it at once: what it \
                              has not saved is lost.",
-                        ),
+                        )
+                        .when(!is_mine, |text| {
+                            text.child("It is not yours, so RMote does it as root, through sudo.")
+                        }),
                 )
                 .footer(
                     DialogFooter::new()
-                        .child(answer("kill process", "Kill", Force::Kill).danger())
-                        .child(answer("term process", "End", Force::Term))
+                        .when(only != Some(Force::Term), |foot| {
+                            foot.child(answer("kill process", "Kill", Force::Kill).danger())
+                        })
+                        .when(only != Some(Force::Kill), |foot| {
+                            foot.child(answer("term process", "End", Force::Term))
+                        })
                         .child(
                             Button::new("leave process")
                                 .primary()
@@ -413,30 +433,63 @@ impl StatisticsWindow {
         window.defer(cx, move |window, cx| focus.focus(window, cx));
     }
 
-    fn end(&mut self, one: &Program, force: Force, cx: &mut Context<Self>) {
+    fn end(&mut self, one: &Program, force: Force, window: &mut Window, cx: &mut Context<Self>) {
         let statistics = self.statistics.read(cx);
-        let ending = statistics.end_program(one.pid, one.started, force, cx);
+        if !statistics.may_end(one) {
+            self.end_as_root(one.clone(), force, window, cx);
+            return;
+        }
+        let ending = statistics.end_program(one.pid, one.started, force, None, cx);
         let name = one.name.clone();
         cx.spawn(async move |this, cx| {
             let ended = ending.await;
-            let _ = this.update(cx, |this, cx| {
-                let notice = match (ended, force) {
-                    (Ended::Told, Force::Term) => {
-                        format!("{name} was told to end. If it stays, kill it.")
-                    }
-                    (Ended::Told, Force::Kill) => format!("{name} was killed."),
-                    (Ended::Gone, _) => format!("{name} had ended before."),
-                    (Ended::Refused(why), _) => format!("{name} was not ended: {why}"),
-                    (Ended::Unknown, _) => {
-                        format!("The server did not answer. {name} may still run.")
-                    }
-                };
-                this.notice = Some(notice.into());
-                this.statistics.update(cx, |this, cx| this.look_now(cx));
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.hear_of_end(&name, &ended, force, cx));
         })
         .detach();
+    }
+
+    fn end_as_root(&self, one: Program, force: Force, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.known(cx).connection() else {
+            return;
+        };
+        let statistics = self.statistics.clone();
+        let view = cx.entity().downgrade();
+        let attempt = move |raised: Raised, cx: &mut App| {
+            let known = statistics.read(cx);
+            let ending = known.end_program(one.pid, one.started, force, Some(&raised), cx);
+            let (view, name) = (view.clone(), one.name.clone());
+            cx.spawn(async move |cx| {
+                let ended = ending.await;
+                if let Ended::Unraised(why) = ended {
+                    return Err(why);
+                }
+                let _ = view.update(cx, |this, cx| {
+                    this.knows_root(raised, cx);
+                    this.hear_of_end(&name, &ended, force, cx);
+                });
+                Ok(())
+            })
+        };
+        let why = "RMote ends only this program as root, through sudo.";
+        raise_dialog::raise(&connection, why, Rc::new(attempt), window, cx);
+    }
+
+    fn hear_of_end(&mut self, name: &str, ended: &Ended, force: Force, cx: &mut Context<Self>) {
+        let notice = match (ended, force) {
+            (Ended::Told, Force::Term) => {
+                format!("{name} was told to end. If it stays, kill it.")
+            }
+            (Ended::Told, Force::Kill) => format!("{name} was killed."),
+            (Ended::Gone, _) => format!("{name} had ended before."),
+            (Ended::Refused(why), _) => format!("{name} was not ended: {why}"),
+            (Ended::Unraised(why), _) => format!("{name} was not ended: {why}"),
+            (Ended::Unknown, _) => {
+                format!("The server did not answer. {name} may still run.")
+            }
+        };
+        self.notice = Some(notice.into());
+        self.statistics.update(cx, |this, cx| this.look_now(cx));
+        cx.notify();
     }
 }
 

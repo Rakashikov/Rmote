@@ -255,6 +255,13 @@ const SAID: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(3);
 
 pub(crate) enum Order {
+    /// `None` when it took too long.
+    RunAsRoot {
+        raised: Raised,
+        script: String,
+        patience: Duration,
+        said: oneshot::Sender<Result<Option<Vec<u8>>, Unraised>>,
+    },
     Answer(Answer),
     Reconnect,
     Close,
@@ -487,6 +494,35 @@ impl Session {
         async move {
             let said = saying.await.ok()?;
             Some(health::text(&said))
+        }
+    }
+
+    /// The same as root with `raised`. `Ok(None)` when there was no answer.
+    pub(crate) fn run_as(
+        &self,
+        script: String,
+        patience: Duration,
+        raised: Option<&Raised>,
+    ) -> impl Future<Output = Result<Option<String>, Unraised>> + Send + use<> {
+        let (said, saying) = oneshot::channel();
+        let raising = raised.cloned();
+        let plain = if let Some(raised) = raising {
+            let _ = self.orders.send(Order::RunAsRoot {
+                raised,
+                script,
+                patience,
+                said,
+            });
+            None
+        } else {
+            Some(self.run(script, patience))
+        };
+        async move {
+            if let Some(plain) = plain {
+                return Ok(plain.await);
+            }
+            let said = saying.await.unwrap_or(Ok(None))?;
+            Ok(said.map(|said| health::text(&said)))
         }
     }
 
@@ -732,7 +768,8 @@ impl Worker {
                         | Order::Ask { .. }
                         | Order::Helper { .. }
                         | Order::Pulse { .. }
-                        | Order::Run { .. },
+                        | Order::Run { .. }
+                        | Order::RunAsRoot { .. },
                     ) => {}
                 }
             }
@@ -777,7 +814,8 @@ impl Worker {
                     | Order::Ask { .. }
                     | Order::Helper { .. }
                     | Order::Pulse { .. }
-                    | Order::Run { .. },
+                    | Order::Run { .. }
+                    | Order::RunAsRoot { .. },
                 ) => {}
             }
         }
@@ -1279,6 +1317,17 @@ impl Worker {
                                 }
                                 () = said.closed() => {}
                             }
+                        });
+                    }
+                    Some(Order::RunAsRoot { raised, script, patience, said }) => {
+                        let server = Arc::downgrade(&server);
+                        tokio::spawn(async move {
+                            let asking = raised.say(&server, script.as_bytes(), SAID);
+                            let told = match timeout(patience, asking).await {
+                                Ok(told) => told.map(Some),
+                                Err(_) => Ok(None),
+                            };
+                            let _ = said.send(told);
                         });
                     }
                     Some(Order::Helper { begun }) => {

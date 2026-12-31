@@ -32,8 +32,7 @@ use gpui_kit::{
 };
 use rmote_core::{
     Address, Answer, Certificates, Change, Direction, Entry, FtpSettings, Host, Keep, Offer,
-    Program, Question, Recent, RemotePath, Settings, Status, Store, Through, Vault, VaultError,
-    What, With,
+    Program, Question, Recent, Settings, Status, Store, Through, Vault, VaultError, What, With,
 };
 
 use rmote_terminal::Link;
@@ -98,7 +97,7 @@ pub struct Workspace {
     /// Servers that are open without being in the list.
     loose: Vec<Host>,
     /// The next tab is a terminal in this folder of its server.
-    begin_in: Option<RemotePath>,
+    begin_with: Option<String>,
     /// Those that the user knows to be lost.
     lost: HashSet<EntityId>,
     /// Those that have had their light, and in which round.
@@ -409,7 +408,7 @@ impl Workspace {
             settings,
             library,
             loose: Vec::new(),
-            begin_in: None,
+            begin_with: None,
             lost: HashSet::new(),
             greeted: HashMap::new(),
             desktop: kept_desktop,
@@ -1541,7 +1540,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        let begin_in = self.begin_in.take();
+        let begin_with = self.begin_with.take();
         let id = match &source {
             Source::Program(_) => system,
             Source::Server(connection) => connection.read(cx).host(),
@@ -1593,7 +1592,7 @@ impl Workspace {
                 let other = others.find(|tab| tab.connection(cx) == Some(connection));
                 // Another tab on this server stays what it is, also when the list says something new.
                 let is_sftp = other.map_or(is_sftp, |tab| tab.local.is_some());
-                let is_sftp = is_sftp && begin_in.is_none();
+                let is_sftp = is_sftp && begin_with.is_none();
                 local = other.and_then(|tab| tab.local.clone()).filter(|_| is_sftp);
                 let panel = other.and_then(|tab| tab.files.clone()).unwrap_or_else(|| {
                     let wants = connection.read(cx).options().shows_files;
@@ -1610,7 +1609,7 @@ impl Workspace {
                               wanted: &OpenShell,
                               window: &mut Window,
                               cx: &mut Context<Self>| {
-                            this.begin_in = Some(wanted.0.clone());
+                            this.begin_with = wanted.0.command_to_go();
                             this.open_source(source.clone(), window, cx);
                         };
                     cx.subscribe_in(&panel, window, wants_shell).detach();
@@ -1651,9 +1650,7 @@ impl Workspace {
         };
         let terminal = cx.new(|cx| {
             let mut terminal = Terminal::start(source, options.unwrap_or_default(), cx);
-            if let Some(folder) = begin_in {
-                terminal.begin_in(folder);
-            }
+            terminal.begin_with(begin_with);
             terminal
         });
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), window, cx));

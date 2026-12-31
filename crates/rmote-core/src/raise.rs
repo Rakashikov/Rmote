@@ -196,6 +196,22 @@ impl Raised {
         begun.unwrap_or_else(|_| Err(Unraised::Files(late())))
     }
 
+    /// What a script of root says, whatever becomes of it.
+    pub(crate) async fn say(
+        &self,
+        server: &Weak<Server>,
+        script: &[u8],
+        most: usize,
+    ) -> Result<Vec<u8>, Unraised> {
+        let lost = || Unraised::Files(FileError::Lost);
+        let server = server.upgrade().ok_or_else(lost)?;
+        let script = [b"echo rmote-ready >&2; ", script].concat();
+        let (channel, said) = self.run(&server, &script).await?;
+        drop(server);
+        let said = collect(channel, said, most).await;
+        said.map(|(_, said)| said).map_err(Unraised::Files)
+    }
+
     /// How a command ended that root has run, and the beginning of what it said.
     pub(crate) async fn answer(
         &self,

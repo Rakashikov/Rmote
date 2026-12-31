@@ -10,7 +10,7 @@ use std::{
 use gpui_kit::{App, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use jiff::{Timestamp, tz::TimeZone};
 use rmote_core::{
-    Session,
+    Raised, Session,
     insight::{Containers, Ended, Force, Machine, Services, Sockets},
     pulse::{Looks, Moment, Program, Programs, Pulse, Quiet, Rooms},
 };
@@ -679,12 +679,13 @@ impl Statistics {
         pid: u32,
         started: u64,
         force: Force,
+        raised: Option<&Raised>,
         cx: &App,
     ) -> impl Future<Output = Ended> + use<> {
         let connection = self.connection.upgrade();
         let ending = connection.and_then(|one| {
             one.read(cx)
-                .asks(|session| session.end_program(pid, started, force))
+                .asks(|session| session.end_program(pid, started, force, raised))
         });
         async move {
             match ending {
@@ -694,8 +695,13 @@ impl Statistics {
         }
     }
 
+    pub(crate) fn connection(&self) -> Option<Entity<Connection>> {
+        self.connection.upgrade()
+    }
+
     /// What an ended program leaves is seen at once.
     pub(crate) fn look_now(&mut self, cx: &mut Context<Self>) {
+        (self.services.asked, self.containers.asked) = (None, None);
         self.hurry(cx);
     }
 }

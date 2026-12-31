@@ -84,6 +84,8 @@ pub struct Rules {
     pub only_compressed: bool,
     /// Who may become root, and how.
     pub sudo: Option<Sudo>,
+    /// Words in a script of root, and what it says then.
+    pub root_scripts: Vec<(&'static str, &'static str)>,
     /// Says this instead of being a tmux.
     pub no_tmux: Option<&'static str>,
 }
@@ -114,6 +116,7 @@ impl Default for Rules {
             asks_on: false,
             files: None,
             sudo: None,
+            root_scripts: Vec::new(),
             health: None,
             pulse: None,
             scripts: Vec::new(),
@@ -172,6 +175,7 @@ struct Shared {
     scripts: Mutex<Vec<String>>,
     /// Passwords that `sudo` has read.
     sudo_tries: AtomicUsize,
+    root_scripts: Mutex<Vec<String>>,
     helpers: AtomicUsize,
     open_helpers: AtomicUsize,
     /// Where others went through here.
@@ -218,6 +222,7 @@ impl Server {
             looks: AtomicUsize::new(0),
             scripts: Mutex::default(),
             sudo_tries: AtomicUsize::new(0),
+            root_scripts: Mutex::default(),
             helpers: AtomicUsize::new(0),
             open_helpers: AtomicUsize::new(0),
             line: Mutex::new(watch::channel(Line::Flows).0),
@@ -282,6 +287,10 @@ impl Server {
     /// What the clients have shown so far.
     pub fn offers(&self) -> Vec<String> {
         self.shared.offers.lock().unwrap().clone()
+    }
+
+    pub fn root_scripts(&self) -> Vec<String> {
+        self.shared.root_scripts.lock().unwrap().clone()
     }
 
     pub fn sudo_tries(&self) -> usize {
@@ -651,6 +660,7 @@ impl server::Handler for Guest {
                 sudo,
                 tree,
                 self.shared.clone(),
+                self.rules.root_scripts.clone(),
             ));
             return Ok(());
         }

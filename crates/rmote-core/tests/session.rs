@@ -2062,8 +2062,9 @@ fn a_program_is_ended_only_when_it_is_the_same() {
     let mut talk = Client::friend_of(&server).connect();
     talk.password();
     talk.works();
-    let end =
-        |pid, force| futures_lite::future::block_on(talk.session.end_program(pid, 4711, force));
+    let end = |pid, force| {
+        futures_lite::future::block_on(talk.session.end_program(pid, 4711, force, None))
+    };
     assert_eq!(end(7, Force::Term), Ended::Told);
     assert_eq!(end(7, Force::Kill), Ended::Gone);
     let why = "Operation not permitted".to_owned();

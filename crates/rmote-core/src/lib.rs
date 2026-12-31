@@ -2,6 +2,7 @@
 
 mod address;
 mod certificates;
+mod command;
 mod completion;
 mod confirm;
 mod editing;
@@ -42,6 +43,7 @@ mod vault;
 
 pub use address::{Address, AddressError};
 pub use certificates::{Certificates, Seen as SeenCertificate};
+pub use command::{Act, Thing, Undone, Written};
 pub use completion::{Asked, Helper, Offered};
 pub use confirm::Confirmed;
 pub use editing::{Editing, Saved};

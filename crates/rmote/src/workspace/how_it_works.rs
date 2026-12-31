@@ -14,7 +14,9 @@ use crate::{
     settings_window::Section,
     statistics::{Page, Statistics},
     statistics_bar::{Customize, ShowPage, StatisticsBar},
-    statistics_window::StatisticsWindow,
+    statistics_window::{StatisticsWindow, menus::Wanted},
+    terminal::Source,
+    terminal_view::{OpenPath, Reveal},
     theme,
 };
 
@@ -118,6 +120,45 @@ impl Workspace {
         self.show_works(id, page, window, cx);
     }
 
+    /// What the window of a server wants from this one, which comes to the front for it.
+    fn do_beside(
+        &mut self,
+        id: EntityId,
+        wanted: &Wanted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_it = |tab: &super::Tab| {
+            let connection = tab.connection(cx);
+            connection.is_some_and(|connection| connection.entity_id() == id)
+        };
+        let Some(ix) = self.tabs.iter().position(is_it) else {
+            return;
+        };
+        self.activate(ix, window, cx);
+        window.activate_window();
+        let (connection, view) = {
+            let tab = &self.tabs[ix];
+            (tab.connection(cx).cloned(), tab.view.clone())
+        };
+        match wanted {
+            Wanted::Folder(path) => {
+                let wanted = OpenPath {
+                    path: path.clone(),
+                    is_folder: true,
+                    act: Reveal::Show,
+                };
+                self.open_path(&view, &wanted, window, cx);
+            }
+            Wanted::Shell(command) => {
+                if let Some(connection) = connection {
+                    self.begin_with = Some(command.clone());
+                    self.open_source(Source::Server(connection), window, cx);
+                }
+            }
+        }
+    }
+
     fn show_works(
         &mut self,
         id: EntityId,
@@ -160,6 +201,14 @@ impl Workspace {
                 let Ok((there, view)) = opened else {
                     return;
                 };
+                cx.subscribe_in(
+                    &view,
+                    window,
+                    move |this, _, wanted: &Wanted, window, cx| {
+                        this.do_beside(id, wanted, window, cx);
+                    },
+                )
+                .detach();
                 this.works.windows.insert(id, (there, view.downgrade()));
                 if let Some(wanted) = wanted.filter(|wanted| *wanted != page) {
                     this.show_works(id, wanted, window, cx);

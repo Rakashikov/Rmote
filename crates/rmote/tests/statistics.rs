@@ -56,6 +56,14 @@ fn busy(count: usize, line: &str) -> Option<String> {
 }
 
 async fn with(pulse: Option<server::Pulses>, cx: &mut TestAppContext) -> (Before, Fixture) {
+    with_rule(pulse, |_| {}, cx).await
+}
+
+async fn with_rule(
+    pulse: Option<server::Pulses>,
+    more: impl FnOnce(&mut server::Rules),
+    cx: &mut TestAppContext,
+) -> (Before, Fixture) {
     prepare(cx);
     let before = Before::new();
     before.server.rule(|rules| {
@@ -74,6 +82,7 @@ async fn with(pulse: Option<server::Pulses>, cx: &mut TestAppContext) -> (Before
             ("s vendor;", "@name\nweb-01\n@vendor\nDell\n@last\nme pts/0\n"),
             ("kill -s TERM 7 ", "\n@ended\ndone\n"),
         ];
+        more(rules);
     });
     let host = before.host("web-01", None);
     let window = before.open(cx).await;
@@ -439,11 +448,6 @@ async fn a_program_is_ended_only_after_a_question(cx: &mut TestAppContext) {
         let scripts = before.server.scripts();
         scripts.iter().filter(|one| one.contains("kill -s")).count()
     };
-    // The one of root is only to look at.
-    works.window.click("process 8", cx);
-    works.window.click("end process", cx);
-    works.window.let_time_pass(cx);
-    assert!(!works.window.sees("leave process", cx));
     works.window.click("process 7", cx);
     works.window.click("end process", cx);
     works.window.let_time_pass(cx);
@@ -480,4 +484,100 @@ async fn a_tab_of_this_computer_has_no_line(cx: &mut TestAppContext) {
         .view
         .read_with(cx, |view, _| view.statistics_windows().len());
     assert_eq!(windows, 0);
+}
+
+#[gpui_kit::test]
+async fn the_program_of_somebody_else_is_ended_as_root(cx: &mut TestAppContext) {
+    let rule = |rules: &mut server::Rules| {
+        rules.sudo = Some(server::Sudo {
+            password: Some("master"),
+            ..server::Sudo::default()
+        });
+        rules.root_scripts = vec![("kill -s KILL 8 ", "\n@ended\ndone\n")];
+    };
+    let (before, window) = with_rule(Some(beat), rule, cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Processes", cx);
+    window.waits("the programs", cx, |this| this.programs().is_some());
+    works.window.right_click("process 8", cx);
+    works.window.click_label("Force End…", cx);
+    works.window.until_seen("kill process", cx);
+    assert!(!works.window.sees("term process", cx));
+    works.window.click("kill process", cx);
+    works.window.until_seen("sudo password", cx);
+    assert!(before.server.root_scripts().is_empty());
+    works.window.fill("sudo password", "master", cx);
+    works.window.click("become root", cx);
+    works
+        .window
+        .until("the order", cx, |_| before.server.root_scripts().len() == 1);
+    // Nothing of it goes into a command.
+    let commands = before.server.commands();
+    assert!(!commands.iter().any(|one| one.contains("master")));
+}
+
+#[gpui_kit::test]
+async fn a_service_is_stopped_by_root_when_it_has_to_be(cx: &mut TestAppContext) {
+    let rule = |rules: &mut server::Rules| {
+        rules.sudo = Some(server::Sudo::default());
+        rules.scripts.push((
+            "stop 'cron.service'",
+            "\n@code\n1\n@said\nFailed to stop cron.service: Access denied\n",
+        ));
+        rules
+            .scripts
+            .push(("journalctl -u 'cron.service'", "\n@log\nmorning\nevening\n"));
+        rules.root_scripts = vec![("stop 'cron.service'", "\n@code\n0\n@said\n\n")];
+    };
+    let (before, window) = with_rule(Some(beat), rule, cx).await;
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Services", cx);
+    works.window.until_seen("service cron", cx);
+    works.window.right_click("service cron", cx);
+    works.window.click_label("Show Log", cx);
+    works.window.until_seen("log", cx);
+    works.window.presses("escape", cx);
+    works.window.let_time_pass(cx);
+    works.window.right_click("service cron", cx);
+    works.window.click_label("Stop…", cx);
+    works.window.until_seen("act on it", cx);
+    // Enter leaves it alone.
+    works.window.presses("enter", cx);
+    works.window.let_time_pass(cx);
+    let stops = || {
+        let scripts = before.server.scripts();
+        scripts.iter().filter(|one| one.contains(" stop ")).count()
+    };
+    assert_eq!(stops(), 0);
+    works.window.right_click("service cron", cx);
+    works.window.click_label("Stop…", cx);
+    works.window.until_seen("act on it", cx);
+    works.window.click("act on it", cx);
+    works.window.until_seen("act as root", cx);
+    assert!(before.server.root_scripts().is_empty());
+    works.window.click("act as root", cx);
+    works.window.until_seen("become root", cx);
+    works.window.click("become root", cx);
+    works.window.until("the order", cx, |cx| {
+        before.server.root_scripts().len() == 1 && !works.window.sees("act as root", cx)
+    });
+}
+
+#[gpui_kit::test]
+async fn a_disk_opens_in_the_files(cx: &mut TestAppContext) {
+    let tree = server::sftp::Tree::default();
+    tree.file("/home/me/mine.txt", "1");
+    tree.file("/data/backup.tar", "1");
+    let rule = |rules: &mut server::Rules| rules.files = Some(tree);
+    let (_before, window) = with_rule(Some(beat), rule, cx).await;
+    window.until_seen("file mine.txt", cx);
+    window.keys("ctrl-shift-y", cx);
+    let works = window.works(cx);
+    works.window.click("Disks", cx);
+    works.window.until_seen("disk /data", cx);
+    works.window.right_click("disk /data", cx);
+    works.window.click_label("Open in Files", cx);
+    window.until_seen("file backup.tar", cx);
 }

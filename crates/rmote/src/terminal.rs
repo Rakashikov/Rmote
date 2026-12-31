@@ -13,8 +13,8 @@ use gpui_kit::{
     SharedString, Subscription, Task, WeakEntity,
 };
 use rmote_core::{
-    Done, Error, Health, Helper, Hold, Picture, Program, RemotePath, Said, Scheme, Seen, Shell,
-    ShellKind, TerminalOptions, hook_here, may_be_kept, new_word,
+    Done, Error, Health, Helper, Hold, Picture, Program, Said, Scheme, Seen, Shell, ShellKind,
+    TerminalOptions, hook_here, may_be_kept, new_word,
 };
 use rmote_terminal::{
     Back, Block, FairMutex, Key, Line, Link, Modes, Mouse, Screen, ScreenEvent, Size, Snapshot,
@@ -154,8 +154,8 @@ type Starting = Task<Result<(Shell, Receiver<Said>), Error>>;
 pub struct Terminal {
     source: Source,
     options: TerminalOptions,
-    /// Its shell on a server begins here.
-    folder: Option<RemotePath>,
+    /// Its shell on a server begins with this.
+    first: Option<String>,
     /// Lines that go to the program one after the other.
     pasting: Option<Task<()>>,
     /// The program knows that it is a paste, and waits for the end of it.
@@ -217,7 +217,7 @@ impl Terminal {
         Self {
             source,
             options,
-            folder: None,
+            first: None,
             pasting: None,
             is_marked: false,
             computer: None,
@@ -262,8 +262,8 @@ impl Terminal {
     }
 
     /// Before it has begun.
-    pub fn begin_in(&mut self, folder: RemotePath) {
-        self.folder = Some(folder);
+    pub fn begin_with(&mut self, command: Option<String>) {
+        self.first = command;
     }
 
     /// Before it has begun: goes on with a session that is on the server.
@@ -847,8 +847,8 @@ impl Terminal {
         let Source::Server(connection) = &self.source else {
             return None;
         };
-        let (kind, folder) = (&self.options.kind, self.folder.as_ref());
-        let shell = connection.read(cx).shell(size, kind, folder, hold);
+        let (kind, first) = (&self.options.kind, self.first.clone());
+        let shell = connection.read(cx).shell(size, kind, first, hold);
         Some(cx.background_executor().spawn(shell))
     }
 

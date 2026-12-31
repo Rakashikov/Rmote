@@ -6,7 +6,11 @@ use gpui_kit::{
     AnyElement, App, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     UniformListScrollHandle, Window,
-    component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex},
+    component::{
+        ActiveTheme as _, StyledExt as _, h_flex,
+        menu::{ContextMenuExt as _, PopupMenu},
+        v_flex,
+    },
     div,
     prelude::FluentBuilder as _,
     uniform_list,
@@ -32,6 +36,7 @@ pub(super) const fn column(title: &'static str, width: Width) -> Column {
     Column { title, width }
 }
 
+pub(super) type Menu = Rc<dyn Fn(PopupMenu, &mut App) -> PopupMenu>;
 type Click = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone, Default)]
@@ -43,6 +48,8 @@ pub(super) struct Row {
     pub color: Option<Hsla>,
     pub is_chosen: bool,
     pub click: Option<Click>,
+    /// What a right click offers.
+    pub menu: Option<Menu>,
 }
 
 impl Row {
@@ -110,7 +117,7 @@ fn row(row: &Row, columns: &[Column], cx: &App) -> AnyElement {
     });
     let cells: Vec<_> = cells.collect();
     let click = row.click.clone();
-    line()
+    let line = line()
         .id(row.id.clone())
         .test_support()
         .when(row.is_chosen, |line| line.bg(colors.list_active))
@@ -119,8 +126,16 @@ fn row(row: &Row, columns: &[Column], cx: &App) -> AnyElement {
                 .hover(|line| line.bg(colors.list_hover))
                 .on_click(move |_, window, cx| click(window, cx))
         })
-        .children(cells)
-        .into_any_element()
+        .children(cells);
+    match row.menu.clone() {
+        Some(menu) => line
+            .when(row.click.is_none(), |line| {
+                line.hover(|line| line.bg(colors.list_hover))
+            })
+            .context_menu(move |all, _, cx| menu(all, cx))
+            .into_any_element(),
+        None => line.into_any_element(),
+    }
 }
 
 /// A few rows, one below the other.
