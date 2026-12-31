@@ -94,7 +94,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let field = cx.new(|cx| InputState::new(window, cx).placeholder("Find a host"));
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("Find a server"));
         let subscriptions = vec![
             cx.observe(&library, |this, _, cx| this.arrange(cx)),
             // The dots and the notes come from its tabs.

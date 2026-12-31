@@ -346,6 +346,15 @@ impl FilePanel {
         let buttons = h_flex()
             .gap_2()
             .when(!item.opens(), |row| {
+                if !kind.is_written() {
+                    return row.child(
+                        button("picked file open", IconName::ExternalLink, "Open")
+                            .tooltip("In the program that Windows has for it (Enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_picked(How::View, window, cx);
+                            })),
+                    );
+                }
                 row.child(
                     button("picked file edit", IconName::Pencil, "Edit")
                         .tooltip("Opens here, and what you save goes back to the server (F4)")

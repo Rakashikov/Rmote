@@ -203,7 +203,7 @@ impl Workspace {
         };
         let connected = connections.iter().filter(works).count();
         let parts = [
-            count(connected, "host connected", "hosts connected"),
+            count(connected, "server connected", "servers connected"),
             count(
                 unfinished(&connections, cx),
                 "transfer running",

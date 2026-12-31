@@ -570,6 +570,16 @@ async fn the_palette_finds_servers_and_commands(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_search_also_opens_the_settings(cx: &mut TestAppContext) {
+    prepare(cx);
+    let window = Before::new().open(cx).await;
+    window.keys("ctrl-k", cx);
+    window.types("sett", cx);
+    window.keys("enter", cx);
+    window.until_seen("reset look", cx);
+}
+
+#[gpui_kit::test]
 async fn ctrl_k_belongs_to_the_program_in_a_terminal(cx: &mut TestAppContext) {
     prepare(cx);
     let before = Before::new();

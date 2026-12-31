@@ -16,6 +16,14 @@ pub enum FileKind {
 }
 
 impl FileKind {
+    /// Whether one would want to read it as text.
+    pub fn is_written(self) -> bool {
+        !matches!(
+            self,
+            Self::Folder | Self::Picture | Self::Archive | Self::Film | Self::Sound
+        )
+    }
+
     /// Of a file, not of a folder.
     pub fn of(name: &str) -> Self {
         let name = name.to_lowercase();

@@ -14,7 +14,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
     (
         "Everywhere",
         &[
-            ("Find a host or run a command", "Ctrl+K"),
+            ("Find a server or run a command", "Ctrl+K"),
             ("New connection", "Ctrl+N"),
             ("New terminal here", "Ctrl+Shift+T"),
             ("Start page", "Ctrl+Shift+N"),

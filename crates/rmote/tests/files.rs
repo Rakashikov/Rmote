@@ -672,10 +672,10 @@ async fn a_transfer_can_be_stopped_and_begun_again(cx: &mut TestAppContext) {
     );
     // Its speed follows as soon as it is known.
     let summary = window.summary(cx);
-    assert!(summary.starts_with("1 host connected, 1 transfer running"));
+    assert!(summary.starts_with("1 server connected, 1 transfer running"));
     window.click("cancel", cx);
     window.until_transfer("the end", cx, |state| *state == State::Cancelled);
-    assert_eq!(window.summary(cx), "1 host connected");
+    assert_eq!(window.summary(cx), "1 server connected");
     tree.quirk(|quirks| quirks.pause = Duration::ZERO);
     window.click("Try again", cx);
     window.until_done(cx);
@@ -1095,6 +1095,31 @@ async fn a_picked_file_is_told_in_words(cx: &mut TestAppContext) {
     assert!(window.sees("picked rights rw-r----- 640", cx));
     window.click("picked file edit", cx);
     window.until("the editor", cx, |_| !window.opened().is_empty());
+}
+
+#[gpui_kit::test]
+async fn a_picture_opens_and_is_not_edited_as_text(cx: &mut TestAppContext) {
+    let tree = home();
+    tree.file("/home/me/cat.png", "1");
+    let (_before, window) = wide(&tree, cx).await;
+    window.until_file("cat.png", cx);
+    window.pick("cat.png", Modifiers::default(), cx);
+    window.until_seen("picked file", cx);
+    assert!(!window.sees("picked file edit", cx));
+    window.click("picked file open", cx);
+    window.until("the viewer", cx, |_| !window.opened().is_empty());
+}
+
+#[gpui_kit::test]
+async fn the_whole_menu_of_a_file_is_in_sight(cx: &mut TestAppContext) {
+    let tree = home();
+    let (_before, window) = wide(&tree, cx).await;
+    window.until_file("notes.txt", cx);
+    window.pick("notes.txt", Modifiers::default(), cx);
+    window.right_click("file notes.txt", cx);
+    window.let_time_pass(cx);
+    window.click_label("Rights and Properties…", cx);
+    window.until_seen("properties", cx);
 }
 
 #[gpui_kit::test]

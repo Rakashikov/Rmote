@@ -72,7 +72,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child("Find a host or run a command"),
+                            .child("Find a server or run a command"),
                     )
                     .child(div().flex_none().child("Ctrl K")),
             )

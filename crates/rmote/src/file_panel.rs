@@ -642,8 +642,10 @@ impl Render for FilePanel {
                     .child(rows)
                     .child(Scrollbar::vertical(&self.scroll)),
             )
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 let this = view.read(cx);
+                // It is long, and what ends it matters most.
+                let menu = menu.max_h(window.viewport_size().height - theme::MENU_MARGIN);
                 if this.files.is_some() && this.works(cx) {
                     this.menu(menu, &view, cx)
                 } else {

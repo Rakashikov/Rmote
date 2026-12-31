@@ -65,7 +65,7 @@ pub fn kind_icon(what: &What) -> Option<IconName> {
         What::Ssh => None,
         What::Sftp => Some(IconName::FolderOpen),
         What::Ftp(_) => Some(IconName::Globe),
-        What::Wsl(_) => Some(IconName::SquareTerminal),
+        What::Wsl(_) => Some(IconName::Monitor),
     }
 }
 

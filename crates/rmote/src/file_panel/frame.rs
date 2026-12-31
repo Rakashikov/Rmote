@@ -95,9 +95,10 @@ impl FilePanel {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        controls::action("raise rights")
-                            .label("Raise rights…")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Raise))),
+                        controls::action("never root")
+                            .ghost()
+                            .label("Never for this server")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Never))),
                     )
                     .child(
                         controls::action("no root now")
@@ -109,10 +110,9 @@ impl FilePanel {
                             })),
                     )
                     .child(
-                        controls::action("never root")
-                            .ghost()
-                            .label("Never for this server")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Never))),
+                        controls::action("raise rights")
+                            .label("Raise rights…")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RootWish::Raise))),
                     ),
             );
         Some(offer.into_any_element())

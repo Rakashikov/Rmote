@@ -3,9 +3,10 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, ParentElement as _, SharedString, Styled as _, Window,
+    AppContext as _, Context, Entity, Hsla, ParentElement as _, SharedString, Styled as _, Window,
+    assets::IconName,
     component::{
-        ActiveTheme as _, WindowExt as _,
+        ActiveTheme as _, Icon, WindowExt as _,
         command::{Command, CommandGroup, CommandItem, CommandState},
         dialog::DialogEntrance,
         h_flex,
@@ -14,7 +15,11 @@ use gpui_kit::{
 };
 use rmote_core::Program;
 
-use crate::{actions::Find, session_dialog, theme, workspace::Workspace};
+use crate::{
+    actions::{Find, ShowHistory, ShowSnippets},
+    controls, session_dialog, theme,
+    workspace::Workspace,
+};
 
 #[derive(Clone)]
 enum Act {
@@ -34,9 +39,15 @@ enum Act {
     Files,
     CloseTab,
     Find,
+    History,
+    Snippets,
+    Settings,
 }
 
 struct Entry {
+    icon: IconName,
+    /// That of a server.
+    color: Option<Hsla>,
     label: String,
     /// At the right edge.
     note: String,
@@ -81,7 +92,7 @@ impl Workspace {
                 .placeholder(match pane {
                     Some(true) => "What to open to the right",
                     Some(false) => "What to open below",
-                    None => "Host, address or command",
+                    None => "Server, address or command",
                 })
                 .bordered(false)
                 // The same search as in the list of servers.
@@ -91,6 +102,7 @@ impl Workspace {
                 .into_iter()
                 .fold(command, |command, (label, entries)| {
                     let items = entries.into_iter().map(|entry| {
+                        let (icon, color) = (entry.icon, entry.color);
                         let (label, note) = (
                             SharedString::from(entry.label),
                             SharedString::from(entry.note),
@@ -99,6 +111,11 @@ impl Workspace {
                             h_flex()
                                 .w_full()
                                 .gap_3()
+                                .child(
+                                    Icon::new(icon)
+                                        .flex_none()
+                                        .text_color(color.unwrap_or(cx.theme().muted_foreground)),
+                                )
                                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                                 .child(
                                     div()
@@ -170,13 +187,17 @@ impl Workspace {
 
     /// Only what is possible now.
     fn entries(&self, query: &str, cx: &gpui_kit::App) -> Vec<(&'static str, Vec<Entry>)> {
-        let hosts = self.library().read(cx).hosts().find(query).into_iter();
-        let hosts = hosts.map(|host| Entry {
+        let all = self.library().read(cx).hosts();
+        let hosts = all.find(query).into_iter().map(|host| Entry {
+            icon: controls::kind_icon(&host.what).unwrap_or(IconName::Server),
+            color: Some(theme::folder(all.color(host))),
             label: host.name.clone(),
             note: host.place(),
             act: Act::Host(host.id),
         });
         let shells = self.programs().iter().map(|program| Entry {
+            icon: IconName::SquareTerminal,
+            color: None,
             label: program.name.clone(),
             note: "This computer".to_owned(),
             act: Act::Shell(program.clone()),
@@ -184,23 +205,53 @@ impl Workspace {
         let (has_tab, is_remote) = (self.has_tab(), self.is_remote(cx));
         let speaks_ssh = is_remote && self.reach().speaks_ssh;
         let commands = [
-            ("Quick connect", Act::QuickConnect, true),
-            ("New connection", Act::NewConnection, true),
-            ("Passwords", Act::Passwords, true),
-            ("Duplicate tab", Act::Duplicate, has_tab),
-            ("Split right", Act::Split(true), self.reach().can_split),
-            ("Split down", Act::Split(false), self.reach().can_split),
-            ("Reconnect", Act::Reconnect, is_remote),
-            ("Tunnels", Act::Tunnels, speaks_ssh),
-            ("Statistics", Act::Statistics, speaks_ssh),
-            ("Show or hide files", Act::Files, is_remote),
-            ("Find in the terminal", Act::Find, has_tab),
-            ("Close tab", Act::CloseTab, has_tab),
+            (IconName::Zap, "Quick connect", Act::QuickConnect, true),
+            (IconName::Plus, "New connection", Act::NewConnection, true),
+            (IconName::KeyRound, "Passwords", Act::Passwords, true),
+            (IconName::Copy, "Duplicate tab", Act::Duplicate, has_tab),
+            (
+                IconName::SquareSplitHorizontal,
+                "Split right",
+                Act::Split(true),
+                self.reach().can_split,
+            ),
+            (
+                IconName::SquareSplitVertical,
+                "Split down",
+                Act::Split(false),
+                self.reach().can_split,
+            ),
+            (IconName::RefreshCw, "Reconnect", Act::Reconnect, is_remote),
+            (IconName::Route, "Tunnels", Act::Tunnels, speaks_ssh),
+            (
+                IconName::Activity,
+                "Statistics",
+                Act::Statistics,
+                speaks_ssh,
+            ),
+            (
+                IconName::FolderOpen,
+                "Show or hide files",
+                Act::Files,
+                is_remote,
+            ),
+            (IconName::Search, "Find in the terminal", Act::Find, has_tab),
+            (
+                IconName::RotateCcw,
+                "Command history",
+                Act::History,
+                self.reach().has_terminal,
+            ),
+            (IconName::SquareCode, "Snippets", Act::Snippets, true),
+            (IconName::Settings, "Settings", Act::Settings, true),
+            (IconName::X, "Close tab", Act::CloseTab, has_tab),
         ];
         let commands = commands
             .into_iter()
-            .filter(|(_, _, is_possible)| *is_possible);
-        let commands = commands.map(|(label, act, _)| Entry {
+            .filter(|(_, _, _, is_possible)| *is_possible);
+        let commands = commands.map(|(icon, label, act, _)| Entry {
+            icon,
+            color: None,
             label: label.to_owned(),
             note: "Command".to_owned(),
             act,
@@ -247,6 +298,12 @@ fn perform(act: Act, view: &Entity<Workspace>, window: &mut Window, cx: &mut gpu
             Act::Files => this.toggle_files(window, cx),
             Act::CloseTab => this.close_active(window, cx),
             Act::Find => window.dispatch_action(Box::new(Find), cx),
+            Act::History => window.dispatch_action(Box::new(ShowHistory), cx),
+            Act::Snippets => window.dispatch_action(Box::new(ShowSnippets), cx),
+            // After the list has gone.
+            Act::Settings => {
+                cx.defer_in(window, |this, window, cx| this.show_settings(window, cx));
+            }
             Act::NewConnection => {}
         }
     });

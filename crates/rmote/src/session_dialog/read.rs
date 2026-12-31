@@ -134,7 +134,7 @@ impl SessionForm {
     fn read_address(&self, cx: &App) -> Result<Address, Wrong> {
         let host = Self::text(&self.fields.host, cx);
         if host.is_empty() {
-            return Err((Field::Host, "Enter a host".into()));
+            return Err((Field::Host, "Enter a server".into()));
         }
         let port = Self::port(
             &Self::text(&self.fields.port, cx),

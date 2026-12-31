@@ -334,7 +334,7 @@ pub fn menus(reach: &Reach) -> [Menu; 7] {
             when(terminal, "Select All", SelectAll),
             line(),
             when(terminal, "Find in Terminal", Find),
-            MenuItem::action("Find Host or Command", ShowPalette),
+            MenuItem::action("Find Server or Command", ShowPalette),
         ]),
         Menu::new("View").items([
             MenuItem::action("Servers", ToggleServers).checked(reach.shows_servers),

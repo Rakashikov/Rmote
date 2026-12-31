@@ -161,6 +161,8 @@ pub const SERVER_LIST_WIDTH: Pixels = px(400.);
 pub const SERVER_LIST_HEIGHT: Pixels = px(420.);
 pub const SERVER_ADDRESS: Pixels = px(150.);
 pub const SERVER_KIND: Pixels = px(34.);
+/// Around a long menu.
+pub const MENU_MARGIN: Pixels = px(24.);
 pub const PALETTE_WIDTH: Pixels = px(620.);
 pub const PALETTE_HEIGHT: Pixels = px(420.);
 /// The window with the commands of the past.
