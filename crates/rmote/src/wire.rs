@@ -133,8 +133,8 @@ pub fn wire(
                 .truncate()
                 .text_color(colors.muted_foreground)
                 .child(match through {
-                    Some(through) => format!("{} through {through}", connection.address()),
-                    None => connection.address().to_string(),
+                    Some(through) => format!("{} through {through}", connection.place()),
+                    None => connection.place(),
                 }),
         )
         .children(since.map(|since| quiet(since.into())))

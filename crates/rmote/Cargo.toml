@@ -28,6 +28,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 # The server of the tests of `rmote-core`.
 rand.workspace = true
 russh.workspace = true
+rustls.workspace = true
 russh-sftp.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

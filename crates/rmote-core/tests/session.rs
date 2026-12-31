@@ -67,6 +67,7 @@ impl Client {
                 credential: None,
                 route: Route::default(),
                 compression: false,
+                ftp: None,
             },
             folder,
             address: Address {

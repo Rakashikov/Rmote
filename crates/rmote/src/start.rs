@@ -195,7 +195,7 @@ impl Workspace {
                 } else {
                     colors.warning
                 };
-                let target = recent.address.clone();
+                let target = recent.host_again();
                 let all = SharedString::from(seen.needs.join("\n"));
                 Some(
                     h_flex()
@@ -211,7 +211,7 @@ impl Workspace {
                         .tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| match id {
                             Some(id) => this.open_host(id, window, cx),
-                            None => this.connect(target.clone(), window, cx),
+                            None => this.connect_again(target.clone(), window, cx),
                         }))
                         .child(
                             Icon::new(IconName::TriangleAlert)
@@ -278,18 +278,18 @@ impl Workspace {
         let host = recent.host.and_then(|id| hosts.host(id));
         let host = host.or_else(|| hosts.by_address(&recent.address));
         let color = theme::folder(host.and_then(|host| hosts.color(host)));
-        let address = recent.address.to_string();
+        let address = recent.what.place(&recent.address);
         let name = host.map_or_else(|| recent.address.host.clone(), |host| host.name.clone());
         let id = host.map(|host| host.id);
-        let (target, view, copied) = (recent.address.clone(), cx.entity(), address.clone());
-        let saved = recent.address.clone();
+        let (target, view, copied) = (recent.host_again(), cx.entity(), address.clone());
+        let saved = recent.host_again();
         let connection = match id {
             Some(id) => self.connection_of(id, cx),
             None => self.connection_at(&recent.address, cx),
         };
         let works = connection.is_some_and(|one| one.read(cx).works());
         let shape = connection.map_or(Dot::Hollow, |one| one.read(cx).dot());
-        let icon = host.and_then(|host| kind_icon(&host.what));
+        let icon = kind_icon(host.map_or(&recent.what, |host| &host.what));
         let known = recent.seen.as_ref().map(state_of);
         let folder = host.and_then(|host| host.folder.clone());
         let known = known.filter(|known| !known.is_empty()).or(folder);
@@ -334,7 +334,7 @@ impl Workspace {
             .hover(|row| row.border_color(color).bg(colors.list_hover))
             .on_click(cx.listener(move |this, _, window, cx| match id {
                 Some(id) => this.open_host(id, window, cx),
-                None => this.connect(target.clone(), window, cx),
+                None => this.connect_again(target.clone(), window, cx),
             }))
             .child(
                 div()

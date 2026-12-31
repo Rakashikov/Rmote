@@ -31,7 +31,16 @@ impl FilePanel {
             .is_some_and(|(clip, path)| clip.paths.contains(&path.join(name)))
     }
 
+    /// Whether the server copies and packs by itself, and has a shell.
+    fn has_programs(&self) -> bool {
+        self.files.as_ref().is_none_or(Files::has_programs)
+    }
+
     pub(super) fn keep_picked(&self, is_cut: bool, cx: &mut Context<Self>) {
+        // Nothing could be done with it later.
+        if !is_cut && !self.has_programs() {
+            return;
+        }
         let paths = self.picked_paths();
         if !paths.is_empty() {
             let server = self.connection.read(cx).address().clone();
@@ -158,6 +167,7 @@ impl FilePanel {
         let count = picked.len();
         let is_one = count == 1;
         let is_file = is_one && !picked[0].opens();
+        let copies = self.has_programs();
         let menu = menu
             .when(is_one, |menu| {
                 menu.item(known(
@@ -210,7 +220,9 @@ impl FilePanel {
                         this.keep_picked(true, cx);
                     },
                 ))
-                .item(known(
+            })
+            .when(count > 0 && copies, |menu| {
+                menu.item(known(
                     "Copy",
                     IconName::Copy,
                     Box::new(FileCopy),
@@ -229,8 +241,10 @@ impl FilePanel {
                 .disabled(self.clip(cx).is_none()),
             )
             .when(count > 0, |menu| {
-                menu.item(item("Make a Copy", Self::duplicate).icon(IconName::CopyPlus))
-                    .item(item("Move To…", Self::ask_where_to).icon(IconName::FolderInput))
+                menu.when(copies, |menu| {
+                    menu.item(item("Make a Copy", Self::duplicate).icon(IconName::CopyPlus))
+                })
+                .item(item("Move To…", Self::ask_where_to).icon(IconName::FolderInput))
             })
             .separator();
         let menu = menu
@@ -241,18 +255,20 @@ impl FilePanel {
             .item(item("New Folder…", Self::make_folder).icon(IconName::FolderPlus))
             .separator()
             .item(item("Copy Path", |this, _, cx| this.copy_path(cx)))
-            .item(
-                item(
-                    if is_one && !is_file {
-                        "Open in a New Terminal"
-                    } else {
-                        "Open This Folder in a New Terminal"
-                    },
-                    Self::open_shell,
+            .when(copies, |menu| {
+                menu.item(
+                    item(
+                        if is_one && !is_file {
+                            "Open in a New Terminal"
+                        } else {
+                            "Open This Folder in a New Terminal"
+                        },
+                        Self::open_shell,
+                    )
+                    .icon(IconName::SquareTerminal),
                 )
-                .icon(IconName::SquareTerminal),
-            )
-            .when(count > 0, |menu| {
+            })
+            .when(count > 0 && copies, |menu| {
                 menu.item(item("Pack Into an Archive", Self::pack).icon(IconName::FileArchive))
             })
             .item(item("Refresh", Self::refresh).action(Box::new(FileRefresh)));

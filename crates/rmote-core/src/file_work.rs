@@ -4,14 +4,9 @@
 use std::sync::Weak;
 
 use russh::ChannelMsg;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
 use crate::{
-    FileError, Files, RemotePath,
-    files::{is_there, on_net},
-    session::Server,
-    shown,
-    transfer::numbered,
+    FileError, Files, RemotePath, files::on_net, session::Server, shown, transfer::numbered,
 };
 
 /// More of what a program says is not read.
@@ -106,16 +101,12 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (sftp, path) = (self.sftp.clone(), path.clone());
+        let (storage, path) = (self.storage.clone(), path.clone());
         on_net(async move {
-            if is_there(&sftp, &path).await? {
+            if storage.is_there(&path).await? {
                 return Err(FileError::Exists);
             }
-            let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-            let file = sftp.open_with_flags(path.as_bytes(), flags).await?;
-            file.close()
-                .await
-                .map_err(|error| FileError::Io(error.to_string()))
+            storage.create(&path, None).await?.finish().await
         })
     }
 
@@ -125,14 +116,8 @@ impl Files {
         path: &RemotePath,
         mode: u32,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (sftp, path) = (self.sftp.clone(), path.clone());
-        on_net(async move {
-            let attributes = FileAttributes {
-                permissions: Some(mode & 0o7777),
-                ..FileAttributes::empty()
-            };
-            Ok(sftp.set_metadata(path.as_bytes(), attributes).await?)
-        })
+        let (storage, path) = (self.storage.clone(), path.clone());
+        on_net(async move { storage.set_mode(&path, mode).await })
     }
 
     /// Into `folder`, with everything inside. A name that is taken there gets a number.
@@ -143,6 +128,9 @@ impl Files {
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
         let (files, folder) = (self.clone(), folder.clone());
         on_net(async move {
+            if !files.has_programs() {
+                return Err(FileError::Unsupported);
+            }
             for from in from {
                 files.not_into_itself(&from, &folder).await?;
                 let to = files
@@ -169,13 +157,12 @@ impl Files {
                 if to == from {
                     continue;
                 }
-                if is_there(&files.sftp, &to).await? {
+                if files.storage.is_there(&to).await? {
                     return Err(FileError::Exists);
                 }
-                let moved = files.sftp.rename(from.as_bytes(), to.as_bytes()).await;
-                match moved.map_err(FileError::from) {
+                match files.storage.rename(&from, &to).await {
                     // It may be on another disk, and servers do not say so.
-                    Err(FileError::Refused(_)) => {
+                    Err(FileError::Refused(_)) if files.has_programs() => {
                         let words = [from.as_bytes(), to.as_bytes()];
                         run(&files.server, command("mv", &words)).await?;
                     }
@@ -194,6 +181,9 @@ impl Files {
     ) -> impl Future<Output = Result<Vec<u8>, FileError>> + Send + use<> {
         let (files, folder) = (self.clone(), folder.clone());
         on_net(async move {
+            if !files.has_programs() {
+                return Err(FileError::Unsupported);
+            }
             let first = match &names[..] {
                 [one] => one.clone(),
                 _ => folder.name().unwrap_or(b"files").to_vec(),
@@ -210,7 +200,7 @@ impl Files {
             let packed = run(&files.server, command("tar -czf", &words)).await;
             if packed.is_err() {
                 // Half an archive looks like a whole one.
-                let _ = files.sftp.remove_file(archive.as_bytes()).await;
+                let _ = files.storage.remove_file(&archive).await;
             }
             packed?;
             Ok(archive.name().unwrap_or_default().to_vec())
@@ -222,20 +212,14 @@ impl Files {
         &self,
         folder: &RemotePath,
     ) -> impl Future<Output = Result<Option<(u64, u64)>, FileError>> + Send + use<> {
-        let (sftp, folder) = (self.sftp.clone(), folder.clone());
-        on_net(async move {
-            let disk = sftp.fs_info(folder.as_bytes()).await?;
-            Ok(disk.map(|disk| {
-                let bytes = |blocks: u64| blocks.saturating_mul(disk.fragment_size);
-                (bytes(disk.blocks_avail), bytes(disk.blocks))
-            }))
-        })
+        let (storage, folder) = (self.storage.clone(), folder.clone());
+        on_net(async move { storage.room(&folder).await })
     }
 
     async fn free_name(&self, path: &RemotePath) -> Result<RemotePath, FileError> {
         for number in 1.. {
             let path = numbered(path, number);
-            if !is_there(&self.sftp, &path).await? {
+            if !self.storage.is_there(&path).await? {
                 return Ok(path);
             }
         }
@@ -248,12 +232,12 @@ impl Files {
         from: &RemotePath,
         folder: &RemotePath,
     ) -> Result<(), FileError> {
-        let folder = self.sftp.canonicalize(folder.as_bytes()).await?;
+        let folder = self.storage.find(folder).await?;
         let above = match from.parent() {
-            Some(above) => self.sftp.canonicalize(above.as_bytes()).await?.into_bytes(),
-            None => Vec::new(),
+            Some(above) => self.storage.find(&above).await?,
+            None => RemotePath::new(""),
         };
-        let from = RemotePath::new(above).join(from.name().unwrap_or_default());
+        let from = above.join(from.name().unwrap_or_default());
         let rest = folder.as_bytes().strip_prefix(from.as_bytes());
         match rest {
             Some(rest) if rest.is_empty() || rest[0] == b'/' => {

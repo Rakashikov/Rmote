@@ -75,7 +75,9 @@ fn only_the_engine_talks_to_servers() {
     for part in ["rmote", "rmote-terminal"] {
         let known = dependencies(part);
         assert!(
-            !known.contains("russh") && !known.contains("tokio"),
+            ["russh", "tokio", "rustls"]
+                .iter()
+                .all(|one| !known.contains(one)),
             "{part}"
         );
     }

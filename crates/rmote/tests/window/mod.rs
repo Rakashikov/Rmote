@@ -103,6 +103,7 @@ impl Before {
             credential: None,
             route: Route::default(),
             compression: false,
+            ftp: None,
         };
         let mut kept = Kept::read(&self.files());
         // Tests of animations say so themselves.

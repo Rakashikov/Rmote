@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::{App, Window, WindowBounds};
-use rmote_core::{Address, Program, Stored};
+use rmote_core::{Address, Encryption, Program, Stored};
 use serde::{Deserialize, Serialize};
 
 use crate::panes::Tree;
@@ -46,6 +46,8 @@ pub enum TabPlace {
     Host(u64),
     /// Not in the list.
     Address(Address),
+    /// The same, over FTP.
+    Ftp(Address, Encryption),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

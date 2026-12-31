@@ -20,10 +20,15 @@ use std::{
 use async_channel::{Receiver, TryRecvError};
 use futures_lite::future::block_on;
 use rmote_core::{
-    Address, Agent, Answer, Entry, Hop, KnownHosts, Offer, Proxy, ProxyKind, Question, RemotePath,
-    Route, Said, Session, Settings, Start, Status, Times, Vault, Way,
+    Address, Agent, Answer, Certificates, Encryption, Entry, FtpSettings, Hop, KnownHosts, Offer,
+    Proxy, ProxyKind, Question, RemotePath, Route, Said, Session, Settings, Start, Status, Times,
+    Vault, Way,
 };
-use server::{Rules, Server, sftp::Tree};
+use server::{
+    Rules, Server,
+    ftp::{self, FtpServer},
+    sftp::Tree,
+};
 
 const PATIENCE: Duration = Duration::from_secs(15);
 
@@ -77,6 +82,7 @@ impl Client {
                 credential: None,
                 route: Route::default(),
                 compression: false,
+                ftp: None,
             },
             folder,
         }
@@ -527,6 +533,35 @@ fn behind(proxy: Option<Proxy>, far: &Server) -> Client {
 }
 
 const KINDS: [ProxyKind; 2] = [ProxyKind::Socks5, ProxyKind::Http];
+
+#[test]
+fn files_of_ftp_go_through_a_proxy_too() {
+    for kind in KINDS {
+        let far = FtpServer::start(ftp::Rules {
+            safety: ftp::Safety::None,
+            ..ftp::Rules::default()
+        });
+        let man = Middleman::start(kind, Manner::Open);
+        let mut client = Client::new();
+        client.settings.route.proxy = man.as_proxy(kind, None);
+        client.settings.ftp = Some(FtpSettings {
+            encryption: Encryption::None,
+            certificates: Certificates::new(client.folder.path().join("certificates.json")),
+        });
+        let address: Address = format!("me@far:{}", far.port).parse().unwrap();
+        client.keeps(&address, "right");
+        let mut talk = client.connect(address);
+        talk.works();
+        let files = block_on(talk.session.files()).unwrap();
+        block_on(files.list(&RemotePath::new(b"/"))).unwrap();
+        let heard = man.heard.lock().unwrap().clone();
+        // The line for commands and that for the list.
+        assert!(
+            heard.len() >= 2 && heard.iter().all(|one| one == "far"),
+            "{heard:?}"
+        );
+    }
+}
 
 #[test]
 fn a_proxy_hears_the_name_of_the_server() {

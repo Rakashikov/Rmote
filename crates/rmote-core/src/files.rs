@@ -10,7 +10,7 @@ use std::{
 
 use russh_sftp::{
     client::{Config, SftpSession, error::Error as SftpError},
-    protocol::{FileAttributes, FileType, StatusCode},
+    protocol::StatusCode,
 };
 use thiserror::Error;
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
@@ -21,6 +21,7 @@ use crate::{
     remote,
     session::{Aborted, Server, aside, net},
     shown,
+    storage::{About, Storage},
 };
 
 /// Questions that wait for an answer at the same time.
@@ -34,6 +35,8 @@ const TOLD: usize = 256 * 1024;
 /// So many numbers are asked about at once, and so long. Then they stay numbers.
 const STRANGERS: usize = 100;
 const ASKING: Duration = Duration::from_secs(3);
+/// Nobody has so many folders inside each other.
+const DEEPEST: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FileError {
@@ -119,7 +122,7 @@ pub struct Inside {
 /// stops the work when it is dropped.
 #[derive(Clone)]
 pub struct Files {
-    pub(crate) sftp: Arc<SftpSession>,
+    pub(crate) storage: Arc<Storage>,
     /// It must be able to end while somebody still looks.
     pub(crate) server: Weak<Server>,
     /// `None` until the first folder.
@@ -144,7 +147,11 @@ impl People {
         );
     }
 
-    async fn read(sftp: &SftpSession) -> Self {
+    async fn read(storage: &Storage) -> Self {
+        // Over FTP the names are there already, or nobody tells them.
+        let Storage::Sftp(sftp) = storage else {
+            return Self::default();
+        };
         let (users, groups) =
             tokio::join!(names_in(sftp, "/etc/passwd"), names_in(sftp, "/etc/group"));
         Self { users, groups }
@@ -206,12 +213,34 @@ fn named(text: &[u8]) -> HashMap<u32, String> {
 }
 
 impl Files {
-    pub(crate) fn new(sftp: Arc<SftpSession>, server: &Arc<Server>) -> Self {
+    pub(crate) fn new(storage: Arc<Storage>, server: Weak<Server>) -> Self {
         Self {
-            sftp,
-            server: Arc::downgrade(server),
+            storage,
+            server,
             people: Arc::default(),
         }
+    }
+
+    /// Without anybody there who could do more than move files.
+    pub(crate) fn alone(storage: Arc<Storage>) -> Self {
+        Self {
+            storage,
+            server: Weak::new(),
+            people: Arc::default(),
+        }
+    }
+
+    /// Whether nobody on the way can read what is moved.
+    pub fn is_secret(&self) -> bool {
+        match &*self.storage {
+            Storage::Sftp(_) => true,
+            Storage::Ftp(ftp) => ftp.is_secret(),
+        }
+    }
+
+    /// Whether the server copies and packs by itself.
+    pub fn has_programs(&self) -> bool {
+        matches!(*self.storage, Storage::Sftp(_))
     }
 
     /// What is there now, behind links.
@@ -221,8 +250,8 @@ impl Files {
     ) -> impl Future<Output = Result<Item, FileError>> + Send + use<> {
         let (files, path) = (self.clone(), path.clone());
         on_net(async move {
-            let about = files.sftp.metadata(path.as_bytes()).await?;
-            let mut item = item(path.name().unwrap_or(b"/").to_vec(), &about);
+            let about = files.storage.about(&path).await?;
+            let mut item = item((path.name().unwrap_or(b"/").to_vec(), about));
             files.name_people(std::slice::from_mut(&mut item)).await;
             Ok(item)
         })
@@ -233,23 +262,21 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<bool, FileError>> + Send + use<> {
-        let (sftp, path) = (self.sftp.clone(), path.clone());
-        on_net(async move {
-            let about = sftp.metadata(path.as_bytes()).await?;
-            Ok(kind(&about) == Kind::Folder)
-        })
+        let (storage, path) = (self.storage.clone(), path.clone());
+        on_net(async move { Ok(storage.about(&path).await?.kind == Kind::Folder) })
     }
 
     async fn name_people(&self, items: &mut [Item]) {
-        if items
-            .iter()
-            .all(|item| item.owner.is_none() && item.group.is_none())
+        if !self.has_programs()
+            || items
+                .iter()
+                .all(|item| item.owner.is_none() && item.group.is_none())
         {
             return;
         }
         let mut people = self.people.lock().await;
         if people.is_none() {
-            *people = Some(People::read(&self.sftp).await);
+            *people = Some(People::read(&self.storage).await);
         }
         let Some(people) = &mut *people else { return };
         people.ask(items, &self.server).await;
@@ -274,11 +301,8 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<RemotePath, FileError>> + Send + use<> {
-        let (sftp, path) = (self.sftp.clone(), path.clone());
-        on_net(async move {
-            let found = sftp.canonicalize(path.as_bytes()).await?;
-            Ok(RemotePath::new(found.into_bytes()))
-        })
+        let (storage, path) = (self.storage.clone(), path.clone());
+        on_net(async move { storage.find(&path).await })
     }
 
     /// Folders first, and numbers in their order.
@@ -288,8 +312,8 @@ impl Files {
     ) -> impl Future<Output = Result<Vec<Item>, FileError>> + Send + use<> {
         let (files, folder) = (self.clone(), folder.clone());
         on_net(async move {
-            let sftp = &files.sftp;
-            let mut items = items(sftp, &folder).await?;
+            let storage = &files.storage;
+            let mut items = items(storage, &folder).await?;
             files.name_people(&mut items).await;
             let links = items.iter().enumerate();
             let links = links.filter(|(_, item)| item.kind == Kind::Link);
@@ -297,11 +321,11 @@ impl Files {
                 .map(|(place, item)| (place, folder.join(&item.name)))
                 .collect();
             let looks = links.into_iter().map(|(place, path)| {
-                let sftp = sftp.clone();
+                let storage = storage.clone();
                 async move {
                     // It may lead nowhere.
-                    let target = sftp.metadata(path.as_bytes()).await;
-                    let is_folder = target.is_ok_and(|target| kind(&target) == Kind::Folder);
+                    let target = storage.about(&path).await;
+                    let is_folder = target.is_ok_and(|target| target.kind == Kind::Folder);
                     Ok((place, is_folder))
                 }
             });
@@ -326,8 +350,8 @@ impl Files {
         &self,
         path: &RemotePath,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (sftp, path) = (self.sftp.clone(), path.clone());
-        on_net(async move { make_folder(&sftp, &path).await })
+        let (storage, path) = (self.storage.clone(), path.clone());
+        on_net(async move { storage.make_folder(&path).await })
     }
 
     /// Never replaces anything.
@@ -336,13 +360,13 @@ impl Files {
         from: &RemotePath,
         to: &RemotePath,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let (sftp, from, to) = (self.sftp.clone(), from.clone(), to.clone());
+        let (storage, from, to) = (self.storage.clone(), from.clone(), to.clone());
         on_net(async move {
             // Not every server refuses it by itself.
-            if is_there(&sftp, &to).await? {
+            if storage.is_there(&to).await? {
                 return Err(FileError::Exists);
             }
-            Ok(sftp.rename(from.as_bytes(), to.as_bytes()).await?)
+            storage.rename(&from, &to).await
         })
     }
 
@@ -351,7 +375,7 @@ impl Files {
         &self,
         paths: Vec<RemotePath>,
     ) -> impl Future<Output = Result<Inside, FileError>> + Send + use<> {
-        let sftp = self.sftp.clone();
+        let storage = self.storage.clone();
         on_net(async move {
             let mut inside = Inside {
                 is_all: true,
@@ -359,16 +383,16 @@ impl Files {
             };
             let mut folders = Vec::new();
             for path in paths {
-                let item = sftp.symlink_metadata(path.as_bytes()).await?;
-                if !inside.add(kind(&item), item.len()) {
+                let item = storage.about_itself(&path).await?;
+                if !inside.add(item.kind, item.size) {
                     return Ok(inside);
                 }
-                if kind(&item) == Kind::Folder {
+                if item.kind == Kind::Folder {
                     folders.push(path);
                 }
             }
             while let Some(folder) = folders.pop() {
-                for item in items(&sftp, &folder).await? {
+                for item in items(&storage, &folder).await? {
                     if !inside.add(item.kind, item.size) {
                         return Ok(inside);
                     }
@@ -386,14 +410,14 @@ impl Files {
         &self,
         paths: Vec<RemotePath>,
     ) -> impl Future<Output = Result<(), FileError>> + Send + use<> {
-        let sftp = self.sftp.clone();
+        let storage = self.storage.clone();
         on_net(async move {
             for path in paths {
-                let item = sftp.symlink_metadata(path.as_bytes()).await?;
-                if kind(&item) == Kind::Folder {
-                    delete_folder(&sftp, path).await?;
+                let item = storage.about_itself(&path).await?;
+                if item.kind == Kind::Folder {
+                    delete_folder(&storage, path).await?;
                 } else {
-                    sftp.remove_file(path.as_bytes()).await?;
+                    storage.remove_file(&path).await?;
                 }
             }
             Ok(())
@@ -448,70 +472,42 @@ async fn at_once<T: Send + 'static>(
     }
 }
 
-pub(crate) fn kind(item: &FileAttributes) -> Kind {
-    match item.file_type() {
-        FileType::Dir => Kind::Folder,
-        FileType::File => Kind::File,
-        FileType::Symlink => Kind::Link,
-        FileType::Other => Kind::Other,
-    }
-}
-
-pub(crate) async fn is_there(sftp: &SftpSession, path: &RemotePath) -> Result<bool, FileError> {
-    match sftp
-        .symlink_metadata(path.as_bytes())
-        .await
-        .map_err(FileError::from)
-    {
-        Ok(_) => Ok(true),
-        Err(FileError::NotFound) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) async fn make_folder(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileError> {
-    match sftp
-        .create_dir(path.as_bytes())
-        .await
-        .map_err(FileError::from)
-    {
-        // Servers do not say why.
-        Err(FileError::Refused(_)) if is_there(sftp, path).await? => Err(FileError::Exists),
-        made => made,
-    }
-}
-
-fn item(name: Vec<u8>, about: &FileAttributes) -> Item {
-    let number = |number: Option<u32>| number.map(|number| number.to_string());
+fn item((name, about): (Vec<u8>, About)) -> Item {
     Item {
         name,
-        kind: kind(about),
-        size: about.len(),
-        modified: about.mtime,
+        kind: about.kind,
+        size: about.size,
+        modified: about.modified,
         leads_to_folder: false,
-        mode: about.permissions.map(|mode| mode & 0o7777),
-        owner: number(about.uid),
-        group: number(about.gid),
+        mode: about.mode,
+        owner: about.owner,
+        group: about.group,
     }
 }
 
-/// In the order of the server. A name with `/` would lead somewhere else.
-pub(crate) async fn items(sftp: &SftpSession, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
-    let entries = sftp.read_dir(folder.as_bytes()).await?;
-    let items = entries.map(|entry| item(entry.file_name().into_bytes(), &entry.metadata()));
-    let is_name = |name: &[u8]| !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/');
-    Ok(items.filter(|item| is_name(&item.name)).collect())
+/// In the order of the server.
+pub(crate) async fn items(storage: &Storage, folder: &RemotePath) -> Result<Vec<Item>, FileError> {
+    // Links that lead back up look like folders over FTP.
+    if folder.as_bytes().split(|byte| *byte == b'/').count() > DEEPEST {
+        let why = "There are too many folders inside each other".to_owned();
+        return Err(FileError::Io(why));
+    }
+    let entries = storage.list(folder).await?;
+    Ok(entries.into_iter().map(item).collect())
 }
 
-async fn delete_folder(sftp: &Arc<SftpSession>, folder: RemotePath) -> Result<(), FileError> {
+async fn delete_folder(storage: &Arc<Storage>, folder: RemotePath) -> Result<(), FileError> {
     // A folder comes back when it is empty.
     let mut folders = vec![(folder, false)];
     while let Some((folder, is_empty)) = folders.pop() {
         if is_empty {
-            sftp.remove_dir(folder.as_bytes()).await?;
+            storage.remove_folder(&folder).await?;
             continue;
         }
-        let items = items(sftp, &folder).await?;
+        if storage.was_only_a_link(&folder).await? {
+            continue;
+        }
+        let items = items(storage, &folder).await?;
         folders.push((folder.clone(), true));
         let mut files = Vec::new();
         for item in items {
@@ -522,8 +518,8 @@ async fn delete_folder(sftp: &Arc<SftpSession>, folder: RemotePath) -> Result<()
             }
         }
         let removals = files.into_iter().map(|path| {
-            let sftp = sftp.clone();
-            async move { Ok(sftp.remove_file(path.as_bytes()).await?) }
+            let storage = storage.clone();
+            async move { storage.remove_file(&path).await }
         });
         at_once(removals).await?;
     }
@@ -607,7 +603,10 @@ pub async fn open(
             true => FileError::Lost,
             false => FileError::Unsupported,
         })?;
-        Ok(Files::new(Arc::new(sftp), &server))
+        Ok(Files::new(
+            Arc::new(Storage::Sftp(sftp)),
+            Arc::downgrade(&server),
+        ))
     };
     let late = || FileError::Io("The server did not answer in time".to_owned());
     timeout(wait, opening).await.unwrap_or_else(|_| Err(late()))

@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, Icon, h_flex},
     div,
 };
-use rmote_core::{ProxyKind, SshOptions, TerminalOptions};
+use rmote_core::{Encryption, ProxyKind, SshOptions, TerminalOptions};
 
 use super::{Kind, Part, SessionForm};
 use crate::theme;
@@ -49,7 +49,8 @@ impl SessionForm {
             (IconName::Shield, format!("{kind} {host}").trim().to_owned())
         });
         let through = Self::text(&fields.through, cx);
-        let through = (!through.is_empty()).then_some((IconName::Waypoints, through));
+        let through = (!through.is_empty() && self.kind != Kind::Ftp)
+            .then_some((IconName::Waypoints, through));
         let host = Self::text(&fields.host, cx);
         let host = if host.is_empty() {
             "Server".to_owned()
@@ -57,7 +58,14 @@ impl SessionForm {
             host
         };
         let end = Some((IconName::Server, host));
-        [proxy, through, end].into_iter().flatten().collect()
+        let safety = (self.kind == Kind::Ftp).then(|| match self.encryption {
+            Encryption::None => (IconName::LockOpen, "Not encrypted".to_owned()),
+            Encryption::Possible | Encryption::Implicit => (IconName::Lock, "FTPS".to_owned()),
+        });
+        [proxy, through, safety, end]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     pub(super) fn render_road(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -142,7 +150,8 @@ impl SessionForm {
             }
             Part::Network => {
                 let compression = self.draft.options.ssh.compression;
-                has(&fields.through) || self.proxy.is_some() || compression
+                let is_ftp = self.kind == Kind::Ftp;
+                self.proxy.is_some() || !is_ftp && (has(&fields.through) || compression)
             }
             Part::Bookmark => {
                 let mark = &self.draft.options.bookmark;

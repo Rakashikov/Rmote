@@ -23,20 +23,20 @@ const NOW: u32 = 1_800_000_000;
 /// Entries in one answer.
 const PAGE: usize = 100;
 
-type Content = Arc<Mutex<Vec<u8>>>;
+pub(super) type Content = Arc<Mutex<Vec<u8>>>;
 
 #[derive(Clone)]
-enum What {
+pub(super) enum What {
     Folder,
     File(Content),
     Link(Vec<u8>),
 }
 
 #[derive(Clone)]
-struct Node {
-    what: What,
-    mode: u32,
-    modified: u32,
+pub(super) struct Node {
+    pub(super) what: What,
+    pub(super) mode: u32,
+    pub(super) modified: u32,
     /// The numbers of user and group.
     owner: Option<(u32, u32)>,
 }
@@ -60,11 +60,11 @@ pub struct Quirks {
 }
 
 #[derive(Default)]
-struct Inner {
-    nodes: BTreeMap<Vec<u8>, Node>,
-    quirks: Quirks,
+pub(super) struct Inner {
+    pub(super) nodes: BTreeMap<Vec<u8>, Node>,
+    pub(super) quirks: Quirks,
     sessions: usize,
-    written: usize,
+    pub(super) written: usize,
     looks: usize,
     /// People that no file names: `passwd`, and the line about one.
     directory: Vec<(&'static str, String)>,
@@ -84,7 +84,7 @@ impl Default for Tree {
 }
 
 impl Tree {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap()
     }
 
@@ -275,7 +275,7 @@ fn below(path: &[u8]) -> Vec<u8> {
 }
 
 impl Inner {
-    fn put(&mut self, path: &[u8], what: What, mode: u32) {
+    pub(super) fn put(&mut self, path: &[u8], what: What, mode: u32) {
         let node = Node {
             what,
             mode,
@@ -293,7 +293,7 @@ impl Inner {
     }
 
     /// Without links, dots and doubled slashes. The last part does not have to exist.
-    fn real(&self, path: &[u8], follow: bool) -> Result<Vec<u8>, StatusCode> {
+    pub(super) fn real(&self, path: &[u8], follow: bool) -> Result<Vec<u8>, StatusCode> {
         let mut left: Vec<Vec<u8>> = Vec::new();
         let push = |path: &[u8], left: &mut Vec<Vec<u8>>| {
             left.extend(path.split(|byte| *byte == b'/').rev().map(<[u8]>::to_vec));
@@ -337,19 +337,19 @@ impl Inner {
         Ok(at)
     }
 
-    fn node(&self, path: &[u8]) -> Result<&Node, StatusCode> {
+    pub(super) fn node(&self, path: &[u8]) -> Result<&Node, StatusCode> {
         self.nodes.get(path).ok_or(StatusCode::NoSuchFile)
     }
 
     /// Whether something in this folder may come or go.
-    fn may_change(&self, path: &[u8]) -> Result<(), StatusCode> {
+    pub(super) fn may_change(&self, path: &[u8]) -> Result<(), StatusCode> {
         match self.node(above(path))?.mode & 0o200 {
             0 => Err(StatusCode::PermissionDenied),
             _ => Ok(()),
         }
     }
 
-    fn children(&self, folder: &[u8]) -> Vec<(Vec<u8>, &Node)> {
+    pub(super) fn children(&self, folder: &[u8]) -> Vec<(Vec<u8>, &Node)> {
         let start = below(folder);
         self.nodes
             .range(start.clone()..)
@@ -373,7 +373,7 @@ impl Inner {
         Ok(())
     }
 
-    fn rename(&mut self, from: &[u8], to: &[u8], over: bool) -> Result<(), StatusCode> {
+    pub(super) fn rename(&mut self, from: &[u8], to: &[u8], over: bool) -> Result<(), StatusCode> {
         let (from, to) = (self.real(from, false)?, self.real(to, false)?);
         self.node(&from)?;
         self.may_change(&from)?;

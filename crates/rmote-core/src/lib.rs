@@ -1,12 +1,14 @@
 //! Starts shells and talks to servers. No window, and nothing about what is on the screen.
 
 mod address;
+mod certificates;
 mod completion;
 mod confirm;
 mod editing;
 mod errand;
 mod file_work;
 mod files;
+mod ftp;
 mod health;
 mod history;
 mod hook;
@@ -29,6 +31,7 @@ mod shortcut;
 mod sign_in;
 mod snippets;
 mod socks;
+mod storage;
 mod store;
 mod tmux;
 mod transfer;
@@ -37,10 +40,12 @@ mod tunnels;
 mod vault;
 
 pub use address::{Address, AddressError};
+pub use certificates::{Certificates, Seen as SeenCertificate};
 pub use completion::{Asked, Helper, Offered};
 pub use confirm::Confirmed;
 pub use editing::{Editing, Saved};
 pub use files::{FileError, Files, Inside, Item, Kind};
+pub use ftp::{Encryption, FtpSettings};
 pub use health::{Disk, Health, Need, Room, Seen};
 pub use history::{Done, History, has_secret, may_be_kept};
 pub use hook::{ShellKind, hook, hook_here, new_word};

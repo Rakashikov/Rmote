@@ -242,6 +242,34 @@ impl FilePanel {
         self.files.is_some() && self.works(cx)
     }
 
+    /// Whether nobody on the way can read what is moved. `None` while nobody knows.
+    pub fn is_secret(&self) -> Option<bool> {
+        self.files.as_ref().map(Files::is_secret)
+    }
+
+    /// `None` when that goes without saying.
+    fn render_secrecy(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        self.connection.read(cx).ftp()?;
+        let colors = cx.theme();
+        let (id, icon, color, text) = if self.is_secret()? {
+            ("encrypted", IconName::Lock, colors.success, "Encrypted")
+        } else {
+            let (icon, text) = (IconName::LockOpen, "Not encrypted");
+            ("not encrypted", icon, colors.warning, text)
+        };
+        Some(
+            h_flex()
+                .id(id)
+                .test_support()
+                .flex_none()
+                .gap_1()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(color)
+                .child(Icon::new(icon).size(theme::SMALL_ICON))
+                .child(text),
+        )
+    }
+
     fn works(&self, cx: &App) -> bool {
         self.connection.read(cx).works()
     }
@@ -804,6 +832,7 @@ impl FilePanel {
                             .h(theme::SIDEBAR_FIELD),
                     ),
             )
+            .children(self.render_secrecy(cx))
             .child(self.render_buttons(cx))
     }
 

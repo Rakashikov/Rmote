@@ -7,12 +7,13 @@ use gpui_kit::{
 };
 use rmote_core::ProxyKind;
 
-use super::{Field, SessionForm};
+use super::{Field, Kind, SessionForm};
 use crate::{controls, theme};
 
 impl SessionForm {
     pub(super) fn render_network(&self, cx: &Context<Self>) -> Div {
         let fields = &self.fields;
+        let is_ssh = self.kind != Kind::Ftp;
         let hosts = self.hosts(cx).into_iter().map(|host| host.name).collect();
         let hosts = Self::suggest("servers in between", "Servers", hosts, &fields.through);
         let kinds = [
@@ -36,22 +37,24 @@ impl SessionForm {
         );
         v_flex()
             .child(self.render_road(cx))
-            .child(
-                v_flex()
-                    .py_3()
-                    .gap_1()
-                    .child(self.field(
-                        "through",
-                        "Go through another server",
-                        Some(Field::Through),
-                        Input::new(&fields.through).suffix(hosts),
-                        cx,
-                    ))
-                    .child(Self::small(
-                        "When this one cannot be reached directly (jump host). One of your servers, or an address such as me@jump:22",
-                        cx,
-                    )),
-            )
+            .when(is_ssh, |part| {
+                part.child(
+                    v_flex()
+                        .py_3()
+                        .gap_1()
+                        .child(self.field(
+                            "through",
+                            "Go through another server",
+                            Some(Field::Through),
+                            Input::new(&fields.through).suffix(hosts),
+                            cx,
+                        ))
+                        .child(Self::small(
+                            "When this one cannot be reached directly (jump host). One of your servers, or an address such as me@jump:22",
+                            cx,
+                        )),
+                )
+            })
             .child(controls::setting(
                 "Use a proxy",
                 "Usually in a company network",
@@ -87,13 +90,15 @@ impl SessionForm {
                         )),
                 )
             })
-            .child(Self::switch(
-                "compression",
-                "Compress",
-                "Helps only on slow lines",
-                self.draft.options.ssh.compression,
-                |this, is_on| this.draft.options.ssh.compression = is_on,
-                cx,
-            ))
+            .when(is_ssh, |part| {
+                part.child(Self::switch(
+                    "compression",
+                    "Compress",
+                    "Helps only on slow lines",
+                    self.draft.options.ssh.compression,
+                    |this, is_on| this.draft.options.ssh.compression = is_on,
+                    cx,
+                ))
+            })
     }
 }

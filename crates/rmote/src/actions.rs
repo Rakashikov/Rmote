@@ -228,6 +228,8 @@ pub struct Reach {
     /// Files alone have none.
     pub has_terminal: bool,
     pub is_remote: bool,
+    /// More than files can be had there.
+    pub speaks_ssh: bool,
     /// Nobody is connected, and nobody tries.
     pub is_over: bool,
     /// The server is in the list.
@@ -254,6 +256,7 @@ impl Default for Reach {
             has_tab: false,
             has_terminal: false,
             is_remote: false,
+            speaks_ssh: false,
             is_over: false,
             is_listed: false,
             has_files: false,
@@ -348,8 +351,8 @@ pub fn menus(reach: &Reach) -> [Menu; 7] {
             line(),
             when(tab, "Duplicate Tab", Duplicate),
             when(remote && terminal, "Open Its Files Only (SFTP)", OpenFiles),
-            when(remote, "Tunnels…", ShowTunnels),
-            when(remote, "Statistics…", ShowStatistics),
+            when(reach.speaks_ssh, "Tunnels…", ShowTunnels),
+            when(reach.speaks_ssh, "Statistics…", ShowStatistics),
             when(
                 remote && terminal && !reach.is_over,
                 "Sessions Left on the Server…",

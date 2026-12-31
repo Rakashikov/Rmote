@@ -43,6 +43,7 @@ impl Workspace {
             has_tab: tab.is_some(),
             has_terminal: tab.is_some_and(|tab| tab.local.is_none()),
             is_remote: connection.is_some(),
+            speaks_ssh: connection.is_some_and(|one| one.read(cx).ftp().is_none()),
             is_over,
             is_listed: id.is_some_and(|id| self.library.read(cx).hosts().host(id).is_some()),
             has_files: files.is_some(),
@@ -163,7 +164,7 @@ impl Workspace {
         }))
         .on_action(cx.listener(|this, _: &CopyAddress, _, cx| {
             if let Some(connection) = this.connection(cx) {
-                let address = connection.read(cx).address().to_string();
+                let address = connection.read(cx).place();
                 cx.write_to_clipboard(ClipboardItem::new_string(address));
             }
         }))
@@ -313,10 +314,11 @@ impl Workspace {
         let known = connection.host().and_then(|id| self.host(id, cx)).cloned();
         let address = connection.address().clone();
         let host = known.unwrap_or_else(|| Host::new(address.host.clone(), address));
-        let host = Host {
-            what: What::Sftp,
-            ..host
+        let what = match host.what {
+            What::Ftp(encryption) => What::Ftp(encryption),
+            _ => What::Sftp,
         };
+        let host = Host { what, ..host };
         self.open_new(host, window, cx);
     }
 

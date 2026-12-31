@@ -35,7 +35,7 @@ pub fn delete(
     let place = if is_wsl {
         "Linux on this computer".to_owned()
     } else {
-        address.to_string()
+        host.place()
     };
     let place = match &host.folder {
         Some(folder) => format!("{place}, in {folder}"),

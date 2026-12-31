@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use rmote_core::{Credential, Entry, Secret, VaultError, With};
 
-use super::{Choice, Field, SessionForm, Who};
+use super::{Choice, Field, Kind, SessionForm, Who};
 use crate::{controls, popup, unlock};
 
 /// A credential that is being made, without leaving the dialog.
@@ -155,9 +155,13 @@ impl SessionForm {
                     None => self.render_credentials(cx).into_any_element(),
                 }),
             })
-            .when(self.who != Who::Credential, |part| {
-                part.child(self.render_proof(cx))
+            .when(self.kind == Kind::Ftp && self.who == Who::User, |part| {
+                part.child(Self::small("anonymous signs in without a password", cx))
             })
+            .when(
+                self.who != Who::Credential && self.kind != Kind::Ftp,
+                |part| part.child(self.render_proof(cx)),
+            )
     }
 
     fn render_credentials(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -165,6 +169,8 @@ impl SessionForm {
         let mut all: Vec<_> = workspace
             .iter()
             .flat_map(|workspace| workspace.read(cx).rules(cx).credentials())
+            // FTP knows no keys.
+            .filter(|one| self.kind != Kind::Ftp || one.with == With::Password)
             .map(|one| {
                 (
                     one.id,

@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::{App, Context, Entity, SharedString, Window, component::input::InputState};
-use rmote_core::{Address, AddressError, Host, Network, Proxy, TERM, Through, Way, What, Wsl};
+use rmote_core::{
+    Address, AddressError, Host, Network, Proxy, SshOptions, TERM, Through, Way, What, Wsl,
+};
 
 use super::{Choice, Field, Kind, SessionForm, Who, Wrong};
 
@@ -21,18 +23,27 @@ impl SessionForm {
     /// `me@web:2222` in the field of the host belongs into three, and so does `ssh -p 2222 me@web`.
     pub(super) fn take_apart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = Self::text(&self.fields.host, cx);
-        let Ok(address) = text.parse::<Address>() else {
+        let Ok(typed) = Host::typed(&text) else {
             return;
         };
+        let address = typed.address;
         if address.host == text || self.kind == Kind::Wsl {
             return;
+        }
+        if let What::Ftp(encryption) = typed.what {
+            self.with_port(
+                |this| (this.kind, this.encryption) = (Kind::Ftp, encryption),
+                window,
+                cx,
+            );
         }
         if let Some(user) = address.user {
             Self::write(&self.fields.user, user, window, cx);
             self.who = Who::User;
             self.credential = None;
         }
-        if address.port != 22 {
+        // Without `ftp://` nobody has said that it is 22.
+        if address.port != 22 || matches!(typed.what, What::Ftp(_)) {
             Self::write(&self.fields.port, address.port.to_string(), window, cx);
         }
         Self::write(&self.fields.host, address.host, window, cx);
@@ -46,6 +57,7 @@ impl SessionForm {
         } else {
             host.what = match self.kind {
                 Kind::Sftp => What::Sftp,
+                Kind::Ftp => What::Ftp(self.encryption),
                 _ => What::Ssh,
             };
             host.address = self.read_address(cx)?;
@@ -56,6 +68,9 @@ impl SessionForm {
             host.way = self.read_way(cx)?;
             host.options.network = self.read_network(cx)?;
             host.options.ssh.command = Self::some(&self.fields.command, cx);
+            if self.kind == Kind::Ftp {
+                host.options.ssh = SshOptions::default();
+            }
         }
         self.read_terminal(&mut host, cx)?;
         host.name = Self::some(&self.fields.name, cx).unwrap_or_else(|| host.address.host.clone());
@@ -121,7 +136,11 @@ impl SessionForm {
         if host.is_empty() {
             return Err((Field::Host, "Enter a host".into()));
         }
-        let port = Self::port(&Self::text(&self.fields.port, cx), 22, Field::Port)?;
+        let port = Self::port(
+            &Self::text(&self.fields.port, cx),
+            self.usual_port(),
+            Field::Port,
+        )?;
         let user = Self::some(&self.fields.user, cx);
         let user = user.filter(|_| self.who == Who::User);
         if user.is_none() && self.who == Who::User {
@@ -131,6 +150,9 @@ impl SessionForm {
     }
 
     pub(super) fn read_way(&self, cx: &App) -> Result<Way, Wrong> {
+        if self.kind == Kind::Ftp {
+            return Ok(Way::Any);
+        }
         Ok(match self.choice {
             Choice::Any => Way::Any,
             Choice::Password => Way::Password,
@@ -170,7 +192,8 @@ impl SessionForm {
 
     fn read_network(&self, cx: &App) -> Result<Network, Wrong> {
         let fields = &self.fields;
-        let through = Self::some(&fields.through, cx).map(|text| {
+        let through = Self::some(&fields.through, cx).filter(|_| self.kind != Kind::Ftp);
+        let through = through.map(|text| {
             let known = self.hosts(cx).into_iter().find(|host| host.name == text);
             match known {
                 Some(host) => Ok(Through::Host(host.id)),
@@ -222,7 +245,7 @@ impl SessionForm {
         };
         let library = workspace.read(cx).library().read(cx);
         let hosts = library.hosts().hosts().iter();
-        let fits = |host: &&Host| host.is_server() && host.id != self.draft.id;
+        let fits = |host: &&Host| host.is_ssh() && host.id != self.draft.id;
         hosts.filter(fits).cloned().collect()
     }
 }

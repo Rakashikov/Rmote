@@ -81,6 +81,7 @@ impl Guest {
             credential: None,
             route: Route::default(),
             compression: false,
+            ftp: None,
         };
         let (session, status) = Session::connect(address, settings);
         let guest = Self {
@@ -1216,6 +1217,7 @@ fn a_real_server() {
         credential: None,
         route: Route::default(),
         compression: false,
+        ftp: None,
     };
     let (session, status) = Session::connect(address, settings);
     until("work", || {

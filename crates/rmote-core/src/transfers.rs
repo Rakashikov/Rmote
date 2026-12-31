@@ -13,7 +13,6 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use russh_sftp::client::SftpSession;
 use tokio::{
     sync::{Notify, Semaphore, mpsc, watch},
     time::{sleep, timeout},
@@ -21,10 +20,12 @@ use tokio::{
 
 use crate::{
     Clash, Clashing, FileError, Files, Kind, Outcome, Progress, RemotePath,
-    files::{self, items, kind, make_folder},
+    files::{self, items},
+    ftp::Ftp,
     safe_name,
     session::{Aborted, Server, aside, net},
     shown,
+    storage::Storage,
     transfer::{download_to, here, numbered_here, upload},
 };
 
@@ -97,14 +98,46 @@ pub(crate) struct Shared {
     next: AtomicU64,
     changed: Notify,
     slots: Semaphore,
-    line: watch::Sender<Option<Arc<Server>>>,
+    line: watch::Sender<Option<Line>>,
     /// All transfers use one channel, as long as there are any.
-    channel: tokio::sync::Mutex<Option<(Weak<Server>, Weak<SftpSession>)>>,
+    channel: tokio::sync::Mutex<Option<(Line, Weak<Storage>)>>,
     wait: Duration,
     answer: Duration,
     /// Whatever may still have to be cleaned up.
     told: Mutex<Vec<Weak<Progress>>>,
     is_closed: AtomicBool,
+}
+
+/// The connection of now.
+#[derive(Clone)]
+pub(crate) enum Line {
+    /// Whoever closes it must be able to, also while files are on their way.
+    Ssh(Weak<Server>),
+    Ftp(Ftp),
+}
+
+impl Line {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ssh(one), Self::Ssh(other)) => one.ptr_eq(other),
+            (Self::Ftp(one), Self::Ftp(other)) => one.is_same(other),
+            _ => false,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Ssh(server) => server.upgrade().is_none_or(|server| server.is_closed()),
+            Self::Ftp(ftp) => ftp.is_closed(),
+        }
+    }
+
+    fn files(&self, storage: Arc<Storage>) -> Files {
+        match self {
+            Self::Ssh(server) => Files::new(storage, server.clone()),
+            Self::Ftp(_) => Files::alone(storage),
+        }
+    }
 }
 
 /// What came with one order. One answer can be for all of it.
@@ -321,8 +354,8 @@ impl Drop for Transfers {
 }
 
 impl Shared {
-    pub(crate) fn has_line(&self, server: Option<Arc<Server>>) {
-        self.line.send_replace(server);
+    pub(crate) fn has_line(&self, line: Option<Line>) {
+        self.line.send_replace(line);
     }
 
     pub(crate) async fn stop(&self) {
@@ -349,27 +382,36 @@ impl Shared {
     async fn files(&self) -> Result<Files, FileError> {
         let mut line = self.line.subscribe();
         loop {
-            let server = match line.wait_for(Option::is_some).await {
-                Ok(server) => server.clone(),
+            let now = match line.wait_for(Option::is_some).await {
+                Ok(now) => now.clone(),
                 Err(_) => return Err(FileError::Lost),
             };
-            let Some(server) = server else { continue };
+            let Some(now) = now else { continue };
             let mut channel = self.channel.lock().await;
-            if let Some((of, sftp)) = &*channel
-                && of.ptr_eq(&Arc::downgrade(&server))
-                && let Some(sftp) = sftp.upgrade()
+            if let Some((of, storage)) = &*channel
+                && of.is_same(&now)
+                && let Some(storage) = storage.upgrade()
             {
-                return Ok(Files::new(sftp, &server));
+                return Ok(now.files(storage));
             }
-            match files::open(server.clone(), self.wait, self.answer * PATIENCE).await {
+            // An old one would keep a connection that is gone.
+            *channel = None;
+            let opened = match &now {
+                Line::Ssh(server) => match server.upgrade() {
+                    Some(server) => files::open(server, self.wait, self.answer * PATIENCE).await,
+                    None => Err(FileError::Lost),
+                },
+                Line::Ftp(ftp) if ftp.is_closed() => Err(FileError::Lost),
+                Line::Ftp(ftp) => Ok(Files::alone(Arc::new(Storage::Ftp(ftp.clone())))),
+            };
+            match opened {
                 Ok(files) => {
-                    let known = (Arc::downgrade(&server), Arc::downgrade(&files.sftp));
-                    *channel = Some(known);
+                    *channel = Some((now, Arc::downgrade(&files.storage)));
                     return Ok(files);
                 }
                 // The next connection will do.
                 Err(FileError::Lost) => {
-                    drop((channel, server));
+                    drop(channel);
                     sleep(PAUSE).await;
                 }
                 Err(error) => return Err(error),
@@ -532,7 +574,7 @@ impl Worker {
                         .line
                         .borrow()
                         .as_ref()
-                        .is_some_and(|server| !server.is_closed());
+                        .is_some_and(|line| !line.is_closed());
                     losses = if is_fine && self.position() == before {
                         losses + 1
                     } else {
@@ -662,14 +704,11 @@ impl Step {
         let taken = || FileError::Io("There is a file with the name of a folder".to_owned());
         match self {
             // What is in it already stays there.
-            Self::FolderThere(path) => match make_folder(&files.sftp, path).await {
-                Err(FileError::Exists) => {
-                    let about = files.sftp.metadata(path.as_bytes()).await?;
-                    match kind(&about) {
-                        Kind::Folder => Ok(Outcome::Done),
-                        _ => Err(taken()),
-                    }
-                }
+            Self::FolderThere(path) => match files.storage.make_folder(path).await {
+                Err(FileError::Exists) => match files.storage.about(path).await?.kind {
+                    Kind::Folder => Ok(Outcome::Done),
+                    _ => Err(taken()),
+                },
                 made => made.map(|()| Outcome::Done),
             },
             Self::FolderHere(path) => match tokio::fs::create_dir(path).await {
@@ -734,16 +773,16 @@ async fn plan_up(from: PathBuf, to: RemotePath) -> Result<Plan, FileError> {
 
 async fn plan_down(files: &Files, from: RemotePath, to: PathBuf) -> Result<Plan, FileError> {
     let mut plan = Plan::default();
-    let about = files.sftp.metadata(from.as_bytes()).await?;
-    if kind(&about) != Kind::Folder {
-        let size = about.len();
+    let about = files.storage.about(&from).await?;
+    if about.kind != Kind::Folder {
+        let size = about.size;
         plan.steps.push(Step::Down { from, to, size });
         return Ok(plan);
     }
     let mut folders = vec![(from, to)];
     while let Some((from, to)) = folders.pop() {
         let mut names = Names::default();
-        let mut inside = items(&files.sftp, &from).await?;
+        let mut inside = items(&files.storage, &from).await?;
         // Servers have no order. The same file has to get the same name every time.
         inside.sort_by(|one, other| one.name.cmp(&other.name));
         for item in inside {
@@ -756,9 +795,9 @@ async fn plan_down(files: &Files, from: RemotePath, to: PathBuf) -> Result<Plan,
                 }
                 Kind::File => Some(item.size),
                 Kind::Link => {
-                    let target = files.sftp.metadata(path.as_bytes()).await.ok();
-                    let target = target.filter(|target| kind(target) == Kind::File);
-                    target.map(|target| target.len())
+                    let target = files.storage.about(&path).await.ok();
+                    let target = target.filter(|target| target.kind == Kind::File);
+                    target.map(|target| target.size)
                 }
                 Kind::Other => None,
             };

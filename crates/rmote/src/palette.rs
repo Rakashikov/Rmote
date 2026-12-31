@@ -150,7 +150,7 @@ impl Workspace {
         let has_terminal = |id: u64| {
             hosts
                 .host(id)
-                .is_some_and(|host| host.what != rmote_core::What::Sftp)
+                .is_some_and(|host| matches!(host.what, rmote_core::What::Ssh))
         };
         for (_, entries) in &mut groups {
             let found = std::mem::take(entries).into_iter();
@@ -173,7 +173,7 @@ impl Workspace {
         let hosts = self.library().read(cx).hosts().find(query).into_iter();
         let hosts = hosts.map(|host| Entry {
             label: host.name.clone(),
-            note: host.address.to_string(),
+            note: host.place(),
             act: Act::Host(host.id),
         });
         let shells = self.programs().iter().map(|program| Entry {
@@ -182,6 +182,7 @@ impl Workspace {
             act: Act::Shell(program.clone()),
         });
         let (has_tab, is_remote) = (self.has_tab(), self.is_remote(cx));
+        let speaks_ssh = is_remote && self.reach().speaks_ssh;
         let commands = [
             ("Quick connect", Act::QuickConnect, true),
             ("New connection", Act::NewConnection, true),
@@ -190,8 +191,8 @@ impl Workspace {
             ("Split right", Act::Split(true), self.reach().can_split),
             ("Split down", Act::Split(false), self.reach().can_split),
             ("Reconnect", Act::Reconnect, is_remote),
-            ("Tunnels", Act::Tunnels, is_remote),
-            ("Statistics", Act::Statistics, is_remote),
+            ("Tunnels", Act::Tunnels, speaks_ssh),
+            ("Statistics", Act::Statistics, speaks_ssh),
             ("Show or hide files", Act::Files, is_remote),
             ("Find in the terminal", Act::Find, has_tab),
             ("Close tab", Act::CloseTab, has_tab),

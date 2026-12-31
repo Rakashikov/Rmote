@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,8 +31,9 @@ use gpui_kit::{
     relative,
 };
 use rmote_core::{
-    Address, Answer, Change, Direction, Entry, Host, Keep, Offer, Program, Question, Recent,
-    RemotePath, Settings, Status, Store, Through, Vault, VaultError, What, With,
+    Address, Answer, Certificates, Change, Direction, Entry, FtpSettings, Host, Keep, Offer,
+    Program, Question, Recent, RemotePath, Settings, Status, Store, Through, Vault, VaultError,
+    What, With,
 };
 
 use rmote_terminal::Link;
@@ -238,6 +239,18 @@ impl Pane {
             Source::Server(connection) => Some(connection),
         }
     }
+}
+
+/// What a server of FTP needs beside everything else.
+fn ftp_settings(what: &What, folder: Option<&Path>) -> Option<FtpSettings> {
+    let What::Ftp(encryption) = what else {
+        return None;
+    };
+    let folder = folder.unwrap_or(Path::new(""));
+    Some(FtpSettings {
+        encryption: *encryption,
+        certificates: Certificates::new(folder.join("certificates.json")),
+    })
 }
 
 impl Workspace {
@@ -471,6 +484,15 @@ impl Workspace {
                 (host.address.clone(), Some(host))
             }
             TabPlace::Address(address) => (address, None),
+            TabPlace::Ftp(address, encryption) => {
+                let what = What::Ftp(encryption);
+                let name = address.host.clone();
+                let host = Host {
+                    what,
+                    ..Host::new(name, address.clone())
+                };
+                (address, Some(host))
+            }
         };
         let connection = self.connection_to(address, host, is_asleep, cx)?;
         Some((Source::Server(connection), None))
@@ -489,7 +511,13 @@ impl Workspace {
                 let hosts = self.library.read(cx).hosts();
                 let host = connection.host().filter(|id| hosts.host(*id).is_some());
                 host.map_or_else(
-                    || TabPlace::Address(connection.address().clone()),
+                    || {
+                        let address = connection.address().clone();
+                        match connection.ftp() {
+                            Some(encryption) => TabPlace::Ftp(address, encryption),
+                            None => TabPlace::Address(address),
+                        }
+                    },
                     TabPlace::Host,
                 )
             }
@@ -1075,12 +1103,14 @@ impl Workspace {
             .filter(|tab| AtStake::of(tab, cx) != AtStake::default())
             .filter_map(|tab| tab.connection(cx).cloned())
             .collect();
+        let folder = self.folder.clone();
+        let ftp_of = |what: &What| ftp_settings(what, folder.as_deref());
         for tab in self.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
             let hosts = library.read(cx).hosts();
             let Some(host) = tab.host(cx).and_then(|id| hosts.host(id)).cloned() else {
                 continue;
             };
-            let route = hosts.route(&host);
+            let (route, ftp) = (hosts.route(&host), ftp_of(&host.what));
             match tab.connection(cx).cloned() {
                 Some(connection) => {
                     let is_held = held.contains(&connection);
@@ -1088,7 +1118,7 @@ impl Workspace {
                     let user = host.credential.and_then(|id| rules.credential(id));
                     let user = user.map(|credential| credential.user.clone());
                     connection.update(cx, |connection, cx| {
-                        connection.adopt(&host, route, user, is_held, cx);
+                        connection.adopt(&host, route, user, ftp, is_held, cx);
                     })
                 }
                 None => tab.name = host.name.clone().into(),
@@ -1185,14 +1215,29 @@ impl Workspace {
             return;
         }
         self.typed = typed.clone();
-        match typed.parse() {
-            Ok(address) => self.connect(address, window, cx),
+        match Host::typed(&typed) {
+            Ok(host) => self.connect_again(host, window, cx),
             Err(error) => {
-                let error: rmote_core::AddressError = error;
                 self.complaint = Some(error.to_string().into());
                 cx.notify();
             }
         }
+    }
+
+    /// To a server that is perhaps in the list, but nobody has said so.
+    pub(crate) fn connect_again(
+        &mut self,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(host.what, What::Ftp(_)) {
+            self.connect(host.address, window, cx);
+            return;
+        }
+        let listed = self.library.read(cx).hosts().by_address(&host.address);
+        let listed = listed.filter(|listed| matches!(listed.what, What::Ftp(_)));
+        self.open_new(listed.cloned().unwrap_or(host), window, cx);
     }
 
     /// In a new tab, in the way that the list knows for this address.
@@ -1295,6 +1340,7 @@ impl Workspace {
             settings.credential = host.credential;
             settings.compression = host.options.ssh.compression;
             settings.route = self.library.read(cx).hosts().route(host);
+            settings.ftp = ftp_settings(&host.what, self.folder.as_deref());
         }
         let credential = settings.credential;
         let user = credential.and_then(|id| Some(self.rules(cx).credential(id)?.user.clone()));
@@ -1316,6 +1362,7 @@ impl Workspace {
                 let host = connection.host().filter(|id| hosts.host(*id).is_some());
                 let recent = Recent {
                     address: connection.address().clone(),
+                    what: connection.what(),
                     host,
                     at: now(),
                     seen: None,
@@ -1365,7 +1412,8 @@ impl Workspace {
             Source::Server(connection) => connection.read(cx).host(),
         };
         let host = id.and_then(|id| self.host(id, cx));
-        let is_sftp = host.is_some_and(|host| host.what == What::Sftp);
+        let is_sftp = host.is_some_and(|host| host.what == What::Sftp)
+            || matches!(&source, Source::Server(one) if one.read(cx).ftp().is_some());
         let mut local = None;
         let options = host.map(|host| host.options.terminal.clone());
         let system_name = host
@@ -2087,7 +2135,7 @@ impl Workspace {
         let title = tab.terminal.read(cx).title().filter(|_| !is_locked);
         let address = || {
             let connection = tab.connection(cx)?.read(cx);
-            Some(connection.address().to_string().into())
+            Some(connection.place().into())
         };
         let title = title.or_else(address).unwrap_or_else(|| tab.name.clone());
         match bookmark.map(|bookmark| bookmark.note.as_str()) {
@@ -2319,6 +2367,25 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, said, label) = match question {
+            Question::Unencrypted { did_encrypt } => (
+                "look at the encryption",
+                if *did_encrypt {
+                    "The server does not encrypt any more."
+                } else {
+                    "The server cannot encrypt."
+                },
+                "Look at it",
+            ),
+            Question::NewCertificate(_) => (
+                "look at the certificate",
+                "Windows does not trust the certificate of the server.",
+                "Look at the certificate",
+            ),
+            Question::ChangedCertificate { .. } => (
+                "look at the certificate",
+                "The server shows another certificate than before.",
+                "Look at the certificate",
+            ),
             Question::NewKey { .. } if !was_there => (
                 "look at the key",
                 "RMote does not know this server yet.",
@@ -2506,7 +2573,17 @@ impl Workspace {
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let said = match self.tabs.get(self.active) {
-            Some(tab) if !self.is_start && tab.local.is_some() => vec!["SFTP".into()],
+            Some(tab) if !self.is_start && tab.local.is_some() => {
+                let is_ftp = tab
+                    .connection(cx)
+                    .is_some_and(|one| one.read(cx).ftp().is_some());
+                let is_secret = tab.files.as_ref().and_then(|one| one.read(cx).is_secret());
+                vec![match (is_ftp, is_secret) {
+                    (false, _) => "SFTP".into(),
+                    (true, Some(true)) => "FTPS".into(),
+                    (true, _) => "FTP".into(),
+                }]
+            }
             Some(tab) if !self.is_start => {
                 let size = tab.terminal.read(cx).size();
                 vec![

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Address, Entry, Hop, Options, Route, Seen, Through, What, options::is_usual, store::Stored,
+    Address, AddressError, Encryption, Entry, Hop, Options, Route, Seen, Through, What,
+    options::is_usual, store::Stored,
 };
 
 /// So many servers are remembered as used last.
@@ -48,6 +49,41 @@ impl Host {
             what: What::default(),
             options: Options::default(),
         }
+    }
+
+    /// As people type it. `ftp://` and `ftps://` are other servers than all the rest.
+    pub fn typed(text: &str) -> Result<Self, AddressError> {
+        let text = text.trim();
+        let kinds = [
+            ("ftp://", Encryption::Possible),
+            ("ftps://", Encryption::Implicit),
+        ];
+        for (start, encryption) in kinds {
+            let (Some(head), Some(rest)) = (text.get(..start.len()), text.get(start.len()..))
+            else {
+                continue;
+            };
+            if head.eq_ignore_ascii_case(start) {
+                let place = rest.split('/').next().unwrap_or_default();
+                let address = Address::read(place, encryption.port())?;
+                return Ok(Self {
+                    what: What::Ftp(encryption),
+                    ..Self::new(address.host.clone(), address)
+                });
+            }
+        }
+        let address: Address = text.parse()?;
+        Ok(Self::new(address.host.clone(), address))
+    }
+
+    /// Where it is, as somebody could type it.
+    pub fn place(&self) -> String {
+        self.what.place(&self.address)
+    }
+
+    /// Others can be reached through it.
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.what, What::Ssh | What::Sftp)
     }
 
     /// It has an address where a server answers.
@@ -101,6 +137,8 @@ impl Color {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recent {
     pub address: Address,
+    #[serde(default, skip_serializing_if = "is_usual")]
+    pub what: What,
     #[serde(default)]
     pub host: Option<u64>,
     /// Seconds since 1970.
@@ -108,6 +146,16 @@ pub struct Recent {
     /// How it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<Seen>,
+}
+
+impl Recent {
+    /// The same once more, for whoever is not in the list.
+    pub fn host_again(&self) -> Host {
+        Host {
+            what: self.what.clone(),
+            ..Host::new(self.address.host.clone(), self.address.clone())
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +293,7 @@ impl Hosts {
                     credential: None,
                 },
                 Through::Host(id) => {
-                    let next = self.host(id).filter(|next| next.is_server());
+                    let next = self.host(id).filter(|next| next.is_ssh());
                     let Some(next) = next else {
                         route.problem =
                             Some("The server in between is not in the list any more".to_owned());
@@ -293,7 +341,7 @@ impl Hosts {
         let words: Vec<_> = text.split_whitespace().collect();
         let fits = |host: &&Host| {
             let folder = host.folder.as_deref().unwrap_or_default();
-            let all = format!("{}\n{}\n{folder}", host.name, host.address).to_lowercase();
+            let all = format!("{}\n{}\n{folder}", host.name, host.place()).to_lowercase();
             words.iter().all(|word| all.contains(word))
         };
         self.hosts.iter().filter(fits).collect()
@@ -526,6 +574,7 @@ mod tests {
             let address = format!("me@web-{}", at % 10).parse().unwrap();
             hosts.apply(Change::Used(Recent {
                 address,
+                what: What::Ssh,
                 host: None,
                 at,
                 seen: None,
@@ -542,6 +591,7 @@ mod tests {
         let used = |at| {
             Change::Used(Recent {
                 address: "me@web".parse().unwrap(),
+                what: What::Ssh,
                 host: Some(one.id),
                 at,
                 seen: None,
@@ -566,6 +616,7 @@ mod tests {
         let mut hosts = with([one.clone()]);
         hosts.apply(Change::Used(Recent {
             address: one.address.clone(),
+            what: What::Ssh,
             host: Some(one.id),
             at: 1,
             seen: None,
@@ -584,6 +635,7 @@ mod tests {
         let mut hosts = with([one]);
         hosts.apply(Change::Used(Recent {
             address: "me@mail".parse().unwrap(),
+            what: What::Ssh,
             host: None,
             at: 1,
             seen: None,
@@ -705,5 +757,74 @@ mod tests {
         });
         assert_eq!(text, wanted);
         assert_eq!(serde_json::from_value::<Hosts>(text).unwrap(), hosts);
+    }
+
+    #[test]
+    fn a_link_to_ftp_is_a_server_of_ftp() {
+        let read = |text: &str| {
+            let host = Host::typed(text).unwrap();
+            (host.what.clone(), host.address.to_string(), host.place())
+        };
+        let ftp = What::Ftp(Encryption::Possible);
+        let whole = What::Ftp(Encryption::Implicit);
+        let is = |what: &What, address: &str, place: &str| {
+            (what.clone(), address.to_owned(), place.to_owned())
+        };
+        assert_eq!(
+            read("ftp://shop@web"),
+            is(&ftp, "shop@web:21", "ftp://shop@web")
+        );
+        assert_eq!(
+            read(" FTP://web:2121/pub/x "),
+            is(&ftp, "web:2121", "ftp://web:2121")
+        );
+        assert_eq!(read("ftps://web/"), is(&whole, "web:990", "ftps://web"));
+        assert_eq!(
+            read("ftp://[fe80::1]"),
+            is(&ftp, "[fe80::1]:21", "ftp://fe80::1")
+        );
+        assert_eq!(read("ftp://web:22"), is(&ftp, "web", "ftp://web:22"));
+        assert_eq!(read("me@web"), is(&What::Ssh, "me@web", "me@web"));
+        for text in ["ftp://web:22", "ftp://fe80::1", "ftps://me@web:21"] {
+            assert_eq!(Host::typed(text).unwrap().place(), text);
+        }
+        assert_eq!(
+            Host::typed("ftp://me:secret@web").unwrap_err(),
+            AddressError::Password
+        );
+        assert!(Host::typed("ftp://").is_err());
+    }
+
+    #[test]
+    fn a_visit_to_ftp_stays_one() {
+        let mut hosts = Hosts::default();
+        let ftp = What::Ftp(Encryption::Possible);
+        let address: Address = "web:21".parse().unwrap();
+        hosts.apply(Change::Used(Recent {
+            address: address.clone(),
+            what: ftp.clone(),
+            host: None,
+            at: 1,
+            seen: None,
+        }));
+        let text = serde_json::to_string(&hosts).unwrap();
+        let read: Hosts = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.recent()[0].host_again().what, ftp);
+        // Of an older RMote.
+        let old = r#"{"recent":[{"address":"web","at":1}]}"#;
+        let read: Hosts = serde_json::from_str(old).unwrap();
+        assert_eq!(read.recent()[0].what, What::Ssh);
+        assert!(!serde_json::to_string(&read).unwrap().contains("what"));
+    }
+
+    #[test]
+    fn nobody_goes_through_a_server_of_ftp() {
+        let mut hosts = Hosts::default();
+        let between = Host::typed("ftp://web").unwrap();
+        let mut far = host("far", "me@far", None);
+        far.options.network.through = Some(Through::Host(between.id));
+        hosts.apply(Change::Put(between));
+        assert!(hosts.route(&far).problem.is_some());
+        assert_eq!(hosts.find("ftp").len(), 1);
     }
 }

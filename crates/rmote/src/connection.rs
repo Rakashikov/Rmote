@@ -8,9 +8,10 @@ use std::{
 
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use rmote_core::{
-    Address, Answer, Direction, Error, FileError, Files, Health, Helper, Hold, Host, KeptSession,
-    Offer, Question, RemotePath, Route, Said, Session, Settings, Shell, ShellKind, SshOptions,
-    Start, State, Status, Transfer, Transfers, TunnelList, TunnelState, pulse::Pulse,
+    Address, Answer, Direction, Encryption, Error, FileError, Files, FtpSettings, Health, Helper,
+    Hold, Host, KeptSession, Offer, Question, RemotePath, Route, Said, Session, Settings, Shell,
+    ShellKind, SshOptions, Start, State, Status, Transfer, Transfers, TunnelList, TunnelState,
+    What, pulse::Pulse,
 };
 use rmote_terminal::Size;
 
@@ -330,13 +331,16 @@ impl Connection {
         host: &Host,
         route: Route,
         user: Option<String>,
+        ftp: Option<FtpSettings>,
         is_held: bool,
         cx: &mut Context<Self>,
     ) {
+        // Files alone and a terminal do not turn into each other.
+        let is_other_kind = self.settings.ftp.is_some() != ftp.is_some();
         let is_elsewhere = self.address != host.address;
         let is_busy = is_held || self.transfers.iter().any(|one| !one.state.is_over());
         // What waits for the other machine must not vanish, and must not go to this one.
-        if is_elsewhere && (self.works() || is_busy) {
+        if is_other_kind || is_elsewhere && (self.works() || is_busy) {
             // From now on the name belongs to another machine.
             self.host = None;
             self.rename(&self.address.host.clone(), cx);
@@ -355,7 +359,9 @@ impl Connection {
             self.settings.compression,
         );
         let compression = host.options.ssh.compression;
-        let is_same_way = before == (&host.way, host.credential, &route, compression);
+        let encrypts = |ftp: &Option<FtpSettings>| ftp.as_ref().map(|ftp| ftp.encryption);
+        let is_same_way = before == (&host.way, host.credential, &route, compression)
+            && encrypts(&self.settings.ftp) == encrypts(&ftp);
         if !is_elsewhere && is_same_way {
             return;
         }
@@ -366,6 +372,7 @@ impl Connection {
         self.settings.credential = host.credential;
         self.settings.way = host.way.clone();
         self.settings.route = route;
+        self.settings.ftp = ftp;
         self.settings.compression = compression;
         match &self.session {
             Some(session) if self.works() || is_busy => {
@@ -395,6 +402,20 @@ impl Connection {
 
     pub fn address(&self) -> &Address {
         &self.address
+    }
+
+    /// How it encrypts, if it is a server of FTP. That one has only files.
+    pub fn ftp(&self) -> Option<Encryption> {
+        self.settings.ftp.as_ref().map(|ftp| ftp.encryption)
+    }
+
+    pub fn what(&self) -> What {
+        self.ftp().map_or(What::Ssh, What::Ftp)
+    }
+
+    /// Where it is, as somebody could type it.
+    pub fn place(&self) -> String {
+        self.what().place(&self.address)
     }
 
     pub fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {

@@ -30,7 +30,8 @@ impl Workspace {
     /// The server of the tab in sight. The start page has none.
     fn server_in_sight(&self, cx: &App) -> Option<Entity<Connection>> {
         let connection = self.connection(cx)?;
-        (self.reach().has_tab).then(|| connection.clone())
+        let is_told = self.reach().has_tab && connection.read(cx).ftp().is_none();
+        is_told.then(|| connection.clone())
     }
 
     fn bar_of(

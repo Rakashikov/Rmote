@@ -15,17 +15,14 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use russh_sftp::{
-    client::{SftpSession, error::Error as SftpError},
-    protocol::{FileAttributes, OpenFlags},
-};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::{
     FileError, Files, Kind, RemotePath,
-    files::{is_there, kind, on_net},
+    files::on_net,
     safe_name,
     session::{aside, net},
+    storage::{About, Storage},
 };
 
 /// Bytes that are read at once.
@@ -116,7 +113,7 @@ impl Progress {
     pub(crate) async fn clean(&self, files: &Files) -> Result<(), FileError> {
         let all = self.left().clone();
         for left in all {
-            match clean(&files.sftp, &left).await {
+            match clean(&files.storage, &left).await {
                 // It cannot be done, now or later.
                 Ok(()) | Err(FileError::Refused(_) | FileError::Denied) => self.forget(&left),
                 Err(error) => return Err(error),
@@ -126,8 +123,8 @@ impl Progress {
     }
 }
 
-async fn clean(sftp: &SftpSession, left: &Left) -> Result<(), FileError> {
-    let gone = |done: Result<(), SftpError>| match done.map_err(FileError::from) {
+async fn clean(storage: &Storage, left: &Left) -> Result<(), FileError> {
+    let gone = |done: Result<(), FileError>| match done {
         Err(FileError::NotFound) => Ok(()),
         done => done,
     };
@@ -136,12 +133,12 @@ async fn clean(sftp: &SftpSession, left: &Left) -> Result<(), FileError> {
             delete_here(path.clone()).await;
             Ok(())
         }
-        Left::Part(path) => gone(sftp.remove_file(path.as_bytes()).await),
+        Left::Part(path) => gone(storage.remove_file(path).await),
         Left::Old { aside, place } => {
-            if is_there(sftp, place).await? {
-                gone(sftp.remove_file(aside.as_bytes()).await)
+            if storage.is_there(place).await? {
+                gone(storage.remove_file(aside).await)
             } else {
-                gone(sftp.rename(aside.as_bytes(), place.as_bytes()).await)
+                gone(storage.rename(aside, place).await)
             }
         }
     }
@@ -155,9 +152,9 @@ pub fn upload(
     clash: Clash,
     told: &Arc<Progress>,
 ) -> impl Future<Output = Result<Outcome, FileError>> + Send + use<> {
-    let (sftp, told) = (files.sftp.clone(), told.clone());
+    let (storage, told) = (files.storage.clone(), told.clone());
     let (from, to) = (from.to_owned(), to.clone());
-    on_net(async move { send(&sftp, &from, to, clash, &told).await })
+    on_net(async move { send(&storage, &from, to, clash, &told).await })
 }
 
 /// From a server into a folder here, under a name that Windows can take.
@@ -168,10 +165,10 @@ pub fn download(
     clash: Clash,
     told: &Arc<Progress>,
 ) -> impl Future<Output = Result<Outcome, FileError>> + Send + use<> {
-    let (sftp, told) = (files.sftp.clone(), told.clone());
+    let (storage, told) = (files.storage.clone(), told.clone());
     let to = folder.join(safe_name(from.name().unwrap_or_default()));
     let from = from.clone();
-    on_net(async move { fetch(&sftp, &from, to, clash, &told).await })
+    on_net(async move { fetch(&storage, &from, to, clash, &told).await })
 }
 
 /// The same under a name that somebody has made safe already.
@@ -182,12 +179,12 @@ pub(crate) fn download_to(
     clash: Clash,
     told: &Arc<Progress>,
 ) -> impl Future<Output = Result<Outcome, FileError>> + Send + use<> {
-    let (sftp, told, from) = (files.sftp.clone(), told.clone(), from.clone());
-    on_net(async move { fetch(&sftp, &from, to, clash, &told).await })
+    let (storage, told, from) = (files.storage.clone(), told.clone(), from.clone());
+    on_net(async move { fetch(&storage, &from, to, clash, &told).await })
 }
 
 async fn send(
-    sftp: &Arc<SftpSession>,
+    storage: &Arc<Storage>,
     from: &Path,
     to: RemotePath,
     clash: Clash,
@@ -198,7 +195,7 @@ async fn send(
         return Err(FileError::Io("This is a folder".to_owned()));
     }
     let mut source = tokio::fs::File::open(from).await.map_err(here)?;
-    let old = there(sftp, &to).await?;
+    let old = there(storage, &to).await?;
     if let Some((_, old)) = &old {
         let clashing = Clashing {
             old: side(old),
@@ -206,11 +203,11 @@ async fn send(
         };
         match clash {
             Clash::Ask => {
-                may_replace(kind(old))?;
+                may_replace(old.kind)?;
                 return Ok(Outcome::Clashes(clashing));
             }
             Clash::Skip => return Ok(Outcome::Skipped),
-            Clash::Replace => may_replace(kind(old))?,
+            Clash::Replace => may_replace(old.kind)?,
             Clash::KeepBoth => {}
         }
     }
@@ -222,36 +219,44 @@ async fn send(
     told.done.store(0, Ordering::Relaxed);
     told.total.store(about.len(), Ordering::Relaxed);
 
-    let part = Part::beside(sftp, &to, told);
-    let mode = old.as_ref().and_then(|old| old.permissions);
-    let attributes = FileAttributes {
-        permissions: mode.map(|mode| mode & 0o7777),
-        ..FileAttributes::empty()
-    };
+    let part = Part::beside(storage, &to, told);
+    let mode = old.as_ref().and_then(|old| old.mode);
     let sending = async {
-        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-        let path = part.path.as_bytes();
-        let opened = sftp.open_with_flags_and_attributes(path, flags, attributes.clone());
-        let mut target = opened.await?;
-        copy(&mut source, &mut target, told, here, far).await?;
-        // Only now the server has confirmed every piece.
-        target.close().await.map_err(far)?;
-        if attributes.permissions.is_some() {
+        let mut target = storage.create(&part.path, mode).await?;
+        let mut piece = vec![0; PIECE];
+        loop {
+            let size = source.read(&mut piece).await.map_err(here)?;
+            if size == 0 {
+                break;
+            }
+            target.write(&piece[..size]).await?;
+            told.done.fetch_add(size as u64, Ordering::Relaxed);
+        }
+        target.finish().await?;
+        // Not every server that says yes has everything.
+        if let Storage::Ftp(_) = **storage
+            && storage.about(&part.path).await?.size != told.done()
+        {
+            return Err(FileError::Io(
+                "The server has kept only a part of the file".to_owned(),
+            ));
+        }
+        if let Some(mode) = mode {
             // The mask of the server may have taken some away. Not everyone may set them.
-            let _ = sftp.set_metadata(path, attributes.clone()).await;
+            let _ = storage.set_mode(&part.path, mode).await;
         }
         match (clash, old.is_some()) {
-            (_, true) => replace(sftp, &part.path, &to, told).await,
+            (_, true) => replace(storage, &part.path, &to, told).await,
             (Clash::KeepBoth, _) => {
                 for number in 1.. {
-                    match place(sftp, &part.path, &numbered(&to, number)).await {
+                    match place(storage, &part.path, &numbered(&to, number)).await {
                         Err(FileError::Exists) => {}
                         done => return done,
                     }
                 }
                 Ok(())
             }
-            _ => place(sftp, &part.path, &to).await,
+            _ => place(storage, &part.path, &to).await,
         }
     };
     let done = sending.await;
@@ -269,15 +274,14 @@ async fn send(
 
 /// What has this name already, and where it really is.
 async fn there(
-    sftp: &SftpSession,
+    storage: &Storage,
     path: &RemotePath,
-) -> Result<Option<(RemotePath, FileAttributes)>, FileError> {
-    if !is_there(sftp, path).await? {
+) -> Result<Option<(RemotePath, About)>, FileError> {
+    if !storage.is_there(path).await? {
         return Ok(None);
     }
-    let about = sftp.metadata(path.as_bytes()).await?;
-    let place = sftp.canonicalize(path.as_bytes()).await?;
-    Ok(Some((RemotePath::new(place.into_bytes()), about)))
+    let about = storage.about(path).await?;
+    Ok(Some((storage.find(path).await?, about)))
 }
 
 /// Devices and the like would be gone afterwards.
@@ -291,29 +295,29 @@ pub(crate) fn may_replace(kind: Kind) -> Result<(), FileError> {
 }
 
 /// A name that is still free.
-async fn place(sftp: &SftpSession, part: &RemotePath, to: &RemotePath) -> Result<(), FileError> {
-    if is_there(sftp, to).await? {
+async fn place(storage: &Storage, part: &RemotePath, to: &RemotePath) -> Result<(), FileError> {
+    if storage.is_there(to).await? {
         return Err(FileError::Exists);
     }
-    match sftp.rename(part.as_bytes(), to.as_bytes()).await {
+    match storage.rename(part, to).await {
         Ok(()) => Ok(()),
         // Somebody was faster.
-        Err(_) if is_there(sftp, to).await? => Err(FileError::Exists),
-        Err(error) => Err(error.into()),
+        Err(_) if storage.is_there(to).await? => Err(FileError::Exists),
+        Err(error) => Err(error),
     }
 }
 
 /// A name that is taken. There is always a whole file, or one that comes back.
 async fn replace(
-    sftp: &Arc<SftpSession>,
+    storage: &Arc<Storage>,
     part: &RemotePath,
     to: &RemotePath,
     told: &Arc<Progress>,
 ) -> Result<(), FileError> {
-    if sftp.posix_rename(part.as_bytes(), to.as_bytes()).await? {
+    if storage.put_over(part, to).await? {
         return Ok(());
     }
-    let (sftp, part, place, told) = (sftp.clone(), part.clone(), to.clone(), told.clone());
+    let (storage, part, place, told) = (storage.clone(), part.clone(), to.clone(), told.clone());
     // Goes on when nobody waits any more: between the two names there is no file.
     let swapping = tokio::spawn(async move {
         let aside = temporary(&place, "old");
@@ -323,12 +327,12 @@ async fn replace(
         };
         told.left().push(left.clone());
         let swapped = async {
-            sftp.rename(place.as_bytes(), aside.as_bytes()).await?;
-            sftp.rename(part.as_bytes(), place.as_bytes()).await
+            storage.rename(&place, &aside).await?;
+            storage.rename(&part, &place).await
         };
-        let swapped = swapped.await.map_err(FileError::from);
+        let swapped = swapped.await;
         // Either the new one is there, or the old one comes back.
-        if clean(&sftp, &left).await.is_ok() {
+        if clean(&storage, &left).await.is_ok() {
             told.forget(&left);
         }
         swapped
@@ -370,18 +374,18 @@ pub(crate) fn numbered(path: &RemotePath, number: usize) -> RemotePath {
 
 /// A file on the server that has no name of its own yet.
 struct Part {
-    sftp: Arc<SftpSession>,
+    storage: Arc<Storage>,
     path: RemotePath,
     told: Arc<Progress>,
     is_needed: bool,
 }
 
 impl Part {
-    fn beside(sftp: &Arc<SftpSession>, to: &RemotePath, told: &Arc<Progress>) -> Self {
+    fn beside(storage: &Arc<Storage>, to: &RemotePath, told: &Arc<Progress>) -> Self {
         let path = temporary(to, "part");
         told.left().push(Left::Part(path.clone()));
         Self {
-            sftp: sftp.clone(),
+            storage: storage.clone(),
             path,
             told: told.clone(),
             is_needed: true,
@@ -396,10 +400,10 @@ impl Part {
     /// Without the connection it stays noted, for the next one.
     fn removal(&mut self) -> impl Future<Output = ()> + Send + use<> {
         self.is_needed = false;
-        let (sftp, told) = (self.sftp.clone(), self.told.clone());
+        let (storage, told) = (self.storage.clone(), self.told.clone());
         let left = Left::Part(self.path.clone());
         async move {
-            if clean(&sftp, &left).await.is_ok() {
+            if clean(&storage, &left).await.is_ok() {
                 told.forget(&left);
             }
         }
@@ -424,14 +428,14 @@ impl Drop for Part {
 }
 
 async fn fetch(
-    sftp: &Arc<SftpSession>,
+    storage: &Arc<Storage>,
     from: &RemotePath,
     to: PathBuf,
     clash: Clash,
     told: &Arc<Progress>,
 ) -> Result<Outcome, FileError> {
-    let about = sftp.metadata(from.as_bytes()).await?;
-    match kind(&about) {
+    let about = storage.about(from).await?;
+    match about.kind {
         Kind::File => {}
         Kind::Folder => return Err(FileError::Io("This is a folder".to_owned())),
         // Would never end.
@@ -460,16 +464,24 @@ async fn fetch(
         }
     }
     told.done.store(0, Ordering::Relaxed);
-    told.total.store(about.len(), Ordering::Relaxed);
+    told.total.store(about.size, Ordering::Relaxed);
 
-    let mut source = sftp.open(from.as_bytes()).await?;
+    let mut source = storage.read(from).await?;
     let part = LocalPart::beside(&to, told);
     let fetching = async {
         let mut options = tokio::fs::OpenOptions::new();
         let opened = options.write(true).create_new(true).open(&part.path);
         let mut target = opened.await.map_err(here)?;
-        copy(&mut source, &mut target, told, far, here).await?;
-        if told.done() < about.len() {
+        let mut piece = vec![0; PIECE];
+        loop {
+            let size = source.read(&mut piece).await?;
+            if size == 0 {
+                break;
+            }
+            target.write_all(&piece[..size]).await.map_err(here)?;
+            told.done.fetch_add(size as u64, Ordering::Relaxed);
+        }
+        if told.done() < about.size {
             return Err(FileError::Io("The file ended too early".to_owned()));
         }
         target.flush().await.map_err(here)?;
@@ -585,28 +597,10 @@ impl Drop for LocalPart {
     }
 }
 
-async fn copy(
-    from: &mut (impl AsyncRead + Unpin),
-    to: &mut (impl AsyncWrite + Unpin),
-    told: &Progress,
-    not_read: fn(io::Error) -> FileError,
-    not_written: fn(io::Error) -> FileError,
-) -> Result<(), FileError> {
-    let mut piece = vec![0; PIECE];
-    loop {
-        let size = from.read(&mut piece).await.map_err(not_read)?;
-        if size == 0 {
-            return Ok(());
-        }
-        to.write_all(&piece[..size]).await.map_err(not_written)?;
-        told.done.fetch_add(size as u64, Ordering::Relaxed);
-    }
-}
-
-fn side(about: &FileAttributes) -> Side {
+fn side(about: &About) -> Side {
     Side {
-        size: about.len(),
-        modified: about.mtime,
+        size: about.size,
+        modified: about.modified,
     }
 }
 
@@ -629,13 +623,4 @@ pub(crate) fn here(error: io::Error) -> FileError {
         _ => return FileError::Io(error.to_string()),
     };
     FileError::Io(text.to_owned())
-}
-
-/// The library packs the errors of the server into those of files.
-fn far(error: io::Error) -> FileError {
-    let inner = error.get_ref();
-    match inner.and_then(|inner| inner.downcast_ref::<SftpError>()) {
-        Some(error) => error.clone().into(),
-        None => FileError::Refused(crate::shown(error.to_string().as_bytes())),
-    }
 }

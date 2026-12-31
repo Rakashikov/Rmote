@@ -385,7 +385,7 @@ impl Sidebar {
             What::Wsl(wsl) => format!("WSL {}", wsl.system.as_deref().unwrap_or_default())
                 .trim()
                 .to_owned(),
-            _ => host.address.to_string(),
+            _ => host.place(),
         }];
         let workspace = self.workspace.upgrade();
         let rules = workspace.map(|workspace| workspace.read(cx).rules(cx).clone());
@@ -527,7 +527,7 @@ fn wish(view: &Entity<Sidebar>, label: &'static str, wish: Wish) -> PopupMenuIte
 }
 
 fn host_menu(menu: PopupMenu, view: &Entity<Sidebar>, host: &Host) -> PopupMenu {
-    let (id, address) = (host.id, host.address.to_string());
+    let (id, address) = (host.id, host.place());
     menu.item(wish(view, "Connect", Wish::Open(id)))
         .item(wish(view, "Open in New Tab", Wish::OpenAnother(id)))
         .separator()

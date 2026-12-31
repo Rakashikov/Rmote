@@ -198,7 +198,7 @@ impl Workspace {
                     })),
             );
         }
-        if reach.is_remote {
+        if reach.speaks_ssh {
             tools.push(
                 tool("show tunnels", "Tunnels", IconName::Route)
                     .tooltip("Reach a service of the server from here (Ctrl+Shift+L)")
@@ -211,6 +211,8 @@ impl Workspace {
                         this.show_statistics(None, window, cx);
                     })),
             );
+        }
+        if reach.is_remote {
             tools.push(
                 tool("reconnect", "Reconnect", IconName::RefreshCw)
                     .tooltip("End this connection and begin a new one")

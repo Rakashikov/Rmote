@@ -1,8 +1,8 @@
 //! What has to be asked on the way to a server: is this the right key, and who are you?
 
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
+    App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, StyledExt as _, WindowExt as _,
@@ -16,9 +16,11 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Answer, Policy, Question, Secret};
+use rmote_core::{Answer, Encryption, Policy, Question, Secret, SeenCertificate};
 
-use crate::{connection::Connection, controls, keeper::Keeper, popup, theme, unlock};
+use crate::{
+    connection::Connection, controls, file_panel::minute, keeper::Keeper, popup, theme, unlock,
+};
 
 /// `back` gets the keys after the answer.
 pub fn ask(
@@ -140,6 +142,101 @@ pub fn ask(
             focus.focus(window, cx);
             id
         }
+        Question::Unencrypted { did_encrypt } => {
+            let title = if *did_encrypt {
+                format!("{name} does not encrypt any more")
+            } else {
+                format!("{name} cannot encrypt")
+            };
+            let doubt = Doubt {
+                title,
+                go: "Connect anyway",
+                is_grave: *did_encrypt,
+            };
+            let said: [&'static str; 2] = if *did_encrypt {
+                [
+                    "It did before. Somebody between you and the server may have switched it off to \
+                     read your password.",
+                    "Ask whoever runs the server before you go on.",
+                ]
+            } else {
+                [
+                    "Anybody on the way could read your password and your files. In your own network \
+                     that may be fine.",
+                    "To stop this question, choose Encryption: None for this server.",
+                ]
+            };
+            let connection = asked.clone();
+            doubt.open(asked, window, cx, move |cx| {
+                body()
+                    .child(NOTHING_SENT)
+                    .child(road_with(&connection, false, cx))
+                    .child(said[0])
+                    .child(faint(said[1], cx))
+            })
+        }
+        Question::NewCertificate(seen) => {
+            let seen = seen.clone();
+            let main = cx.focus_handle();
+            let focus = main.clone();
+            let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
+                let [enter, escape, yes, no] = [(); 4].map(|()| asked.clone());
+                dialog
+                    .confirm()
+                    .width(theme::QUESTION_WIDTH)
+                    .title(format!("Is this really {name}?"))
+                    .child(
+                        body()
+                            .child(format!("The server shows a certificate. {}.", seen.why))
+                            .child(facts_of(&seen, cx))
+                            .child(key("fingerprint", "SHA-256", &seen.fingerprint, cx))
+                            .child(faint(
+                                "Compare the fingerprint with the one you got from whoever runs \
+                                 the server. RMote remembers it and warns you if it ever changes.",
+                                cx,
+                            )),
+                    )
+                    .footer(
+                        DialogFooter::new()
+                            .child(
+                                Button::new("cancel")
+                                    .label("Cancel")
+                                    .on_click(no.on_click(Answer::Cancel)),
+                            )
+                            .child(
+                                Button::new("ok")
+                                    .primary()
+                                    .track_focus(&main)
+                                    .label("Trust and connect")
+                                    .on_click(yes.on_click(Answer::Trust)),
+                            ),
+                    )
+                    .on_ok(move |_, window, cx| enter.answer(Answer::Trust, window, cx))
+                    .on_cancel(move |_, window, cx| escape.answer(Answer::Cancel, window, cx))
+            });
+            focus.focus(window, cx);
+            id
+        }
+        Question::ChangedCertificate { before, now } => {
+            let (before, now) = (before.clone(), now.clone());
+            let doubt = Doubt {
+                title: format!("The certificate of {name} has changed"),
+                go: "Replace and connect",
+                is_grave: true,
+            };
+            doubt.open(asked, window, cx, move |cx| {
+                body()
+                    .child(NOTHING_SENT)
+                    .child(key("before", "Known until now", &before, cx))
+                    .child(key("now", "Sent now", &now.fingerprint, cx))
+                    .child(facts_of(&now, cx))
+                    .child(faint(
+                        "It may have been renewed, or somebody may be in between. Ask whoever runs \
+                         the server before you replace it.",
+                        cx,
+                    ))
+            })
+        }
         Question::Password {
             user,
             is_again,
@@ -211,6 +308,106 @@ pub fn ask(
             form.open(asked, Answer::Secrets, window, cx)
         }
     }
+}
+
+const NOTHING_SENT: &str = "RMote has not sent your password.";
+
+/// A question where the safe way is not to go on. That one has Enter and Escape, and the other one
+/// needs a click on purpose.
+struct Doubt {
+    title: String,
+    /// On the button that goes on.
+    go: &'static str,
+    is_grave: bool,
+}
+
+impl Doubt {
+    fn open(
+        self,
+        asked: Asked,
+        window: &mut Window,
+        cx: &mut App,
+        body: impl Fn(&App) -> Div + 'static,
+    ) -> DialogId {
+        let main = cx.focus_handle();
+        let focus = main.clone();
+        let Self {
+            title,
+            go,
+            is_grave,
+        } = self;
+        let id = window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let [enter, escape, refuse, trust] = [(); 4].map(|()| asked.clone());
+            dialog
+                .confirm()
+                .width(theme::QUESTION_WIDTH)
+                .title(title.clone())
+                .child(body(cx))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("go on")
+                                .outline()
+                                .when(is_grave, |button| button.danger().outline())
+                                .label(go)
+                                .on_click(trust.on_click(Answer::Trust)),
+                        )
+                        .child(
+                            Button::new("refuse")
+                                .primary()
+                                .track_focus(&main)
+                                .label("Do not connect")
+                                .on_click(refuse.on_click(Answer::Cancel)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| enter.answer(Answer::Cancel, window, cx))
+                .on_cancel(move |_, window, cx| escape.answer(Answer::Cancel, window, cx))
+        });
+        focus.focus(window, cx);
+        id
+    }
+}
+
+/// Whose certificate it is, and for how long.
+fn facts_of(seen: &SeenCertificate, cx: &App) -> impl IntoElement + use<> {
+    let name = |name: &str| {
+        if name.is_empty() {
+            "Nobody it could name".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+    let by = if seen.is_own {
+        format!("{}, by itself", name(&seen.by))
+    } else {
+        name(&seen.by)
+    };
+    let until = seen.until.and_then(|until| u64::try_from(until).ok());
+    let rows = [
+        ("Issued to", Some(name(&seen.to))),
+        ("Issued by", Some(by)),
+        ("Valid until", until.map(minute)),
+    ];
+    let colors = cx.theme();
+    v_flex()
+        .id("certificate")
+        .test_support()
+        .gap_1()
+        .children(rows.into_iter().filter_map(|(label, value)| {
+            let value = value?;
+            Some(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(theme::FACT_LABEL)
+                            .text_color(colors.muted_foreground)
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(value)),
+            )
+        }))
 }
 
 const SIGN_IN: (&str, &str) = ("Sign in", "Cancel");
@@ -312,8 +509,14 @@ fn who(
     id
 }
 
-/// From here to the server, by an encrypted line.
+/// From here to the server, by an encrypted line, or by one that is not.
 fn road(asked: &Asked, cx: &App) -> impl IntoElement + use<> {
+    let connection = asked.connection.read(cx);
+    let is_secret = connection.ftp() != Some(Encryption::None);
+    road_with(asked, is_secret, cx)
+}
+
+fn road_with(asked: &Asked, is_secret: bool, cx: &App) -> impl IntoElement + use<> {
     let colors = cx.theme();
     let connection = asked.connection.read(cx);
     // A server on the way asks for itself.
@@ -330,7 +533,11 @@ fn road(asked: &Asked, cx: &App) -> impl IntoElement + use<> {
             .child(Icon::new(IconName::Monitor))
             .child("This PC")
             .child(line())
-            .child(Icon::new(IconName::Lock).text_color(colors.success))
+            .child(if is_secret {
+                Icon::new(IconName::Lock).text_color(colors.success)
+            } else {
+                Icon::new(IconName::LockOpen).text_color(colors.warning)
+            })
             .child(line())
             .child(Icon::new(IconName::Server))
             .child(div().text_color(colors.foreground).child(there)),
@@ -574,6 +781,10 @@ fn key(id: &'static str, label: &str, fingerprint: &str, cx: &App) -> impl IntoE
 
 /// `SHA256:`, and the rest in groups of four, which can be read out on the phone.
 fn groups(line: &str) -> (String, Vec<String>) {
+    // That of a certificate stands in groups already.
+    if line.matches(':').count() > 1 {
+        return (String::new(), line.split(':').map(str::to_owned).collect());
+    }
     let (kind, print) = line
         .rsplit_once(':')
         .map_or(("", line), |(kind, print)| (kind, print));
@@ -591,6 +802,8 @@ mod tests {
         let (kind, print) = groups("SHA256:AbCdEfGhIj");
         assert_eq!(kind, "SHA256");
         assert_eq!(print, ["AbCd", "EfGh", "Ij"]);
+        let pairs = ["4F", "9A", "1C"].map(str::to_owned).to_vec();
+        assert_eq!(groups("4F:9A:1C"), (String::new(), pairs));
         assert_eq!(groups("abc"), (String::new(), vec!["abc".to_owned()]));
     }
 }

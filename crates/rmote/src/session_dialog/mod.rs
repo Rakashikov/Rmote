@@ -30,7 +30,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rmote_core::{Address, Host, ProxyKind, Through, Way, What};
+use rmote_core::{Address, Encryption, Host, ProxyKind, Through, Way, What, Wsl};
 
 use crate::{
     controls::{self, Segment},
@@ -45,11 +45,12 @@ use who::Fresh;
 pub(crate) enum Kind {
     Ssh,
     Sftp,
+    Ftp,
     Wsl,
 }
 
 impl Kind {
-    const ALL: [(Self, IconName, &str, &str); 3] = [
+    const ALL: [(Self, IconName, &str, &str); 4] = [
         (
             Self::Ssh,
             IconName::SquareTerminal,
@@ -58,12 +59,27 @@ impl Kind {
         ),
         (Self::Sftp, IconName::FolderOpen, "SFTP", "Only files"),
         (
+            Self::Ftp,
+            IconName::Globe,
+            "FTP",
+            "Files, for hosting and old servers",
+        ),
+        (
             Self::Wsl,
             IconName::Monitor,
             "WSL",
             "Linux on this computer",
         ),
     ];
+
+    fn of(host: &Host) -> Self {
+        match host.what {
+            What::Ssh => Self::Ssh,
+            What::Sftp => Self::Sftp,
+            What::Ftp(_) => Self::Ftp,
+            What::Wsl(_) => Self::Wsl,
+        }
+    }
 
     fn parts(self) -> &'static [Part] {
         match self {
@@ -73,7 +89,7 @@ impl Kind {
                 Part::Network,
                 Part::Bookmark,
             ],
-            Self::Sftp => &[Part::Connection, Part::Network, Part::Bookmark],
+            Self::Sftp | Self::Ftp => &[Part::Connection, Part::Network, Part::Bookmark],
             Self::Wsl => &[Part::Connection, Part::Terminal, Part::Bookmark],
         }
     }
@@ -190,6 +206,8 @@ pub struct SessionForm {
     fresh: Option<Fresh>,
     /// `None` when there is no proxy.
     proxy: Option<ProxyKind>,
+    /// Only for FTP.
+    encryption: Encryption,
     /// What is ticked or chosen. The texts in it are old.
     draft: Host,
     /// Colours and letters that are not those of the settings.
@@ -203,14 +221,14 @@ pub struct SessionForm {
     _subscriptions: Vec<Subscription>,
 }
 
-/// `address` is already known when somebody has been there.
-pub fn add(
-    address: Option<Address>,
-    workspace: &Entity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open(None, address, workspace.clone(), window, cx);
+/// `known` is there already when somebody has been there. Later, because whoever asks for it is often
+/// the workspace itself, which cannot be read then.
+pub fn add(known: Option<Host>, workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let workspace = workspace.clone();
+    window.defer(cx, move |window, cx| {
+        let kind = known.as_ref().map_or(Kind::Ssh, Kind::of);
+        show(None, known, kind, &workspace, window, cx);
+    });
 }
 
 /// Something of this kind, without an address yet.
@@ -222,26 +240,16 @@ pub(crate) fn add_as(kind: Kind, workspace: &Entity<Workspace>, window: &mut Win
 }
 
 pub fn edit(host: Host, workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
-    let address = host.is_server().then(|| host.address.clone());
-    open(Some(host), address, workspace.clone(), window, cx);
-}
-
-/// Later, because whoever asks for it is often the workspace itself, which cannot be read then.
-fn open(
-    before: Option<Host>,
-    address: Option<Address>,
-    workspace: Entity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+    let workspace = workspace.clone();
     window.defer(cx, move |window, cx| {
-        show(before, address, Kind::Ssh, &workspace, window, cx)
+        let kind = Kind::of(&host);
+        show(Some(host), None, kind, &workspace, window, cx);
     });
 }
 
 fn show(
     before: Option<Host>,
-    address: Option<Address>,
+    known: Option<Host>,
     kind: Kind,
     workspace: &Entity<Workspace>,
     window: &mut Window,
@@ -249,9 +257,9 @@ fn show(
 ) {
     let is_new = before.is_none();
     let form = cx.new(|cx| {
-        let mut form = SessionForm::new(before, address, workspace, window, cx);
+        let mut form = SessionForm::new(before, known, workspace, window, cx);
         if is_new {
-            form.become_a(kind);
+            form.become_a(kind, window, cx);
         }
         form
     });
@@ -323,7 +331,7 @@ fn show(
 impl SessionForm {
     fn new(
         before: Option<Host>,
-        address: Option<Address>,
+        known: Option<Host>,
         workspace: &Entity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -333,16 +341,22 @@ impl SessionForm {
             host: String::new(),
             port: 22,
         };
-        let draft = before.clone().unwrap_or_else(|| {
-            let address = address.clone().unwrap_or_else(|| empty.clone());
-            Host::new(String::new(), address)
-        });
-        let (kind, wsl) = match &draft.what {
-            What::Ssh => (Kind::Ssh, None),
-            What::Sftp => (Kind::Sftp, None),
-            What::Wsl(wsl) => (Kind::Wsl, Some(wsl.clone())),
+        let draft = before.clone().or(known.map(|known| Host {
+            name: String::new(),
+            ..known
+        }));
+        let address = draft.as_ref().filter(|host| host.is_server());
+        let address = address.map(|host| host.address.clone());
+        let draft = draft.unwrap_or_else(|| Host::new(String::new(), empty.clone()));
+        let encryption = match draft.what {
+            What::Ftp(encryption) => encryption,
+            _ => Encryption::default(),
         };
-        let wsl = wsl.unwrap_or_default();
+        let kind = Kind::of(&draft);
+        let wsl = match &draft.what {
+            What::Wsl(wsl) => wsl.clone(),
+            _ => Wsl::default(),
+        };
         let (choice, key) = match &draft.way {
             Way::Any => (Choice::Any, String::new()),
             Way::Key(file) => (Choice::Key, file.display().to_string()),
@@ -458,6 +472,7 @@ impl SessionForm {
             credential: draft.credential,
             fresh: None,
             proxy: proxy.map(|proxy| proxy.kind),
+            encryption,
             draft,
             has_own_look,
             shows_old,
@@ -469,8 +484,32 @@ impl SessionForm {
         }
     }
 
-    fn become_a(&mut self, kind: Kind) {
-        self.kind = kind;
+    /// The port as long as nobody says another one.
+    fn usual_port(&self) -> u16 {
+        match self.kind {
+            Kind::Ftp => self.encryption.port(),
+            Kind::Ssh | Kind::Sftp | Kind::Wsl => 22,
+        }
+    }
+
+    /// Does something that may change the usual port. One of somebody's own stays.
+    fn with_port(
+        &mut self,
+        change: impl FnOnce(&mut Self),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = Self::text(&self.fields.port, cx);
+        let is_usual = text.is_empty() || text == self.usual_port().to_string();
+        change(self);
+        if is_usual {
+            Self::write(&self.fields.port, self.usual_port().to_string(), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn become_a(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_port(|this| this.kind = kind, window, cx);
         if !kind.parts().contains(&self.part) {
             self.part = kind.parts()[0];
         }
@@ -677,8 +716,8 @@ impl SessionForm {
         let kinds = Kind::ALL.map(|(kind, icon, label, hint)| {
             popup::choice(label, icon, label, hint, cx)
                 .when(self.kind == kind, |button| controls::lit(button, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.become_a(kind);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.become_a(kind, window, cx);
                     this.wrong = None;
                     cx.notify();
                 }))
@@ -705,13 +744,64 @@ impl SessionForm {
         part.child(
             Self::row()
                 .child(host.child(Self::small(
-                    "An address or a name. user@server:port works too",
+                    if self.kind == Kind::Ftp {
+                        "An address or a name. ftp://user@server works too"
+                    } else {
+                        "An address or a name. user@server:port works too"
+                    },
                     cx,
                 )))
                 .child(port.flex_none().w(theme::PORT_WIDTH)),
         )
         .child(self.render_who(cx))
+        .when(self.kind == Kind::Ftp, |part| {
+            part.child(self.render_encryption(cx))
+        })
         .child(self.render_road(cx))
+    }
+
+    fn render_encryption(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let choices = [
+            (Encryption::Possible, "When possible"),
+            (Encryption::Implicit, "From the start"),
+            (Encryption::None, "None"),
+        ];
+        let form = cx.entity();
+        let choices = choices.into_iter().map(|(one, label)| {
+            let form = form.clone();
+            Segment::new(label, one == self.encryption, move |window, cx| {
+                form.update(cx, |form, cx| {
+                    form.with_port(|form| form.encryption = one, window, cx);
+                    form.wrong = None;
+                });
+            })
+        });
+        let said = match self.encryption {
+            Encryption::Possible => {
+                "RMote encrypts everything if the server can. If it cannot, RMote asks before it \
+                 sends your password"
+            }
+            Encryption::Implicit => {
+                "Encrypted from the first byte, usually on port 990. Few servers need it"
+            }
+            Encryption::None => {
+                "Anybody on the way can read your password and files. Use it only in your own \
+                 network"
+            }
+        };
+        let said = Self::small(said, cx);
+        v_flex()
+            .gap_1()
+            .child(Self::faint("Encryption", cx))
+            .child(controls::segments("encryption", choices).wide())
+            .child(if self.encryption == Encryption::None {
+                said.id("open to everybody")
+                    .test_support()
+                    .text_color(cx.theme().warning)
+                    .into_any_element()
+            } else {
+                said.into_any_element()
+            })
     }
 
     fn render_parts(&self, cx: &Context<Self>) -> impl IntoElement + use<> {

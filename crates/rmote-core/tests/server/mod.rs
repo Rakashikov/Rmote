@@ -5,6 +5,7 @@
     reason = "every test uses a part of it, and a failed setup must fail the test"
 )]
 
+pub mod ftp;
 pub mod sftp;
 pub mod tmux;
 

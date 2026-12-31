@@ -65,6 +65,7 @@ fn connect(server: &Server) -> Talk {
         credential: None,
         route: Route::default(),
         compression: false,
+        ftp: None,
     };
     let address = Address {
         user: Some("me".to_owned()),

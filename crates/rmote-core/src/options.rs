@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, Color, TunnelList, Way};
+use crate::{Address, Color, Encryption, TunnelList, Way};
 
 pub(crate) fn is_usual<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
@@ -18,7 +18,25 @@ pub enum What {
     Ssh,
     /// Only the files.
     Sftp,
+    /// Only the files, from a server that does not speak SSH.
+    Ftp(Encryption),
     Wsl(Wsl),
+}
+
+impl What {
+    /// Where it is, as somebody could type it.
+    pub fn place(&self, address: &Address) -> String {
+        match self {
+            Self::Ftp(encryption) => {
+                let kind = match encryption {
+                    Encryption::Implicit => "ftps",
+                    Encryption::Possible | Encryption::None => "ftp",
+                };
+                format!("{kind}://{}", address.written(encryption.port()))
+            }
+            Self::Ssh | Self::Sftp | Self::Wsl(_) => address.to_string(),
+        }
+    }
 }
 
 /// A system of Linux on this computer. Its name stands in the address of the host.

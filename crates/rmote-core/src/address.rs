@@ -52,6 +52,30 @@ impl Address {
             .clone()
             .unwrap_or_else(|| env::var("USERNAME").unwrap_or_default().to_lowercase())
     }
+
+    /// `usual` is the port when there is none.
+    pub(crate) fn read(text: &str, usual: u16) -> Result<Self, AddressError> {
+        let (user, place) = match text.rsplit_once('@') {
+            Some((user, place)) => (Some(read_user(user)?), place),
+            None => (None, text),
+        };
+        let (host, port) = read_place(place, usual)?;
+        Ok(Self { user, host, port })
+    }
+
+    /// Without the port when it is this one.
+    pub(crate) fn written(&self, usual: u16) -> String {
+        let Self { user, host, port } = self;
+        let user = user.as_ref().map(|user| format!("{user}@"));
+        let place = if *port == usual {
+            host.clone()
+        } else if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        user.unwrap_or_default() + &place
+    }
 }
 
 impl FromStr for Address {
@@ -65,12 +89,7 @@ impl FromStr for Address {
         let text = text
             .strip_prefix("ssh://")
             .map_or(text, |rest| rest.strip_suffix('/').unwrap_or(rest));
-        let (user, place) = match text.rsplit_once('@') {
-            Some((user, place)) => (Some(read_user(user)?), place),
-            None => (None, text),
-        };
-        let (host, port) = read_place(place)?;
-        Ok(Self { user, host, port })
+        Self::read(text, PORT)
     }
 }
 
@@ -116,7 +135,7 @@ fn read_user(user: &str) -> Result<String, AddressError> {
     Ok(user.to_owned())
 }
 
-fn read_place(place: &str) -> Result<(String, u16), AddressError> {
+fn read_place(place: &str, usual: u16) -> Result<(String, u16), AddressError> {
     if place.is_empty() {
         return Err(AddressError::NoHost);
     }
@@ -124,15 +143,15 @@ fn read_place(place: &str) -> Result<(String, u16), AddressError> {
         let (host, port) = rest.split_once(']').ok_or(AddressError::Host)?;
         let port = match port.strip_prefix(':') {
             Some(port) => read_port(port)?,
-            None if port.is_empty() => PORT,
+            None if port.is_empty() => usual,
             None => return Err(AddressError::Host),
         };
         return Ok((read_long(host)?, port));
     }
     match place.split_once(':') {
-        Some((_, rest)) if rest.contains(':') => Ok((read_long(place)?, PORT)),
+        Some((_, rest)) if rest.contains(':') => Ok((read_long(place)?, usual)),
         Some((host, port)) => Ok((read_name(host)?, read_port(port)?)),
-        None => Ok((read_name(place)?, PORT)),
+        None => Ok((read_name(place)?, usual)),
     }
 }
 
@@ -163,17 +182,7 @@ fn read_port(port: &str) -> Result<u16, AddressError> {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(user) = &self.user {
-            write!(f, "{user}@")?;
-        }
-        let Self { host, port, .. } = self;
-        if *port == PORT {
-            write!(f, "{host}")
-        } else if host.contains(':') {
-            write!(f, "[{host}]:{port}")
-        } else {
-            write!(f, "{host}:{port}")
-        }
+        f.write_str(&self.written(PORT))
     }
 }
 

@@ -28,8 +28,9 @@ use tokio::{
 };
 
 use crate::{
-    Address, Credential, Entry, Error, FileError, Files, Hold, Hop, KeptSession, Known, KnownHosts,
-    Offer, Proxy, Route, Said, Secret, Shell, TERM, Vault, Way, With,
+    Address, Credential, Entry, Error, FileError, Files, FtpSettings, Hold, Hop, KeptSession,
+    Known, KnownHosts, Offer, Proxy, Route, Said, Secret, SeenCertificate, Shell, TERM, Vault, Way,
+    With,
     completion::{self, Helper},
     file_work, files,
     health::{self, Health},
@@ -63,6 +64,8 @@ pub struct Settings {
     pub credential: Option<u64>,
     pub route: Route,
     pub compression: bool,
+    /// Speaks FTP instead of SSH.
+    pub ftp: Option<FtpSettings>,
 }
 
 /// Who keeps the keys that are unlocked already.
@@ -113,6 +116,7 @@ impl Settings {
             credential: None,
             route: Route::default(),
             compression: false,
+            ftp: None,
         })
     }
 }
@@ -180,6 +184,17 @@ pub enum Question {
         is_again: bool,
         was_kept: bool,
     },
+    /// Everybody on the way can read the password and the files.
+    Unencrypted {
+        /// It could do better before.
+        did_encrypt: bool,
+    },
+    NewCertificate(SeenCertificate),
+    ChangedCertificate {
+        /// The fingerprint until now.
+        before: String,
+        now: SeenCertificate,
+    },
     /// In the words of the server, without signs that could play tricks.
     Server {
         name: String,
@@ -206,7 +221,11 @@ impl Question {
                     names.clear();
                     kept.clear();
                 }
-                Self::NewKey { .. } | Self::ChangedKey { .. } => {}
+                Self::NewKey { .. }
+                | Self::ChangedKey { .. }
+                | Self::Unencrypted { .. }
+                | Self::NewCertificate(_)
+                | Self::ChangedCertificate { .. } => {}
             }
             question
         };
@@ -235,7 +254,7 @@ pub enum Answer {
 const SAID: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(3);
 
-enum Order {
+pub(crate) enum Order {
     Answer(Answer),
     Reconnect,
     Close,
@@ -329,6 +348,7 @@ impl Session {
                     offering,
                     wanted: wanted.clone(),
                     settings,
+                    goes_open: false,
                     orders: ordered,
                     told,
                     transfers: transfers.shared(),
@@ -515,7 +535,7 @@ pub(crate) struct Me {
     pub(crate) last: Option<String>,
     pub(crate) credential: Option<Credential>,
     /// Given when the server had already hung up. The next connection uses it.
-    late: Option<(Question, Answer)>,
+    pub(crate) late: Option<(Question, Answer)>,
     /// The last answer, until the server has said something to it.
     pub(crate) given: Option<(Question, Answer)>,
     /// How many keys earlier connections have tried. A server takes only a few in each.
@@ -555,10 +575,10 @@ struct Passage {
 }
 
 /// The proxy, and its password as long as one attempt goes on.
-struct Gate {
-    proxy: Proxy,
+pub(crate) struct Gate {
+    pub(crate) proxy: Proxy,
     me: Me,
-    secret: Option<Secret>,
+    pub(crate) secret: Option<Secret>,
 }
 
 pub(crate) struct Worker {
@@ -568,14 +588,16 @@ pub(crate) struct Worker {
     by: Option<String>,
     /// The nearest first.
     hops: Vec<Passage>,
-    gate: Option<Gate>,
+    pub(crate) gate: Option<Gate>,
+    /// The user has allowed FTP without encryption, for as long as this session lives.
+    pub(crate) goes_open: bool,
     pub(crate) settings: Settings,
     /// Counts from the next attempt on.
     wanted: Arc<Mutex<Settings>>,
     offering: Sender<Offer>,
-    orders: mpsc::UnboundedReceiver<Order>,
+    pub(crate) orders: mpsc::UnboundedReceiver<Order>,
     told: Sender<Status>,
-    transfers: Arc<transfers::Shared>,
+    pub(crate) transfers: Arc<transfers::Shared>,
     tunnels: Arc<tunnels::Shared>,
 }
 
@@ -585,16 +607,30 @@ impl Worker {
         let mut has_worked = false;
         let mut losses = 0;
         loop {
-            let stop = match self.sign_on().await {
-                Ok((server, lost)) => {
-                    has_worked = true;
-                    losses = 0;
-                    let stop = self.work(server, lost).await;
-                    self.transfers.has_line(None);
-                    self.tunnels.has_line(None);
-                    stop
+            let stop = if self.settings.ftp.is_some() {
+                match self.sign_on_ftp().await {
+                    Ok(ftp) => {
+                        has_worked = true;
+                        losses = 0;
+                        let stop = self.work_ftp(&ftp).await;
+                        self.transfers.has_line(None);
+                        ftp.close();
+                        stop
+                    }
+                    Err(stop) => stop,
                 }
-                Err(stop) => stop,
+            } else {
+                match self.sign_on().await {
+                    Ok((server, lost)) => {
+                        has_worked = true;
+                        losses = 0;
+                        let stop = self.work(server, lost).await;
+                        self.transfers.has_line(None);
+                        self.tunnels.has_line(None);
+                        stop
+                    }
+                    Err(stop) => stop,
+                }
             };
             if !matches!(stop, Stop::Again) {
                 for me in self.everybody() {
@@ -704,7 +740,7 @@ impl Worker {
         }
     }
 
-    async fn ask(&mut self, question: &Question) -> Result<Answer, Stop> {
+    pub(crate) async fn ask(&mut self, question: &Question) -> Result<Answer, Stop> {
         self.tell(Status::Asks {
             question: question.clone(),
             by: self.by.clone(),
@@ -761,7 +797,11 @@ impl Worker {
     }
 
     /// Whoever wants only one of them gets only that.
-    async fn choose_way(&mut self, mut way: Way, credential: Option<u64>) -> Result<(), Stop> {
+    pub(crate) async fn choose_way(
+        &mut self,
+        mut way: Way,
+        credential: Option<u64>,
+    ) -> Result<(), Stop> {
         self.me.credential = match credential {
             // Looked up every time: the user may have changed it.
             Some(id) => {
@@ -800,7 +840,7 @@ impl Worker {
     }
 
     /// Takes over what the user has changed since the last attempt.
-    fn look_at_wishes(&mut self) {
+    pub(crate) fn look_at_wishes(&mut self) {
         let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
         self.settings.clone_from(&wanted);
         drop(wanted);
@@ -1014,7 +1054,7 @@ impl Worker {
     }
 
     /// Through the proxy. It may want a password of its own.
-    async fn pass(
+    pub(crate) async fn pass(
         &mut self,
         mut gate: Gate,
         host: &str,
@@ -1138,7 +1178,8 @@ impl Worker {
 
     async fn work(&mut self, server: Server, mut lost: oneshot::Receiver<Loss>) -> Stop {
         let server = Arc::new(server);
-        self.transfers.has_line(Some(server.clone()));
+        self.transfers
+            .has_line(Some(transfers::Line::Ssh(Arc::downgrade(&server))));
         self.tunnels.has_line(Some(server.clone()));
         self.tell(Status::Works { answers_in: None });
         let (timed, mut times) = mpsc::unbounded_channel();
@@ -1297,7 +1338,7 @@ fn preferred(known: &[Algorithm]) -> Preferred {
     }
 }
 
-fn words(error: &russh::Error, host: &str, port: u16) -> String {
+pub(crate) fn words(error: &russh::Error, host: &str, port: u16) -> String {
     match error {
         russh::Error::IO(error) => match error.kind() {
             io::ErrorKind::ConnectionRefused => {

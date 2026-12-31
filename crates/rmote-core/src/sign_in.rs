@@ -55,7 +55,7 @@ impl Worker {
                 return Err(self.no_key("There is no key"));
             }
         }
-        let user = self.who(server).await?;
+        let user = self.who(Some(server)).await?;
         self.me.user.clone_from(&user);
         let asked = server.authenticate_none(&user);
         let asked = self.unless_closed(asked).await?;
@@ -91,7 +91,7 @@ impl Worker {
                 has_prompts = was_asked;
                 result
             } else if may_ask && accepted.contains(&MethodKind::Password) {
-                let password = self.password(server, answers + passwords > 0).await?;
+                let password = self.password(Some(server), answers + passwords > 0).await?;
                 passwords += 1;
                 let trying = server.authenticate_password(&user, password.text());
                 let tried = self.unless_closed(trying).await?;
@@ -136,7 +136,7 @@ impl Worker {
     }
 
     /// Asks only when neither the server in the list nor a credential tells it.
-    async fn who(&mut self, server: &Server) -> Result<String, Stop> {
+    pub(crate) async fn who(&mut self, server: Option<&Server>) -> Result<String, Stop> {
         let known = self.me.credential.as_ref().map(|one| one.user.clone());
         let known = known
             .or(self.me.address.user.clone())
@@ -169,7 +169,7 @@ impl Worker {
                 names: names.clone(),
                 kept: kept.clone(),
             };
-            let Answer::User(user) = self.ask_beside(Some(server), question).await? else {
+            let Answer::User(user) = self.ask_beside(server, question).await? else {
                 return Err(Stop::Closed);
             };
             self.me.given = None;
@@ -214,7 +214,11 @@ impl Worker {
     }
 
     /// Asks only when nobody has told it before.
-    async fn password(&mut self, server: &Server, is_again: bool) -> Result<Secret, Stop> {
+    pub(crate) async fn password(
+        &mut self,
+        server: Option<&Server>,
+        is_again: bool,
+    ) -> Result<Secret, Stop> {
         let entry = match &self.me.credential {
             Some(one) if one.with == With::Password => Entry::Credential(one.id),
             _ => Entry::password_of(&self.me.user, &self.me.address),
@@ -226,7 +230,7 @@ impl Worker {
             was_kept,
             is_free: self.me.typed.is_some(),
         };
-        self.secret(Some(server), &entry, question).await
+        self.secret(server, &entry, question).await
     }
 
     pub(crate) async fn secret(
@@ -498,7 +502,7 @@ impl Worker {
                 // The usual password in other clothes, so the one in the vault fits.
                 let is_again = is_again || had_password;
                 (was_asked, had_password) = (true, true);
-                vec![self.password(server, is_again).await?]
+                vec![self.password(Some(server), is_again).await?]
             } else {
                 (was_asked, had_password) = (true, false);
                 let question = Question::Server {
