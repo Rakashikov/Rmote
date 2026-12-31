@@ -564,12 +564,21 @@ async fn delete_folder(storage: &Arc<Storage>, folder: RemotePath) -> Result<(),
             let path = folder.join(&item.name);
             match item.kind {
                 Kind::Folder if !links.contains(&item.name) => folders.push((path, false)),
-                _ => files.push(path),
+                kind => files.push((path, kind)),
             }
         }
-        let removals = files.into_iter().map(|path| {
+        let removals = files.into_iter().map(|(path, kind)| {
             let storage = storage.clone();
-            async move { storage.remove_file(&path).await }
+            async move {
+                match storage.remove_file(&path).await {
+                    // Perhaps it was only a line that nobody understands. If something is
+                    // there after all, its folder cannot be removed, and that is told.
+                    Err(FileError::NotFound | FileError::Refused(_)) if kind == Kind::Other => {
+                        Ok(())
+                    }
+                    removed => removed,
+                }
+            }
         });
         at_once(removals).await?;
     }

@@ -217,6 +217,7 @@ fn password(is_again: bool) -> Question {
         is_again,
         was_kept: false,
         is_free: false,
+        said: None,
     }
 }
 
@@ -811,6 +812,7 @@ fn a_remembered_password_that_is_wrong_is_sent_once() {
             is_again: false,
             was_kept: true,
             is_free: false,
+            said: None,
         };
         assert_eq!(talk.question(), was_kept);
         assert_eq!(count(&server, "password"), before + 1);
@@ -1007,6 +1009,7 @@ fn only_the_name_is_asked_for_when_its_password_is_known() {
         is_again: false,
         was_kept: false,
         is_free: true,
+        said: None,
     };
     assert_eq!(talk.question(), question);
     // Whoever begins anew may be somebody else, or the same.

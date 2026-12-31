@@ -198,6 +198,7 @@ fn wants_password(user: &str, is_again: bool) -> Question {
         is_again,
         was_kept: false,
         is_free: false,
+        said: None,
     }
 }
 

@@ -95,6 +95,10 @@ pub struct Rules {
     pub knows_sizes: bool,
     /// Everything that is asked about a file fails for now.
     pub is_moody: bool,
+    /// `LIST -a` looks for a file with that name, and finds none.
+    pub knows_no_dash: bool,
+    /// A line in every list that means nothing.
+    pub murmurs: &'static str,
 }
 
 impl Default for Rules {
@@ -122,6 +126,8 @@ impl Default for Rules {
             tells_links: false,
             knows_sizes: true,
             is_moody: false,
+            knows_no_dash: false,
+            murmurs: "",
         }
     }
 }
@@ -416,7 +422,8 @@ impl Talk<'_> {
                     return Ok(true);
                 }
                 let is_guest = self.from == b"anonymous" && what.contains(&b'@');
-                self.is_in = is_guest || (self.from == b"me" && what == rules.password.as_bytes());
+                self.is_in = is_guest
+                    || (matches!(&*self.from, b"me" | b"ftp") && what == rules.password.as_bytes());
                 self.say(if self.is_in {
                     "230-Hello\r\n 530 is no answer here\r\n230 Login successful."
                 } else {
@@ -505,8 +512,11 @@ impl Talk<'_> {
                 if rules.speech == Speech::Dos {
                     text.clear();
                 }
-                for name in names(&tree, &self.at) {
-                    text.extend(listed(&tree, &self.at, &name, rules.speech));
+                if !(rules.knows_no_dash && what == b"-a") {
+                    for name in names(&tree, &self.at) {
+                        text.extend(listed(&tree, &self.at, &name, rules.speech));
+                    }
+                    text.extend_from_slice(rules.murmurs.as_bytes());
                 }
                 return self.send(
                     &text,

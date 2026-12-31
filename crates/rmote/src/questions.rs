@@ -227,7 +227,18 @@ pub fn ask(
             doubt.open(asked, window, cx, move |cx| {
                 body()
                     .child(NOTHING_SENT)
-                    .child(key("before", "Known until now", &before, cx))
+                    .child(match &before {
+                        Some(before) => {
+                            key("before", "Known until now", before, cx).into_any_element()
+                        }
+                        None => div()
+                            .id("trusted before")
+                            .test_support()
+                            .child(
+                                "Until now Windows trusted its certificate, and now it does not.",
+                            )
+                            .into_any_element(),
+                    })
                     .child(key("now", "Sent now", &now.fingerprint, cx))
                     .child(facts_of(&now, cx))
                     .child(faint(
@@ -242,6 +253,7 @@ pub fn ask(
             is_again,
             was_kept,
             is_free,
+            said,
         } => {
             let policy = keeper.read(cx).rules().policy;
             let form = Form {
@@ -254,7 +266,10 @@ pub fn ask(
                 }),
                 text: SharedString::default(),
                 fields: vec![("password".into(), "Password".into(), false)],
-                complaint: complaint(*is_again, *was_kept),
+                complaint: complaint(*is_again, *was_kept).map(|complaint| match said {
+                    Some(said) => format!("{complaint} The server says: {said}").into(),
+                    None => complaint,
+                }),
                 labels: SIGN_IN,
                 no: Answer::Cancel,
                 keeper: None,
@@ -588,11 +603,11 @@ fn write(field: &Entity<InputState>, name: &SharedString, window: &mut Window, c
     });
 }
 
-fn complaint(is_again: bool, was_kept: bool) -> Option<&'static str> {
+fn complaint(is_again: bool, was_kept: bool) -> Option<SharedString> {
     if was_kept {
-        Some("The saved one was not right.")
+        Some("The saved one was not right.".into())
     } else {
-        is_again.then_some("That was not right. Try again.")
+        is_again.then(|| "That was not right. Try again.".into())
     }
 }
 
@@ -626,7 +641,7 @@ struct Form {
     text: SharedString,
     /// Its id, what stands above it, and whether everybody may see what is typed.
     fields: Vec<(SharedString, SharedString, bool)>,
-    complaint: Option<&'static str>,
+    complaint: Option<SharedString>,
     /// On the buttons that go on, and that do not.
     labels: (&'static str, &'static str),
     /// What it means not to go on.
@@ -698,7 +713,7 @@ impl Form {
                                 .map(|hint| faint(hint, cx)),
                         )
                         .children(forgotten)
-                        .when_some(complaint, |body, complaint| {
+                        .when_some(complaint.clone(), |body, complaint| {
                             body.child(
                                 div()
                                     .id("not right")

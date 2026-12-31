@@ -236,6 +236,7 @@ fn password(is_again: bool) -> Question {
         is_again,
         was_kept: false,
         is_free: false,
+        said: is_again.then(|| "Login incorrect.".to_owned()),
     }
 }
 
@@ -317,8 +318,8 @@ fn a_changed_certificate_is_told_apart() {
     let Question::ChangedCertificate { before, now } = talk.question() else {
         panic!("{:#?}", talk.seen)
     };
-    assert_eq!(before, first.fingerprint);
-    assert_ne!(now.fingerprint, before);
+    assert_ne!(now.fingerprint, first.fingerprint);
+    assert_eq!(before, Some(first.fingerprint));
     assert_eq!(server.has_heard("PASS"), 0);
 }
 
@@ -752,8 +753,11 @@ fn files_come_only_from_the_same_server() {
 fn a_name_is_never_a_second_command() {
     let (server, talk) = inside(Rules::default());
     let bad = path("/home/me/a\r\nDELE /home/me/b");
-    assert!(block_on(talk.files().make_folder(&bad)).is_err());
+    let made = block_on(talk.files().make_folder(&bad));
+    assert!(matches!(made, Err(FileError::Refused(_))), "{made:?}");
     assert_eq!(server.has_heard("DELE"), 0);
+    // It is no reason to begin anew.
+    assert_eq!(server.has_heard("PASS"), 1);
 }
 
 #[test]
@@ -950,6 +954,109 @@ fn a_full_server_is_tried_again_after_a_loss() {
     }
     server.change(|rules| rules.full = None);
     talk.works();
+}
+
+#[test]
+fn a_server_that_ends_the_talk_does_not_hear_the_password_twice() {
+    let server = FtpServer::start(Rules {
+        full: Some("421 Too many wrong passwords, goodbye"),
+        ..Rules::default()
+    });
+    let mut talk = Client::of(&server, Encryption::Possible).connect();
+    talk.certificate();
+    talk.session.answer(Answer::Trust);
+    talk.question();
+    talk.says("wrong");
+    let reason = talk.refused();
+    assert!(reason.contains("goodbye"), "{reason}");
+    assert_eq!(server.has_heard("PASS"), 1);
+}
+
+#[test]
+fn somebody_called_ftp_is_no_guest() {
+    let server = FtpServer::start(Rules::default());
+    let mut client = Client::of(&server, Encryption::Possible);
+    client.address.user = Some("ftp".to_owned());
+    let mut talk = client.connect();
+    talk.certificate();
+    talk.session.answer(Answer::Trust);
+    talk.question();
+    talk.says("right");
+    talk.works();
+    assert_eq!(server.has_heard("PASS"), 1);
+}
+
+#[test]
+fn a_certificate_that_was_good_before_is_told_apart() {
+    let server = FtpServer::start(Rules::default());
+    let client = Client::of(&server, Encryption::Possible);
+    client.connect().enter();
+    // As if nobody had needed to allow it.
+    let list = client._folder.path().join("certificates.json");
+    let text = fs::read_to_string(&list).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let servers = value["servers"].as_object_mut().unwrap();
+    for (_, agreed) in servers {
+        agreed.as_object_mut().unwrap().remove("fingerprint");
+    }
+    fs::write(&list, value.to_string()).unwrap();
+    let mut talk = client.connect();
+    let question = talk.question();
+    let is_grave = matches!(question, Question::ChangedCertificate { before: None, .. });
+    assert!(is_grave, "{question:#?}");
+}
+
+#[test]
+fn a_greeting_has_to_come_to_an_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            while stream.write_all(b"120 Ready in a minute\r\n").is_ok() {
+                std::thread::sleep(ms(20));
+            }
+        }
+    });
+    let server = FtpServer::start(Rules::default());
+    let mut client = Client::of(&server, Encryption::Possible);
+    client.address.port = port;
+    client.settings.times.connect = ms(300);
+    let reason = client.connect().refused();
+    assert!(reason.contains("did not answer in time"), "{reason}");
+}
+
+#[test]
+fn an_empty_answer_is_looked_at_twice() {
+    let tree = Tree::default();
+    tree.file("/home/me/a", "1");
+    let (_server, talk) = inside(Rules {
+        tree,
+        speech: Speech::Unix,
+        knows_no_dash: true,
+        ..Rules::default()
+    });
+    let items = block_on(talk.files().list(&path("/home/me"))).unwrap();
+    assert_eq!(items.len(), 1);
+}
+
+#[test]
+fn what_cannot_be_read_is_not_kept_quiet() {
+    let tree = Tree::default();
+    tree.file("/home/me/site/a", "1");
+    let (_server, talk) = inside(Rules {
+        tree,
+        speech: Speech::Unix,
+        murmurs: "?? something / odd\r\n",
+        ..Rules::default()
+    });
+    let files = talk.files();
+    let items = block_on(files.list(&path("/home/me/site"))).unwrap();
+    let odd = items.iter().find(|item| item.kind == Kind::Other).unwrap();
+    assert_eq!(odd.name, b"?? something ? odd");
+    assert_eq!(items.len(), 2);
+    // And it is in nobody's way.
+    block_on(files.delete(vec![path("/home/me/site")])).unwrap();
 }
 
 #[test]

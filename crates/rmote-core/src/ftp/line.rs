@@ -1,9 +1,15 @@
 //! One connection to a server of FTP. It does one thing at a time, and the bytes of files have a
 //! connection of their own, for every file a new one.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use rustls::{ClientConfig, pki_types::ServerName};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -25,8 +31,13 @@ use crate::{
 
 /// A longer list is not read.
 const LIST: usize = 64 * 1024 * 1024;
+/// How often a quiet connection is used, so that nobody on the way forgets it.
+const AWAKE: Duration = Duration::from_secs(30);
 /// Until a server has let go of the last file.
 const LETTING_GO: Duration = Duration::from_secs(5);
+
+/// So many times the usual a server may be busy before it begins.
+const PATIENCE: u32 = 4;
 
 /// How the server is spoken to, once that is clear. It never becomes less by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +80,8 @@ pub(crate) enum Trouble {
     Closed,
     /// The password was right before.
     Wrong,
+    /// It would be a second command.
+    Name,
 }
 
 impl From<io::Error> for Trouble {
@@ -91,6 +104,7 @@ impl From<Trouble> for FileError {
                 Self::Refused("it shows another certificate for its files".to_owned())
             }
             Trouble::Tls(said) => Self::Refused(said),
+            Trouble::Name => Self::Refused("FTP cannot tell a name with a line break".to_owned()),
             Trouble::Wrong => Self::Refused("it does not accept the password any more".to_owned()),
             _ => Self::Lost,
         }
@@ -140,7 +154,8 @@ struct Abilities {
 
 pub(crate) enum Login {
     In,
-    Wrong,
+    /// In its own words.
+    Wrong(String),
     /// It lets nobody more in for now.
     Full(String),
     /// Whatever the password is.
@@ -176,6 +191,23 @@ async fn patiently<T>(
             Err(_) => Err(Trouble::Late),
         },
     }
+}
+
+/// A network of its own needs its number, too: there is the same address behind every card.
+fn place_of(peer: &SocketAddr) -> String {
+    match peer {
+        SocketAddr::V6(peer) if peer.scope_id() != 0 => {
+            format!("{}%{}", peer.ip(), peer.scope_id())
+        }
+        peer => peer.ip().to_string(),
+    }
+}
+
+/// While a large file is on its way nothing is said here, and a router might forget the way.
+fn keep_awake(stream: &TcpStream) {
+    let keep = TcpKeepalive::new().with_time(AWAKE).with_interval(AWAKE);
+    // It works without as well, mostly.
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keep);
 }
 
 async fn reach(
@@ -230,9 +262,10 @@ impl Line {
         let proxy = dial.proxy.as_ref();
         let stream = reach(proxy, &dial.host, dial.port, dial.connect, &mut closing).await?;
         let place = match stream.peer_addr() {
-            Ok(peer) if proxy.is_none() => peer.ip().to_string(),
+            Ok(peer) if proxy.is_none() => place_of(&peer),
             _ => dial.host.clone(),
         };
+        keep_awake(&stream);
         // The number of a network card is no part of a name.
         let name = dial.host.split('%').next().unwrap_or_default().to_owned();
         let tls = match &dial.config {
@@ -272,7 +305,11 @@ impl Line {
         };
         let mut hello = line.hear().await?;
         // It is busy, and says so before it begins.
+        let since = Instant::now();
         while hello.code == 120 {
+            if since.elapsed() > dial.connect * PATIENCE {
+                return Err(Trouble::Late);
+            }
             hello = line.hear().await?;
         }
         if hello.code != 220 {
@@ -318,7 +355,7 @@ impl Line {
             332 => Login::No("it also wants an account, which RMote cannot tell".to_owned()),
             _ if is_full => Login::Full(said.text()),
             // Before it has heard a password, none can be wrong.
-            430 | 530 | 501 if is_asked => Login::Wrong,
+            430 | 530 | 501 if is_asked => Login::Wrong(said.text()),
             _ => Login::No(said.text()),
         })
     }
@@ -394,7 +431,7 @@ impl Line {
         if let Some(what) = what {
             // It would be a second command.
             if what.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
-                return Err(Trouble::Says("RMote cannot tell this name".to_owned()));
+                return Err(Trouble::Name);
             }
             words.push(b' ');
             words.extend_from_slice(what);
@@ -588,7 +625,13 @@ impl Line {
                 Err(FileError::Refused(_) | FileError::Unsupported | FileError::NotFound) => {
                     self.can.all = false;
                 }
-                text => return lines(&text?, read),
+                text => {
+                    let entries = lines(&text?, read)?;
+                    if !entries.is_empty() {
+                        return Ok(entries);
+                    }
+                    // Nothing there, or it has looked for something called `-a`.
+                }
             }
         }
         match self.all(b"LIST", None).await {
@@ -596,7 +639,11 @@ impl Line {
             Err(FileError::Refused(why)) if why.to_lowercase().contains("no files") => {
                 Ok(Vec::new())
             }
-            text => lines(&text?, read),
+            text => {
+                let entries = lines(&text?, read)?;
+                self.can.all &= entries.is_empty();
+                Ok(entries)
+            }
         }
     }
 
@@ -812,20 +859,34 @@ impl Line {
 }
 
 fn lines(text: &[u8], read: impl Fn(&[u8]) -> Option<Entry>) -> Result<Vec<Entry>, FileError> {
-    let mut strange = false;
+    let mut strange = Vec::new();
     let mut entries = Vec::new();
     for line in text.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let entry = read(line);
         let is_usual = line.is_empty() || line.starts_with(b"total ");
-        strange |= entry.is_none() && !is_usual && !is_dots(line);
+        if entry.is_none() && !is_usual && !is_dots(line) {
+            strange.push(line);
+        }
         entries.extend(entry);
     }
     // Better no list than one where everything is missing.
-    if strange && entries.is_empty() {
+    if !strange.is_empty() && entries.is_empty() {
         let why = "it lists files in a way that RMote does not understand";
         return Err(FileError::Refused(why.to_owned()));
     }
+    // Something is there, so nobody shall think that these are all. It cannot be moved.
+    entries.extend(strange.into_iter().map(|line| {
+        let name = line.trim_ascii().iter().map(|byte| match byte {
+            b'/' | b'\\' | ..b' ' => b'?',
+            byte => *byte,
+        });
+        let about = About {
+            kind: Kind::Other,
+            ..About::default()
+        };
+        (name.collect(), about)
+    }));
     Ok(entries)
 }
 

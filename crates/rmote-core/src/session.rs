@@ -177,6 +177,8 @@ pub enum Question {
         was_kept: bool,
         /// The name was typed, so [`Answer::Else`] can take it back.
         is_free: bool,
+        /// Why the last one was refused, in the words of the server.
+        said: Option<String>,
     },
     /// An empty answer passes over the key.
     Passphrase {
@@ -191,8 +193,8 @@ pub enum Question {
     },
     NewCertificate(SeenCertificate),
     ChangedCertificate {
-        /// The fingerprint until now.
-        before: String,
+        /// The fingerprint until now. Without one, no question was needed: it was in order.
+        before: Option<String>,
         now: SeenCertificate,
     },
     /// In the words of the server, without signs that could play tricks.
@@ -211,9 +213,15 @@ impl Question {
             let mut question = question.clone();
             match &mut question {
                 Self::Password {
-                    is_again, was_kept, ..
+                    is_again,
+                    was_kept,
+                    said,
+                    ..
+                } => {
+                    (*is_again, *was_kept) = (false, false);
+                    *said = None;
                 }
-                | Self::Passphrase {
+                Self::Passphrase {
                     is_again, was_kept, ..
                 } => (*is_again, *was_kept) = (false, false),
                 Self::Server { is_again, .. } | Self::Unlock { is_again } => *is_again = false,
@@ -588,6 +596,8 @@ pub(crate) struct Me {
     pub(crate) credential: Option<Credential>,
     /// Given when the server had already hung up. The next connection uses it.
     pub(crate) late: Option<(Question, Answer)>,
+    /// What the server has said to the last wrong one.
+    pub(crate) refusal: Option<String>,
     /// The last answer, until the server has said something to it.
     pub(crate) given: Option<(Question, Answer)>,
     /// How many keys earlier connections have tried. A server takes only a few in each.
@@ -607,6 +617,7 @@ impl Me {
             last: None,
             credential: None,
             late: None,
+            refusal: None,
             given: None,
             passed: 0,
         }
@@ -1143,6 +1154,7 @@ impl Worker {
                     is_again: is_again && !was_kept,
                     was_kept,
                     is_free: false,
+                    said: None,
                 };
                 *kept = Some(self.secret(None, &entry, question).await?);
             }

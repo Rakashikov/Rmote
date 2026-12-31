@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// Whoever is called so has no password. It is told only out of custom.
-const GUESTS: [&str; 2] = ["anonymous", "ftp"];
+const NOBODY: &str = "anonymous";
 /// What a server hears from a guest.
 const GUEST: &str = "rmote@example.com";
 
@@ -173,7 +173,15 @@ impl Worker {
         };
         let fingerprint = seen.fingerprint.clone();
         let question = match known.fingerprint {
-            Some(before) => Question::ChangedCertificate { before, now: seen },
+            Some(before) => Question::ChangedCertificate {
+                before: Some(before),
+                now: seen,
+            },
+            // Windows trusted another one until now.
+            None if known.encrypts => Question::ChangedCertificate {
+                before: None,
+                now: seen,
+            },
             None => Question::NewCertificate(seen),
         };
         // It was meant for the server with the other one.
@@ -205,7 +213,7 @@ impl Worker {
         let user = self.who(None).await?;
         let is_new = !was_typed && self.me.typed.is_some();
         self.me.user.clone_from(&user);
-        let is_guest = GUESTS.contains(&&*user.to_lowercase());
+        let is_guest = user.eq_ignore_ascii_case(NOBODY);
         let mut is_again = false;
         loop {
             let secret = if is_guest && !is_again {
@@ -217,8 +225,9 @@ impl Worker {
             let trying = self.unless_closed(line.login(&user, &secret)).await?;
             match trying {
                 Ok(Login::In) => return Ok(secret),
-                Ok(Login::Wrong) => {
+                Ok(Login::Wrong(said)) => {
                     self.me.given = None;
+                    self.me.refusal = Some(said).filter(|said| !said.is_empty());
                     self.me.secrets.was_wrong();
                     is_again = true;
                 }
@@ -240,14 +249,15 @@ impl Worker {
                 // People need longer for an answer than some servers wait. It is used once more.
                 Err(trouble) => {
                     if let Some(given) = self.me.given.take()
-                        && !matches!(trouble, Trouble::Closed)
+                        // When it says goodbye, it has heard enough.
+                        && !matches!(trouble, Trouble::Closed | Trouble::Says(_))
                     {
                         self.me.late = Some(given);
                         return Err(Stop::Again);
                     }
                     self.me.secrets.is_innocent();
                     // The same for the name, which is known by now.
-                    if is_new && !matches!(trouble, Trouble::Closed) {
+                    if is_new && !matches!(trouble, Trouble::Closed | Trouble::Says(_)) {
                         return Err(Stop::Again);
                     }
                     return Err(self.stopped(trouble));
@@ -265,6 +275,7 @@ impl Worker {
             Trouble::Nonsense => Stop::Refused(format!("{host} does not speak FTP on port {port}")),
             Trouble::Says(said) => Stop::Failed(format!("{host} says: {said}")),
             Trouble::Wrong => Stop::Failed(format!("{host} does not accept the password any more")),
+            Trouble::Name => Stop::Refused("FTP cannot tell a name with a line break".to_owned()),
             Trouble::Open => Stop::Refused(format!("{host} cannot encrypt")),
             Trouble::Untrusted(_) => {
                 Stop::Refused(format!("{host} shows more than one certificate"))

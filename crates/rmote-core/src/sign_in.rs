@@ -229,6 +229,7 @@ impl Worker {
             is_again: is_again && !was_kept,
             was_kept,
             is_free: self.me.typed.is_some(),
+            said: self.me.refusal.take().filter(|_| is_again),
         };
         self.secret(server, &entry, question).await
     }

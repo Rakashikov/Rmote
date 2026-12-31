@@ -178,7 +178,7 @@ impl Ftp {
         let mut line = Line::open(&self.0.dial).await?;
         match line.login(&self.0.user, &self.0.secret).await? {
             Login::In => {}
-            Login::Wrong => {
+            Login::Wrong(_) => {
                 self.0.is_shut.store(true, Ordering::Relaxed);
                 return Err(Trouble::Wrong);
             }
