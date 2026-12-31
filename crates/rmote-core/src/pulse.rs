@@ -626,13 +626,16 @@ fn places(disks: &[&str], nodes: &[&str], mounts: &[&str]) -> Vec<Place> {
         .collect()
 }
 
-/// Of `who -u`: `me pts/0 2026-12-31 10:43 00:12 4711 (10.0.0.5)`, and of the one in BusyBox:
+/// Of `who -u`: `me pts/0 2026-12-31 10:43 00:12 4711 (10.0.0.5)`, or `Dec 31 10:43` instead, and of
+/// the one in BusyBox:
 /// `me pts/0 00:12 Dec 31 10:43:12 10.0.0.5`
 fn person(line: &str) -> Option<Person> {
     let words: Vec<_> = line.split_whitespace().collect();
+    let is_month = |word: &str| {
+        word.len() == 3 && word.starts_with(|letter: char| letter.is_ascii_uppercase())
+    };
     if let [name, terminal, _, month, day, time, from @ ..] = &words[..]
-        && month.len() == 3
-        && month.starts_with(|letter: char| letter.is_ascii_uppercase())
+        && is_month(month)
     {
         let time = time.get(..5).unwrap_or(time);
         return Some(Person {
@@ -649,7 +652,13 @@ fn person(line: &str) -> Option<Person> {
     let from = from.and_then(|from| from.strip_suffix(')'));
     let mut words = line.split_whitespace();
     let (name, terminal) = (words.next()?, words.next()?);
-    let since: Vec<_> = words.take(2).collect();
+    let words: Vec<_> = words.collect();
+    let of_date = if words.first().is_some_and(|word| is_month(word)) {
+        3
+    } else {
+        2
+    };
+    let since: Vec<_> = words.into_iter().take(of_date).collect();
     Some(Person {
         name: name.to_owned(),
         terminal: terminal.to_owned(),
@@ -942,6 +951,10 @@ eth0: 3000 30 1 2 0 0 0 0 6000 24 3 4 0 0 0 0\n\
         assert_eq!(one.from.as_deref(), Some("10.0.0.5"));
         assert_eq!(person("root tty1 . Dec 31 10:43:12").unwrap().from, None);
         assert_eq!(person("USER  TTY  IDLE  TIME  HOST"), None);
+        // So the usual one says it in the plain language.
+        let one = person("me pts/1        Dec 31 12:02   .           353 (10.0.0.5)").unwrap();
+        assert_eq!(one.since, "Dec 31 12:02");
+        assert_eq!(one.from.as_deref(), Some("10.0.0.5"));
         // The tools there know fewer letters.
         assert!(SCRIPT.contains("df -kP") && SCRIPT.contains("|| who"));
     }
