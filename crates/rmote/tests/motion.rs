@@ -208,11 +208,13 @@ async fn the_light_of_the_start_page_costs_nothing_elsewhere(cx: &mut TestAppCon
         motion::touch(cx);
     });
     let count = Rc::new(Cell::new(0));
-    let (effects, seen) = (
-        window.view.read_with(cx, |view, _| view.effects().clone()),
-        count.clone(),
-    );
-    let _watching = cx.update(|cx| cx.observe(&effects, move |_, _| seen.set(seen.get() + 1)));
+    let backdrops = window
+        .view
+        .read_with(cx, |view, _| view.backdrops().clone());
+    let _watching = backdrops.map(|one| {
+        let seen = count.clone();
+        cx.update(|cx| cx.observe(&one, move |_, _| seen.set(seen.get() + 1)))
+    });
     let pictures = |cx: &mut TestAppContext| {
         count.set(0);
         for _ in 0..10 {
@@ -222,6 +224,9 @@ async fn the_light_of_the_start_page_costs_nothing_elsewhere(cx: &mut TestAppCon
         count.get()
     };
     assert!(pictures(cx) > 5, "it wanders on the start page");
+    cx.update(|cx| settings::change(cx, |choices| choices.has_glow = false));
+    assert_eq!(pictures(cx), 0, "it is switched off");
+    cx.update(|cx| settings::change(cx, |choices| choices.has_glow = true));
     window.connect(cx);
     window.until("dark", cx, |cx| lights(&window, cx) == 0);
     assert_eq!(pictures(cx), 0);

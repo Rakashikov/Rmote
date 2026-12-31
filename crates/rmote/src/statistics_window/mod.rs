@@ -108,6 +108,7 @@ pub struct StatisticsWindow {
     page: Page,
     span: Span,
     slider: Slider,
+    backdrop: Entity<crate::effects::Backdrop>,
     entrance: Entrance<Page>,
     focus: FocusHandle,
     itself: AnyWindowHandle,
@@ -145,6 +146,7 @@ impl StatisticsWindow {
             span: Span::Short,
             slider: Slider::default(),
             entrance: Entrance::default(),
+            backdrop: crate::effects::Backdrop::new(false, cx),
             focus,
             itself: window.window_handle(),
             order: Order::Processor,
@@ -364,6 +366,8 @@ impl Render for StatisticsWindow {
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()
+            .relative()
+            .child(crate::effects::Backdrop::behind(&self.backdrop))
             .child(
                 TitleBar::new()
                     .h(theme::TITLE_BAR_HEIGHT)

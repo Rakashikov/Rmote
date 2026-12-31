@@ -12,8 +12,8 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Bounds, BoxShadow, Context, Corners, Entity, Global, Hsla, IntoElement,
-    Pixels, Point, Render, Styled as _, WeakEntity, Window, canvas, component::ActiveTheme as _,
-    deferred, fill, linear_color_stop, linear_gradient, point, size,
+    Pixels, Point, Render, StyleRefinement, Styled as _, WeakEntity, Window, canvas,
+    component::ActiveTheme as _, deferred, fill, linear_color_stop, linear_gradient, point, size,
 };
 
 use crate::{
@@ -140,7 +140,6 @@ impl Shown {
 pub struct Effects {
     shown: Vec<Shown>,
     seed: u32,
-    drifted: Duration,
 }
 
 struct Handle(WeakEntity<Effects>);
@@ -153,36 +152,14 @@ impl Effects {
         let effects = cx.new(|_| Self {
             shown: Vec::new(),
             seed: 1,
-            drifted: Duration::ZERO,
         });
         cx.set_global(Handle(effects.downgrade()));
         effects
     }
 
-    /// Moves the light behind the start page on. Call it only while that page is in sight.
-    pub fn drift(&mut self, cx: &mut Context<Self>) {
-        self.drifted += motion::BEAT;
-        cx.notify();
-    }
-
     /// How many are in sight.
     pub fn count(&self) -> usize {
         self.shown.len()
-    }
-
-    /// The light behind the whole window. `None` when there is none.
-    pub fn aurora(&self, is_on_start: bool, cx: &App) -> Option<impl IntoElement + use<>> {
-        let passed = self.drifted.as_secs_f32();
-        glow(is_on_start, motion::level(cx)).map(|strength| {
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| paint_aurora(window, bounds, passed, strength),
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-        })
     }
 
     fn add(&mut self, shape: Shape, at: Point<Pixels>, color: Option<Hsla>, late: u64) {
@@ -411,10 +388,69 @@ fn paint_stream(window: &mut Window, shown: &Shown, from: Point<Pixels>, count: 
     }
 }
 
-/// How strong the light behind everything is. The same as in RGit.
-fn glow(is_on_start: bool, level: Motion) -> Option<f32> {
-    let strength = if is_on_start { 0.12 } else { 0.08 };
-    (level >= Motion::Vivid).then_some(strength)
+/// What lies behind all views of a window: soft light and small dots, the same as in RGit. The user
+/// can switch off each of them. A view of its own, so that it is painted anew only when it moves.
+pub struct Backdrop {
+    is_on_start: bool,
+    drifted: Duration,
+}
+
+impl Backdrop {
+    /// The light is stronger behind the start page than behind work.
+    pub fn new(is_on_start: bool, cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self {
+            is_on_start,
+            drifted: Duration::ZERO,
+        })
+    }
+
+    /// Moves the light on.
+    pub fn drift(&mut self, cx: &mut Context<Self>) {
+        if theme::has_glow() {
+            self.drifted += motion::BEAT;
+            cx.notify();
+        }
+    }
+
+    /// Fills the window, below what is added after it.
+    pub fn behind(this: &Entity<Self>) -> impl IntoElement + use<> {
+        let place = StyleRefinement::default().absolute().top_0().left_0();
+        this.clone().cached(place.size_full())
+    }
+}
+
+impl Render for Backdrop {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let passed = self.drifted.as_secs_f32();
+        let strength = if self.is_on_start { 0.12 } else { 0.08 };
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                if theme::has_glow() {
+                    paint_aurora(window, bounds, passed, strength);
+                }
+                if theme::has_grid() {
+                    paint_dots(window, bounds);
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+/// They stand still: behind words, dots that move or shine only flicker.
+fn paint_dots(window: &mut Window, bounds: Bounds<Pixels>) {
+    let step = theme::GRID_STEP;
+    let dot = size(theme::GRID_POINT, theme::GRID_POINT);
+    let mut y = bounds.top() + step * 0.75;
+    while y < bounds.bottom() {
+        let mut x = bounds.left() + step * 0.75;
+        while x < bounds.right() {
+            window.paint_quad(fill(Bounds::new(point(x, y), dot), theme::dot()));
+            x += step;
+        }
+        y += step;
+    }
 }
 
 /// Soft lights that wander slowly behind the views.
@@ -437,17 +473,5 @@ fn paint_aurora(window: &mut Window, bounds: Bounds<Pixels>, passed: f32, streng
         let color = theme::light(own + passed * 0.012).opacity(strength * breath);
         let light = BoxShadow::new(Pixels::ZERO, Pixels::ZERO, color).blur_radius(radius * 0.7);
         window.paint_drop_shadows(place, Corners::all(radius * 0.6), &[light]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_glow_is_weaker_behind_a_server() {
-        assert!(glow(true, Motion::Vivid) > glow(false, Motion::Vivid));
-        assert!(glow(false, Motion::Vivid).is_some());
-        assert_eq!(glow(true, Motion::Smooth), None);
     }
 }

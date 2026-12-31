@@ -253,6 +253,20 @@ impl SettingsView {
                 cx,
             ),
             controls::setting("Background", "", controls::segments("tone", tones), cx),
+            toggle(
+                "Background glow",
+                "Soft light of the accent behind the panels",
+                choices.has_glow,
+                |choices, is_on| choices.has_glow = is_on,
+                cx,
+            ),
+            toggle(
+                "Background dots",
+                "",
+                choices.has_grid,
+                |choices, is_on| choices.has_grid = is_on,
+                cx,
+            ),
             controls::setting("Text size", "", controls::segments("text size", texts), cx),
             controls::setting(
                 "Rows",

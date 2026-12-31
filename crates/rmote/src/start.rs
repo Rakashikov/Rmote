@@ -3,10 +3,9 @@
 use std::collections::BTreeSet;
 
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     assets::IconName,
-    canvas,
     component::{
         ActiveTheme as _, Icon, StyledExt as _,
         button::{Button, ButtonVariants as _},
@@ -16,7 +15,7 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
-    div, fill, point, size,
+    div,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use rmote_core::{Recent, Seen};
@@ -122,26 +121,21 @@ impl Workspace {
                     .child(div().id("start facts").test_support().child(self.facts(cx)))
                     .child(render_keys(cx)),
             );
-        div()
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .child(grid())
-            .child(
-                self.arriving()
-                    .page(v_flex())
-                    .id("start")
-                    .key_context(START)
-                    .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
-                        this.leave_start(window, cx);
-                    }))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .items_center()
-                    .child(div().flex_1())
-                    .child(column)
-                    .child(div().flex_1()),
-            )
+        div().relative().size_full().overflow_hidden().child(
+            self.arriving()
+                .page(v_flex())
+                .id("start")
+                .key_context(START)
+                .on_action(cx.listener(|this, _: &CloseStart, window, cx| {
+                    this.leave_start(window, cx);
+                }))
+                .size_full()
+                .overflow_y_scroll()
+                .items_center()
+                .child(div().flex_1())
+                .child(column)
+                .child(div().flex_1()),
+        )
     }
 
     /// What there is altogether.
@@ -440,45 +434,6 @@ fn render_keys(cx: &App) -> impl IntoElement + use<> {
         .children(keys)
 }
 
-/// How much is seen of a dot that is so far from the middle, 1 being the end of the patch.
-fn glimmer(away: f32) -> f32 {
-    0.09 * (1. - away).max(0.).powi(2)
-}
-
-/// A faint patch of the grid behind the graph of RGit. It stands still: behind words, dots that
-/// move or shine only flicker.
-fn grid() -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        |bounds, (), window, _| {
-            let step = theme::GRID_STEP;
-            let middle = bounds.center();
-            let (wide, high) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let (wide, high) = ((wide / 2.).max(1.), (high / 2.).max(1.));
-            let mut y = bounds.top() + step / 2.;
-            while y < bounds.bottom() {
-                let mut x = bounds.left() + step / 2.;
-                while x < bounds.right() {
-                    let across = f32::from(x - middle.x) / wide;
-                    let light = glimmer(across.hypot(f32::from(y - middle.y) / high));
-                    if light > 0.01 {
-                        // On whole pixels all of them look the same.
-                        let at = point(x.round(), y.round());
-                        let dot = Bounds::new(at, size(theme::GRID_DOT, theme::GRID_DOT));
-                        window.paint_quad(fill(dot, theme::bright().opacity(light)));
-                    }
-                    x += step;
-                }
-                y += step;
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
 /// How long ago a visit was, in the words of people.
 pub(crate) fn ago(at: u64, now: u64, zone: &TimeZone) -> String {
     match now.saturating_sub(at) {
@@ -507,14 +462,6 @@ pub(crate) fn ago(at: u64, now: u64, zone: &TimeZone) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed setup must fail the test")]
 mod tests {
-    #[test]
-    fn the_dots_are_faint_and_end_before_the_edge() {
-        assert!(super::glimmer(0.) < 0.1);
-        assert!(super::glimmer(0.5) < super::glimmer(0.));
-        assert_eq!(super::glimmer(1.).to_bits(), 0_f32.to_bits());
-        assert_eq!(super::glimmer(1.4).to_bits(), 0_f32.to_bits());
-    }
-
     use super::*;
 
     #[test]

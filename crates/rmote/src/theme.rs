@@ -119,7 +119,8 @@ pub const NUMBER_WIDTH: Pixels = px(48.);
 /// Of what lies in a field.
 pub const CHIP_RADIUS: Pixels = px(4.);
 pub const HAIRLINE: Pixels = px(1.);
-/// The grid on the start page.
+/// The grid behind everything.
+pub const GRID_POINT: Pixels = px(1.);
 pub const GRID_STEP: Pixels = px(20.);
 pub const GRID_DOT: Pixels = px(1.4);
 /// Where words will stand as soon as they were read.
@@ -309,6 +310,8 @@ pub const LETTERS: std::ops::RangeInclusive<u16> = 10..=18;
 struct Look {
     accent: Accent,
     tone: Tone,
+    has_glow: bool,
+    has_grid: bool,
     is_compact: bool,
 }
 
@@ -317,6 +320,8 @@ thread_local! {
         Cell::new(Look {
             accent: Accent::Ice,
             tone: Tone::Black,
+            has_glow: true,
+            has_grid: true,
             is_compact: false,
         })
     };
@@ -488,6 +493,19 @@ pub fn light(part: f32) -> Hsla {
     )
 }
 
+/// Of the grid behind everything. The same as in RGit.
+pub fn dot() -> Hsla {
+    rgba(LINE).into()
+}
+
+pub fn has_glow() -> bool {
+    LOOK.get().has_glow
+}
+
+pub fn has_grid() -> bool {
+    LOOK.get().has_grid
+}
+
 /// The brightest of all: where something is drawn just now.
 pub fn bright() -> Hsla {
     rgb(TEXT).into()
@@ -583,6 +601,8 @@ pub fn apply(choices: &Choices, cx: &mut App) {
     LOOK.set(Look {
         accent: choices.accent,
         tone: choices.tone,
+        has_glow: choices.has_glow,
+        has_grid: choices.has_grid,
         is_compact: choices.is_compact,
     });
     // One that is gone keeps its place in the settings: it may come back.

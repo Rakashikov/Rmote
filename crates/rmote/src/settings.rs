@@ -50,6 +50,10 @@ pub struct Choices {
     pub looks_every: u16,
     pub accent: Accent,
     pub tone: Tone,
+    /// Soft light behind everything.
+    pub has_glow: bool,
+    /// Small dots behind everything.
+    pub has_grid: bool,
     pub text: TextSize,
     /// Lower rows: more servers and files on the screen.
     pub is_compact: bool,
@@ -82,6 +86,8 @@ impl Default for Choices {
             looks_every: 2,
             accent: Accent::Ice,
             tone: Tone::Black,
+            has_glow: true,
+            has_grid: true,
             text: TextSize::Normal,
             is_compact: false,
             shows_hidden: true,
@@ -170,6 +176,8 @@ impl Choices {
         let Self {
             accent,
             tone,
+            has_glow,
+            has_grid,
             text,
             is_compact,
             animations,
@@ -177,6 +185,7 @@ impl Choices {
         } = Self::default();
         (self.accent, self.tone, self.text) = (accent, tone, text);
         (self.is_compact, self.animations) = (is_compact, animations);
+        (self.has_glow, self.has_grid) = (has_glow, has_grid);
     }
 
     pub fn has_own_look(&self) -> bool {
@@ -347,6 +356,7 @@ mod tests {
     fn a_reset_is_about_the_look_only() {
         let mut settings = Choices {
             accent: Accent::Rose,
+            has_glow: false,
             letters: 17,
             reopens: false,
             ..Choices::default()

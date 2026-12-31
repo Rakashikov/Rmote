@@ -90,6 +90,7 @@ pub struct PasswordsWindow {
     /// What takes a while.
     busy: Option<&'static str>,
     slider: Slider,
+    backdrop: Entity<crate::effects::Backdrop>,
     entrance: Entrance<Tab>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -137,6 +138,7 @@ impl PasswordsWindow {
             busy: None,
             slider: Slider::default(),
             entrance: Entrance::default(),
+            backdrop: crate::effects::Backdrop::new(false, cx),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -822,6 +824,8 @@ impl Render for PasswordsWindow {
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()
+            .relative()
+            .child(crate::effects::Backdrop::behind(&self.backdrop))
             .child(
                 TitleBar::new()
                     .h(theme::TITLE_BAR_HEIGHT)

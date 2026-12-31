@@ -47,7 +47,7 @@ use crate::{
     completion_list::Sight,
     connection::{Arrived, Connection, StatusChanged, seconds_until},
     controls::{self, Dot, dot},
-    effects::{self, Cue, Effects, Spot},
+    effects::{self, Backdrop, Cue, Effects, Spot},
     file_panel::{FilePanel, Leave, OpenShell, bytes},
     file_questions::{self, Stop},
     intro::Intro,
@@ -55,7 +55,7 @@ use crate::{
     library::{Kept, Library, NotWritten},
     local_files::LocalFiles,
     logo::logo,
-    motion::{self, Entrance, Slider},
+    motion::{self, Entrance, Motion, Slider},
     passwords_window::PasswordsWindow,
     place::{Place, TabPlace, WindowPlace},
     questions, remembering, session_dialog, settings, settings_window,
@@ -145,6 +145,8 @@ pub struct Workspace {
     together: Together,
     keeping: keeping::Keeping,
     effects: Entity<Effects>,
+    /// Behind the start page, and behind everything else.
+    backdrops: [Entity<Backdrop>; 2],
     intro: Entity<Intro>,
     /// The start page comes into sight.
     arriving: Entrance<bool>,
@@ -377,7 +379,9 @@ impl Workspace {
                 let beaten = this.update(cx, |this: &mut Self, cx| {
                     if this.is_moving(cx) && motion::is_awake(cx) {
                         if this.is_on_start() {
-                            this.effects.update(cx, Effects::drift);
+                            this.backdrops[0].update(cx, Backdrop::drift);
+                        } else if motion::level(cx) == Motion::Wild {
+                            this.backdrops[1].update(cx, Backdrop::drift);
                         }
                         cx.notify();
                     }
@@ -430,6 +434,7 @@ impl Workspace {
             together: Together::default(),
             keeping: keeping::Keeping::default(),
             effects: Effects::install(cx),
+            backdrops: [true, false].map(|is_on_start| Backdrop::new(is_on_start, cx)),
             intro: cx.new(|_| Intro::new()),
             arriving: Entrance::default(),
             slider: Slider::default(),
@@ -957,6 +962,11 @@ impl Workspace {
 
     pub fn effects(&self) -> &Entity<Effects> {
         &self.effects
+    }
+
+    /// Behind the start page, and behind everything else.
+    pub fn backdrops(&self) -> &[Entity<Backdrop>; 2] {
+        &self.backdrops
     }
 
     pub fn is_opening(&self, cx: &App) -> bool {
@@ -2730,7 +2740,9 @@ impl Render for Workspace {
             .bg(colors.background)
             .text_color(colors.foreground)
             .text_sm()
-            .children(self.effects.read(cx).aurora(self.is_on_start(), cx))
+            .child(Backdrop::behind(
+                &self.backdrops[usize::from(!self.is_on_start())],
+            ))
             .child(
                 TitleBar::new().h(theme::TITLE_BAR_HEIGHT).child(
                     h_flex()

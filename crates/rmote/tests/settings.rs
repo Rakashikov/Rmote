@@ -59,6 +59,32 @@ async fn a_choice_is_seen_at_once_and_stays(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_light_and_the_dots_behind_everything_can_be_switched_off(cx: &mut TestAppContext) {
+    prepare(cx);
+    let before = Before::new();
+    let window = before.open(cx).await;
+    cx.update(|_| assert!(theme::has_glow() && theme::has_grid()));
+    window.click("settings", cx);
+    window.let_time_pass(cx);
+    window.click("Background glow", cx);
+    cx.run_until_parked();
+    cx.update(|_| assert!(!theme::has_glow() && theme::has_grid()));
+    window.click("Background dots", cx);
+    cx.run_until_parked();
+    cx.update(|_| assert!(!theme::has_glow() && !theme::has_grid()));
+    let kept = written(&before);
+    assert_eq!((kept.has_glow, kept.has_grid), (false, false));
+    // The next start keeps to it, and the look can be had back as a whole.
+    let next = before.open(cx).await;
+    cx.update(|_| assert!(!theme::has_glow()));
+    next.keys("ctrl-,", cx);
+    next.let_time_pass(cx);
+    next.click("reset look", cx);
+    cx.run_until_parked();
+    cx.update(|_| assert!(theme::has_glow() && theme::has_grid()));
+}
+
+#[gpui_kit::test]
 async fn the_letters_of_terminals_follow_unless_a_server_has_its_own(cx: &mut TestAppContext) {
     prepare(cx);
     let before = Before::new();
